@@ -1,5 +1,5 @@
 {
-  "_comment": "CI の「新規警告を増やさない」しきい値。tagger_engine 新規 repo の実測値（ruff 29 / pyright 43, 2026-12-13 時点）を上限にしている。指摘を減らしたらこの値を下げること。",
+  "_comment": "CI の「新規警告を増やさない」しきい値。tagger_engine 新規 repo の実測値（ruff 29 / pyright 28, 2026-12-13 時点）を上限にしている。指摘を減らしたらこの値を下げること。",
   "ruff": 29,
-  "pyright": 43
+  "pyright": 28
 }

@@ -86,12 +86,40 @@ repository root to `sys.path` so the package imports without installation) and
   repository (ruff runs against `.`, pyright against `include`), which matches
   this repository's scope.
 - `tools/ci_baselines.json` re-measured for this repository: `ruff: 29`,
-  `pyright: 43` (the source repository's values, 430 / 90, covered the GUI code
+  `pyright: 28` (the source repository's values, 430 / 90, covered the GUI code
   and must not be inherited).
 
-## Open item
+## Tests dropped from `tests/test_runtime_routing.py`
 
-`tests/test_runtime_routing.py` also contains 15 tests that import the
-application-side `gpu_runtime` module (`src/gpu_runtime.py`) or load
-`tools/gen_gpu_components.py`. Neither path is part of the extracted set, so
-those tests cannot run here. See the migration report for the decision taken.
+`tests/test_runtime_routing.py` also carried 15 tests for **application-side**
+code — the runtime installer in `src/gpu_runtime.py` and the wheel-manifest
+generator in `tools/gen_gpu_components.py`. Neither path is part of the
+extracted set, so those tests cannot run in this repository
+(`ModuleNotFoundError: No module named 'gpu_runtime'` / `FileNotFoundError` for
+the generator). They stay in ImageTaggerGUI, where those modules live.
+
+Removed tests (15), plus the helpers only they used (`_wheel_bytes`,
+`_load_gen_module`, `_fake_pypi_and_download`) and the imports that became
+unused (`hashlib`, `io`, `zipfile`):
+
+- `test_gen_manifest_both_kinds`
+- `test_gen_manifest_directml_version_missing_is_detected`
+- `test_load_component_spec_validates_directml_section`
+- `test_load_component_spec_accepts_directml_only`
+- `test_installer_directml_kind_requires_directml_section`
+- `test_installer_manifest_preserves_other_kind`
+- `test_write_manifest_carries_over_legacy_kind`
+- `test_uninstall_defers_when_backup_stale_and_next_launch_finishes`
+- `test_uninstall_root_delete_failure_keeps_manifest`
+- `test_uninstall_without_manifest_cleans_root_files`
+- `test_uninstall_core_without_backup_defers_and_keeps_core`
+- `test_manifest_less_uninstall_only_cleans_requested_kind`
+- `test_install_refused_while_same_kind_uninstall_pending`
+- `test_pending_marker_merges_kinds_instead_of_overwriting`
+- `test_validate_spec_gate`
+
+Everything that tests the engine itself — provider classification, runtime
+routing by GPU vendor, `resolve_providers`, `make_session` CPU fallback,
+`preload_gpu_dlls`, `prepare_runtime` core swapping/version locks, and
+`read_ready` / `core_sha256` readiness on engine-owned files — is kept
+unchanged. No expectation was edited and no skip/xfail marker was added.
