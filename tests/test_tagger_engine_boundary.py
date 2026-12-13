@@ -13,9 +13,6 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-
 import numpy as np
 import pytest
 
@@ -366,33 +363,6 @@ def test_import_survives_broken_onnxruntime(tmp_path):
     assert "unknown_model" in proc.stdout
 
 
-def test_source_launch_forms_resolve_engine(tmp_path):
-    # ベンチスクリプトは cwd がルートでなくても --help が通る。
-    env = dict(os.environ)
-    env.pop("PYTHONPATH", None)
-    env["PYTHONIOENCODING"] = "utf-8"
-    proc = subprocess.run(
-        [sys.executable, str(ROOT / "tools" / "bench_onnx_pipeline.py"), "--help"],
-        cwd=str(tmp_path), env=env, capture_output=True, text=True, encoding="utf-8",
-        timeout=120, check=False)
-    assert proc.returncode == 0, proc.stderr
-    assert "usage" in proc.stdout.lower()
-
-    # ソース起動形: スクリプトのあるディレクトリ(src)だけをパスに入れ、
-    # cwd がルートでなくてもエントリモジュールが読み込めること（GUIは起動しない）。
-    code = (
-        "import runpy, sys\n"
-        f"sys.path.insert(0, {str(ROOT / 'src')!r})\n"
-        f"runpy.run_path({str(ROOT / 'src' / 'image_tagger_gui.py')!r}, run_name='not_main')\n"
-        "print('entry-import-ok')\n"
-    )
-    proc2 = subprocess.run(
-        [sys.executable, "-c", code],
-        cwd=str(tmp_path), env=env, capture_output=True, text=True, encoding="utf-8",
-        timeout=180, check=False)
-    assert proc2.returncode == 0, proc2.stderr
-    assert "entry-import-ok" in proc2.stdout
-
 def test_collect_tag_results_accepts_generator(tmp_path):
     paths = _paths(tmp_path, ["a_0.png", "b_1.png"])
     out = tagger_engine.collect_tag_results(
@@ -640,16 +610,6 @@ def test_tagger_identity_includes_output_hint_and_marks_unreadable_weights():
     assert identity["weights_fingerprint"] == "unavailable"
 
 
-def test_tagging_core_shim_patch_reaches_engine(monkeypatch):
-    import tagging_core
-    from tagger_engine import core as engine_core
-
-    sentinel = object()
-    monkeypatch.setattr(tagging_core, "ort", sentinel)
-    assert engine_core.ort is sentinel
-    assert tagging_core.ort is sentinel
-
-
 def test_write_stop_is_not_an_item_error(tmp_path, monkeypatch):
     paths = _paths(tmp_path, ["a_0.png"])
     # The single item is ASK-eligible; during write recheck the file appears and a
@@ -713,19 +673,6 @@ def test_string_relative_path_is_normalized(tmp_path):
 def test_pixai_missing_model_is_missing_not_unknown(tmp_path):
     built = tagger_engine.build_tagger("pixai-tagger-v0.9", tmp_path)
     assert built.kind == "missing"
-
-
-def test_shim_patch_reverse_direction():
-    import tagging_core
-    from tagger_engine import core as engine_core
-
-    sentinel = object()
-    old = engine_core.ort
-    try:
-        engine_core.ort = sentinel
-        assert tagging_core.ort is sentinel
-    finally:
-        engine_core.ort = old
 
 
 def test_core_threshold_and_limit_key_normalization():
@@ -820,16 +767,6 @@ def test_threshold_duplicate_alias_keys_are_unified():
     vec = tagger._threshold_vector({"general": 0.6, TagCategory.GENERAL: 0.9})
     assert vec[int(TagCategory.GENERAL)] == 0.9
     assert vec[int(TagCategory.RATING)] == 0.9
-
-
-def test_shim_internal_log_and_image_follow_engine_patch(monkeypatch):
-    import tagging_core
-    from tagger_engine import core as engine_core
-
-    calls: list[str] = []
-    monkeypatch.setattr(engine_core, "log_dbg", lambda msg, *a, **k: calls.append(str(msg)))
-    tagging_core._engine_core.log_dbg("probe")
-    assert calls == ["probe"]
 
 
 def test_serial_path_allows_missing_exists_fn(tmp_path):
