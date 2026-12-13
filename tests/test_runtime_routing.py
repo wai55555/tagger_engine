@@ -62,8 +62,12 @@ class _FakeOrt:
 
 def test_resolve_providers_directml_explicit(monkeypatch):
     ort = _FakeOrt(["DmlExecutionProvider", "CPUExecutionProvider"])
+    # DirectML 経路はアダプタ候補（高性能 → device_id 0）→ CPU の順で返す。
     assert prov.resolve_providers("directml", ort_module=ort) == [
-        "DmlExecutionProvider", "CPUExecutionProvider"]
+        ("DmlExecutionProvider", {"performance_preference": "high_performance"}),
+        ("DmlExecutionProvider", {"device_id": 0}),
+        "CPUExecutionProvider",
+    ]
 
 
 def test_resolve_providers_auto_amd_requires_ready_component(monkeypatch):
@@ -75,13 +79,155 @@ def test_resolve_providers_auto_amd_requires_ready_component(monkeypatch):
     monkeypatch.setattr(prov, "has_nvidia_gpu", lambda: False)
     monkeypatch.setattr(prov, "enumerate_gpu_vendor_ids", lambda: [0x1002])
     assert prov.resolve_providers("auto", ort_module=ort) == [
-        "DmlExecutionProvider", "CPUExecutionProvider"]
+        ("DmlExecutionProvider", {"performance_preference": "high_performance"}),
+        ("DmlExecutionProvider", {"device_id": 0}),
+        "CPUExecutionProvider",
+    ]
 
 
 def test_make_session_directml_failure_falls_back_to_cpu(monkeypatch):
     ort = _FakeOrt(["DmlExecutionProvider", "CPUExecutionProvider", "FAIL_DML"])
     session = prov.make_session(Path("x.onnx"), prefer="directml", ort_module=ort)
     assert session.get_providers() == ["CPUExecutionProvider"]
+
+
+class _FakeSessionOptions:
+    def __init__(self):
+        self.enable_mem_pattern = True
+        self.execution_mode = "ORT_PARALLEL"
+        self.intra_op_num_threads = 4
+
+
+class _FakeAdapterOrt:
+    """DirectML の候補ごとに実効 provider を切り替える偽 ORT。
+
+    ``plan`` は InferenceSession 呼び出し順の期待結果で、"dml" / "cpu" / "raise"。
+    """
+
+    __version__ = "1.23.0"
+    SessionOptions = _FakeSessionOptions
+
+    class ExecutionMode:
+        ORT_SEQUENTIAL = "ORT_SEQUENTIAL"
+        ORT_PARALLEL = "ORT_PARALLEL"
+
+    def __init__(self, plan):
+        self.plan = list(plan)
+        self.calls = []
+
+    def get_available_providers(self):
+        return ["DmlExecutionProvider", "CPUExecutionProvider"]
+
+    def InferenceSession(self, model_path, sess_options=None, providers=None):
+        requested = list(providers or [])
+        self.calls.append((requested, sess_options))
+        step = self.plan[min(len(self.calls) - 1, len(self.plan) - 1)]
+        if step == "raise":
+            raise RuntimeError("adapter session exploded")
+
+        class _Sess:
+            def get_providers(self):
+                if step == "dml":
+                    return ["DmlExecutionProvider", "CPUExecutionProvider"]
+                return ["CPUExecutionProvider"]
+
+        return _Sess()
+
+
+def test_directml_high_performance_success_is_not_retried():
+    ort = _FakeAdapterOrt(["dml"])
+    session = prov.make_session(Path("x.onnx"), prefer="directml", ort_module=ort)
+    assert session.get_providers()[0] == "DmlExecutionProvider"
+    assert [call[0] for call in ort.calls] == [
+        [("DmlExecutionProvider", {"performance_preference": "high_performance"})]]
+    assert prov.last_runtime_fallback_reason() is None
+
+
+def test_directml_silent_cpu_retries_with_device_zero():
+    """.get_providers() が DML でない静かな CPU 落ちは次の候補で作り直す。"""
+    ort = _FakeAdapterOrt(["cpu", "dml"])
+    session = prov.make_session(Path("x.onnx"), prefer="directml", ort_module=ort)
+    assert session.get_providers()[0] == "DmlExecutionProvider"
+    assert [call[0] for call in ort.calls] == [
+        [("DmlExecutionProvider", {"performance_preference": "high_performance"})],
+        [("DmlExecutionProvider", {"device_id": 0})],
+    ]
+    assert prov.last_runtime_fallback_reason() is None
+
+
+def test_directml_both_candidates_silently_cpu_returns_cpu_session():
+    ort = _FakeAdapterOrt(["cpu", "cpu"])
+    session = prov.make_session(Path("x.onnx"), prefer="directml", ort_module=ort)
+    assert session.get_providers() == ["CPUExecutionProvider"]
+    assert len(ort.calls) == 3
+    assert ort.calls[-1][0] == ["CPUExecutionProvider"]
+    reason = prov.last_runtime_fallback_reason()
+    assert reason and "no DirectML adapter is in effect" in reason
+
+
+def test_directml_exception_moves_to_next_candidate():
+    ort = _FakeAdapterOrt(["raise", "dml"])
+    session = prov.make_session(Path("x.onnx"), prefer="directml", ort_module=ort)
+    assert session.get_providers()[0] == "DmlExecutionProvider"
+    assert [call[0] for call in ort.calls] == [
+        [("DmlExecutionProvider", {"performance_preference": "high_performance"})],
+        [("DmlExecutionProvider", {"device_id": 0})],
+    ]
+
+
+def test_directml_all_candidates_raising_falls_back_to_cpu():
+    ort = _FakeAdapterOrt(["raise", "raise", "cpu"])
+    session = prov.make_session(Path("x.onnx"), prefer="directml", ort_module=ort)
+    assert session.get_providers() == ["CPUExecutionProvider"]
+    assert len(ort.calls) == 3
+    assert ort.calls[-1][0] == ["CPUExecutionProvider"]
+
+
+def test_directml_final_cpu_failure_propagates():
+    class _FakeOrtCpuFails(_FakeAdapterOrt):
+        def InferenceSession(self, model_path, sess_options=None, providers=None):
+            requested = list(providers or [])
+            self.calls.append((requested, sess_options))
+            if requested == ["CPUExecutionProvider"]:
+                raise RuntimeError("cpu session exploded")
+            raise RuntimeError("adapter session exploded")
+
+    with pytest.raises(RuntimeError, match="cpu session exploded"):
+        prov.make_session(Path("x.onnx"), prefer="directml", ort_module=_FakeOrtCpuFails([]))
+
+
+def test_directml_session_options_are_hardened_and_preserve_others():
+    options = _FakeSessionOptions()
+    ort = _FakeAdapterOrt(["dml"])
+    prov.make_session(Path("x.onnx"), sess_options=options, prefer="directml", ort_module=ort)
+    assert ort.calls[0][1] is options
+    assert options.enable_mem_pattern is False
+    assert options.execution_mode == _FakeAdapterOrt.ExecutionMode.ORT_SEQUENTIAL
+    # DirectML 以外の項目は触らない。
+    assert options.intra_op_num_threads == 4
+
+
+def test_directml_creates_session_options_when_none():
+    ort = _FakeAdapterOrt(["dml"])
+    prov.make_session(Path("x.onnx"), prefer="directml", ort_module=ort)
+    used = ort.calls[0][1]
+    assert isinstance(used, _FakeSessionOptions)
+    assert used.enable_mem_pattern is False
+    assert used.execution_mode == _FakeAdapterOrt.ExecutionMode.ORT_SEQUENTIAL
+
+
+def test_cpu_route_providers_stay_names_only():
+    ort = _FakeOrt(["DmlExecutionProvider", "CPUExecutionProvider"])
+    assert prov.resolve_providers("cpu", ort_module=ort) == ["CPUExecutionProvider"]
+
+
+def test_cuda_route_providers_stay_names_only():
+    ort = _FakeOrt(["CUDAExecutionProvider", "CPUExecutionProvider"])
+    assert prov.resolve_providers("cuda", ort_module=ort) == [
+        "CUDAExecutionProvider", "CPUExecutionProvider"]
+    session = prov.make_session(Path("x.onnx"), prefer="cuda", ort_module=ort)
+    assert session.get_providers() == ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    assert prov.last_runtime_fallback_reason() is None
 
 
 def test_prompt_kind_for_device():

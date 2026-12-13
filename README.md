@@ -60,6 +60,21 @@ installed".
 The public surface is listed in `tagger_engine/__init__.py`'s docstring.
 Everything else is internal and may change without notice.
 
+### DirectML adapter selection
+
+On the DirectML route `resolve_providers()` returns a candidate chain instead of
+a flat name list — `(`DmlExecutionProvider`, {"performance_preference":
+"high_performance"})`, then `(`DmlExecutionProvider`, {"device_id": 0})`, then
+`CPUExecutionProvider` — and `make_session()` retries the next candidate when a
+session raises **or** when the effective provider comes back as something other
+than `DmlExecutionProvider` (an invalid adapter option makes ONNX Runtime run
+silently on the CPU). Each failure is recorded in
+`last_runtime_fallback_reason()`. DirectML attempts always force
+`enable_mem_pattern = False` and `execution_mode = ORT_SEQUENTIAL`, keeping every
+other `SessionOptions` field the caller set. CUDA and CPU routes are unchanged,
+and no adapter name is guaranteed or reported. See
+[tagger_engine/README.md](tagger_engine/README.md#gpu--directml-routing).
+
 ## Development
 
 ```bash

@@ -86,6 +86,36 @@ print(tagger_engine.tagger_identity(built.tagger))
   including enumeration failure -> DirectML), then the other GPU route,
   then CPU. Explicit `cuda` / `directml` requests try that provider and
   fall back to CPU with a logged reason when unavailable.
+- `resolve_providers()` returns `list[str | tuple[str, dict]]`: provider names
+  for the CUDA and CPU routes, and a **candidate chain** for the DirectML
+  route. The chain is, in order:
+
+  1. `("DmlExecutionProvider", {"performance_preference": "high_performance"})`
+  2. `("DmlExecutionProvider", {"device_id": 0})`
+  3. `"CPUExecutionProvider"`
+
+  Only the DirectML route is affected; CUDA and CPU return exactly the same
+  lists as before.
+- `make_session()` walks the DirectML chain one candidate at a time and treats
+  a candidate as **failed** when creating the session raises, or when
+  `session.get_providers()[0]` is not `DmlExecutionProvider`. The second check
+  is mandatory: an invalid provider option does not raise in ONNX Runtime, it
+  silently runs on the CPU, so only the effective provider proves the adapter
+  option was honoured. Each failure is recorded via
+  `last_runtime_fallback_reason()` and the next candidate is tried; if the CPU
+  candidate itself fails, that exception propagates.
+- Every DirectML candidate gets `enable_mem_pattern = False` and
+  `execution_mode = ORT_SEQUENTIAL` (DirectML cannot use memory patterns or
+  parallel execution). A `sess_options` object supplied by the caller is reused
+  and only those two fields are overwritten, so e.g. `intra_op_num_threads`
+  survives; when `sess_options` is `None` a new `SessionOptions` is created for
+  the DirectML attempts. The final CPU fallback session is created with the
+  options the caller passed.
+- The engine does **not** guarantee which physical adapter is used, nor that an
+  adapter name is reported anywhere: the candidate options are hints, and
+  `tagger_identity()`'s `providers` entry lists provider **names only** (no
+  provider option dicts, no adapter id). Callers must not derive a device
+  identity from it.
 - The app entry calls `tagger_engine.providers.preload_gpu_dlls()` before
   creating inference sessions so downloaded provider DLLs can be mirrored into
   `capi/`. `tagger_engine` itself imports onnxruntime at import time; a source
