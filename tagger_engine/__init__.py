@@ -1,26 +1,64 @@
 """tagger-engine: ONNX tagger engine extracted as an independent package.
 
-Qt 非依存。利用側が触るのはこのモジュールの公開名だけを想定する
-（内部モジュールの直接参照は利用側に要求しない）。
+Qt 非依存。公開面は README の「Public API contract」節で宣言しており、
+保証範囲は次の 3 層に分かれる（README が正、ここはその要約）。
 
-公開API:
-- ``build_tagger``: モデルIDと置き場からタガーを構築する（失敗は例外か非対応理由）
-- ``run_tagging``: 一括タグ付け（前処理プール＋バッチ推論、入出力はフック経由）
-- ``PipelineHooks`` / ``PipelineResult`` / ``ItemStatus`` / ``EngineItemContext``
-- ``OnnxTagger`` / ``InferenceConfig`` / ``build_inference_config``
-- ``load_selected_tags`` / ``discover_labels_csv`` / ``filter_tags_by_solo_rule``
-- ``resolve_batch_workers`` / ``seed_thresholds_limits`` / ``auto_batch_value`` / ``auto_workers_value``
-- ``classify_provider`` / ``make_session`` / ``resolve_providers`` / ``preload_gpu_dlls``
-  ``resolve_providers`` の戻り型は ``list[str | tuple[str, dict]]``（DirectML
-  経路のみアダプタ候補のタプルを含む）。注釈にはこの形か
-  ``tagger_engine.providers.ProviderSpec``（要素型の別名。保証外）を使う。
+層A（公開API契約として保証。削除・改名・引数の意味変更・戻り値や語彙の変更は
+破壊的変更）:
+- 構築: ``build_tagger`` / ``BuildResult``（``kind`` は ok / missing /
+  unknown_model / unsupported / error。失敗は例外ではなく kind / reason で返す）。
+  ``tagger`` を使えるのは kind が ok のときだけ。unsupported は「非 tagger 型で
+  tagger=None」「構築済みだが推論不可で tagger 非None」の 2 形態、missing は
+  モデルファイル欠落のほか構築時の FileNotFoundError（タグCSV欠落等。entry と
+  model_path は None）も含む
+- 一括: ``collect_tag_results`` / ``TaggingResults`` / ``run_tagging`` /
+  ``PipelineHooks`` / ``PipelineResult`` / ``EngineItemContext`` / ``ItemStatus``
+- 単一・生スコア: ``OnnxTagger.prepare_one`` / ``infer_prepared`` /
+  ``infer_prepared_scores`` / ``tag_image_file``。公開属性は
+  ``effective_provider`` / ``session_providers`` / ``input_batch_dim`` /
+  ``unsupported_reason`` / ``model_id`` / ``tags`` / ``inference_config``
+- 型: ``TagResult`` / ``TagPrediction`` / ``TagMeta`` / ``TagCategory`` /
+  ``PreparedItem`` / ``InferenceConfig`` / ``ModelEntry`` / ``OnnxTagger``
+- レジストリ・設定: ``discover_models`` / ``get_model_entry`` /
+  ``primary_onnx_file_name`` / ``build_inference_config`` /
+  ``load_selected_tags`` / ``discover_labels_csv`` / ``filter_tags_by_solo_rule``
+- 閾値・自動値: ``seed_thresholds_limits`` / ``thresholds_limits_for_tagger`` /
+  ``model_default_threshold`` / ``model_default_limit`` /
+  ``resolve_batch_workers`` / ``auto_batch_value`` / ``auto_workers_value``
+- 版・実効値: ``__version__`` / ``engine_version()`` / ``ort_version()`` /
+  ``preprocess_version()`` / ``PREPROCESS_VERSION`` / ``tagger_identity()``
+- ログ注入: ``set_log_fn``
+
+層B（配布統合API。保証するが、変更はマイナー版で可・CHANGELOG 必須）:
 - ``prepare_runtime`` / ``prepare_failure_reason``: ORT を import する前に呼ぶ
-  差し替えブートストラップ（DirectML コア含む）。``make_session`` / ``build_tagger``
-  は未ロード時に内部でこれを呼ぶため、通常は意識しなくてよい
-- ``discover_models`` / ``get_model_entry`` / ``primary_onnx_file_name`` / ``ModelEntry``
-- 版情報: ``__version__`` / ``engine_version()`` / ``ort_version()`` / ``preprocess_version()``
-- 実効値: タガー属性 ``effective_provider`` / ``input_batch_dim`` / ``unsupported_reason``
+  差し替えブートストラップ（DirectML コア含む）。``make_session`` /
+  ``build_tagger`` は未ロード時に内部でこれを呼ぶため通常は意識しなくてよい
+- ``preload_gpu_dlls`` / ``set_default_base_dir``（基準ディレクトリはパス注入。
+  ``set_default_base_dir`` が取るのはパスではなく「基準ディレクトリを返す
+  引数なし callable」。未注入時の既定はパッケージ親ディレクトリで、
+  カレントディレクトリは使わない）
+- ``make_session`` / ``resolve_providers``（戻り型は
+  ``list[str | tuple[str, dict]]``。注釈にはこの形か、要素型の別名
+  ``tagger_engine.providers.ProviderSpec``（別名自体は保証外）を使う） /
+  ``classify_provider`` / ``GPU_PROVIDER_NAMES`` /
+  ``last_runtime_fallback_reason``（単一スロット。候補失敗は上書きされ、
+  DirectML 成功時は候補分だけ消え、auto の経路レベル理由は残る）
+- ``tagger_engine.providers``: ``gpu_runtime_dir`` / ``gpu_runtime_ready`` /
+  ``gpu_runtime_partial`` / ``route_from_vendor_ids`` /
+  ``resolve_runtime_route`` / ``prompt_kind_for_device`` /
+  ``enumerate_gpu_vendor_ids`` / ``has_nvidia_gpu``
+
+保証外:
+- 上記以外の名前、``tagger_engine.text_io`` 全体、層B に挙げた
+  ``tagger_engine.providers`` 以外のサブモジュール直接参照、アンダースコア名。
+- ``__all__`` に残っているが上記 2 層に無い名前は「保証外だが import 可」:
+  ``DEFAULT_CHARACTER_THRESHOLD`` / ``DEFAULT_TAG_OUTPUT_CAP`` /
+  ``flatten_alpha_to_rgb`` / ``make_cpu_session_options`` /
+  ``normalize_hidden_onnx_value`` / ``pixai_fallback_entry`` /
+  ``resampling_filter``。``__all__`` からの削除は次の破壊的変更（0.2.0）に
+  相乗りさせる（現行 54 名）。
 """
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -170,9 +208,14 @@ __all__ = [
 class BuildResult:
     """ビルダーの戻り値。構築失敗は例外ではなく理由として返す。
 
-    kind は機械可読な種別: "ok"（構築成功・対応）/ "missing"（モデル
-    ファイル欠落）/ "unknown_model"（未知IDで後退先なし）/
-    "unsupported"（構築できたが非対応、tagger は非None）/ "error"（その他）。
+    kind は機械可読な種別（使えるのは "ok" のときだけ）:
+      "ok"（構築成功・対応）/
+      "missing"（モデルファイル欠落。加えて構築中の FileNotFoundError も
+        ここに来る＝タグCSV欠落などで、その場合は entry と model_path が None）/
+      "unknown_model"（未知IDで後退先なし、tagger と entry は None）/
+      "unsupported"（非対応。2形態あり、entry.model_type が tagger 以外なら
+        tagger は None、構築できたが推論できない場合は tagger は非None）/
+      "error"（その他。安全でないファイル名を含む）。
     reason は表示用の詳細文字列。
     """
     tagger: OnnxTagger | None
@@ -273,7 +316,6 @@ def build_tagger(
     レジストリのマニフェストに従う。entry の model_dir を正とし、
     タグCSV探索も同じ基準（モデルファイルの親）で行う。旧配置の
     PixAI（models_root 配下に無い）は fallback_model_path があればそちらを使う。
-    captioner エントリはタガーとして構築せず unsupported で返す。
     構築失敗は例外にせず kind/reason で返す（呼び出し側を止めない）。
     """
     models_root = Path(models_root)
