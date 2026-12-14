@@ -6,10 +6,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-14
+
 ### Added
 
-- DirectML sessions now ask for a high-performance adapter first and fall back
-  per candidate: `("DmlExecutionProvider", {"performance_preference":
+- DirectML sessions ask for a high-performance adapter first and fall back per
+  candidate: `("DmlExecutionProvider", {"performance_preference":
   "high_performance"})`, then `("DmlExecutionProvider", {"device_id": 0})`, then
   the CPU session. A candidate counts as failed when creating the session raises
   or when `session.get_providers()[0]` is not `DmlExecutionProvider`, because an
@@ -21,22 +23,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `last_runtime_fallback_reason()` keeps a route-level `auto` fallback reason
   when a DirectML candidate later succeeds, and the final CPU reason carries the
   last candidate failure's detail.
+- `README.md` declares the public API contract: the guaranteed layer A names,
+  the distribution-integration layer B names, the explicitly unguaranteed
+  surface (including the `__all__` names kept "unguaranteed but importable"
+  until the next breaking release), the behaviour contracts (no import side
+  effects, per-hook exception handling, cancellation/threading semantics,
+  multiprocess usage), the provider responsibilities, and the versioning and
+  compatibility policy.
+- `tests/test_public_api_contract.py` pins that declaration: the `__all__` name
+  set, importability of every guaranteed name, the per-section README name
+  lists (and that no name is listed under the wrong layer), callable tagger
+  methods, `__version__` / `requires-python` / the ONNX Runtime pins against
+  `pyproject.toml`, the `tagger_identity()` key set, and the entry-point
+  signatures and defaults.
+- `tagger_engine/__init__.py`'s module docstring now uses the same layer A /
+  layer B / unguaranteed structure as the README.
+
+### Changed
+
+- Stopping a run now reports the items it cannot reach as `cancelled` with
+  reason `stopped` (the serial path already did), and a final progress callback
+  reports `total`/`total`, so progress always reaches the end.
+- The README usage example matches the real API: `BuildResult`'s fields, the
+  `ok` / `missing` / `unknown_model` / `unsupported` / `error` vocabulary, the
+  required `PipelineHooks` arguments, `run_tagging`'s arguments, and
+  `exists_fn` receiving the output path.
+- The contract now describes the code as it is instead of as intended:
+  per-hook exception behaviour, the `auto` routing preconditions and its silent
+  CPU return, `make_session`'s own failure modes, `set_default_base_dir` taking
+  a callable, `base_dir`'s default, the multiprocess preparation being re-run by
+  construction, the `missing` / `unsupported` field matrix, and the
+  `tagger_identity()` key set.
 
 ### Breaking
 
 - `resolve_providers()` now returns `list[str | tuple[str, dict]]` instead of
   `list[str]`: the DirectML route returns a candidate chain whose first two
-  entries are `(name, provider_options)` tuples. Callers that hand the result
-  straight to `onnxruntime.InferenceSession` / `make_session` are unaffected.
-  Otherwise, read a name with `entry[0] if isinstance(entry, tuple) else entry`
-  (annotate as `list[str | tuple[str, dict]]`, or use the
+  entries are `(name, provider_options)` tuples. `onnxruntime.InferenceSession`
+  accepts that list as it is, and `make_session` builds it internally, so
+  neither caller has to change. Code that inspects the returned list itself
+  must handle the tuples: read a name with
+  `entry[0] if isinstance(entry, tuple) else entry`, and annotate as
+  `list[str | tuple[str, dict]]` (or use the
   `tagger_engine.providers.ProviderSpec` element alias). Nothing else in the
   list — CUDA and CPU routes — changed shape.
-
-### Notes
-
-- No version number change; the DirectML adapter order stays best effort and no
-  adapter name is guaranteed.
+- Seven names that were never part of the declared surface are no longer in
+  `__all__` and are no longer re-exported at the package root:
+  `DEFAULT_CHARACTER_THRESHOLD`, `DEFAULT_TAG_OUTPUT_CAP`,
+  `flatten_alpha_to_rgb`, `make_cpu_session_options`,
+  `normalize_hidden_onnx_value`, `pixai_fallback_entry`,
+  `resampling_filter`. `__all__` now lists the 47 layer A / layer B names only.
+  Migration: import them from the submodule that defines them
+  (`tagger_engine.core` for all but the first and `pixai_fallback_entry`,
+  which live in `tagger_engine.registry`). They remain unguaranteed — the
+  submodules may change — so prefer the public tags/thresholds helpers.
 
 ## [0.1.0] - 2026-12-13
 
@@ -72,3 +112,5 @@ Qt-free package.
   for provenance and the exact source commit.
 
 [0.1.0]: https://github.com/wai55555/tagger_engine/releases/tag/v0.1.0
+[0.2.0]: https://github.com/wai55555/tagger_engine/releases/tag/v0.2.0
+[Unreleased]: https://github.com/wai55555/tagger_engine/compare/v0.2.0...HEAD

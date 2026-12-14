@@ -42,7 +42,7 @@ def test_engine_imports_without_pyside6(tmp_path):
         cwd=tmp_path,
     )
     assert proc.returncode == 0, proc.stderr
-    assert "0.1.0" in proc.stdout
+    assert "0.2.0" in proc.stdout
 
 
 def test_engine_import_has_no_file_side_effects(tmp_path):
@@ -161,13 +161,51 @@ def test_public_api_stop_cancels_remaining(tmp_path):
     assert statuses["c_2.png"] == "cancelled"
 
 
+def test_stop_marks_remaining_as_cancelled_with_reason(tmp_path):
+    """停止で残った件は cancelled + reason="stopped"（直列経路と同じ語彙）。"""
+    paths = _paths(tmp_path, ["a_0.png", "b_1.png", "c_2.png"])
+    state = {"stop": False}
+
+    def progress(done, total):
+        state["stop"] = True
+
+    result = run_tagging(
+        _FakeTagger(), paths, thresholds={}, max_tags={},
+        batch_setting=1, workers_setting=1, hooks=_hooks(tmp_path, []),
+        progress_cb=progress, stop_checker=lambda: state["stop"], stats={},
+    )
+    cancelled = [item for item in result.items if item.status == "cancelled"]
+    assert len(cancelled) == 2
+    assert {item.path.name for item in cancelled} == {"b_1.png", "c_2.png"}
+    assert {item.reason for item in cancelled} == {"stopped"}
+    assert result.stopped_at == 1
+
+
+def test_progress_reaches_total_after_stop(tmp_path):
+    """停止しても最終進捗は total/total まで届く（打ち切りで止まらない）。"""
+    paths = _paths(tmp_path, ["a_0.png", "b_1.png", "c_2.png", "d_3.png"])
+    state = {"stop": False}
+    progress: list = []
+
+    def on_progress(done, total):
+        progress.append((done, total))
+        state["stop"] = True
+
+    run_tagging(
+        _FakeTagger(), paths, thresholds={}, max_tags={},
+        batch_setting=1, workers_setting=1, hooks=_hooks(tmp_path, []),
+        progress_cb=on_progress, stop_checker=lambda: state["stop"], stats={},
+    )
+    assert progress[-1] == (4, 4)
+
+
 def test_version_and_effective_values_are_retrievable():
-    assert tagger_engine.__version__ == "0.1.0"
-    assert tagger_engine.engine_version() == "0.1.0"
+    assert tagger_engine.__version__ == "0.2.0"
+    assert tagger_engine.engine_version() == "0.2.0"
     assert tagger_engine.preprocess_version()
     assert isinstance(tagger_engine.ort_version(), str)
     identity = tagger_engine.tagger_identity(_FakeTagger())
-    assert identity["engine_version"] == "0.1.0"
+    assert identity["engine_version"] == "0.2.0"
     assert identity["effective_provider"] == "CPUExecutionProvider"
     assert identity["tag_count"] == 1
     assert identity["input_size"] == 8
