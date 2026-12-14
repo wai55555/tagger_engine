@@ -266,13 +266,16 @@ CHANGELOG entry.
   - `exists_fn`: **fatal** during eligibility and during the ASK flush (it is
     re-checked there). In the stop sweep it is consulted only on the pipeline
     path and only for `mode="skip"` / resolver-less `mode="ask"`; an exception
-    there is fatal *after* the stop. The single exception is the pipeline's
-    write-time re-check: an ordinary exception there is caught by the write
-    step and becomes that item's `error`.
-  - `resolve_ask_fn`: **fatal** at the ASK flush (never called during
-    eligibility, the stop sweep or the write-time re-check). The serial path
-    calls it in its own eligibility phase, where an exception is fatal, and its
-    write-time re-check has no wrapper either.
+    there is fatal *after* the stop. The pipeline's write-time re-check is
+    wrapped by the write step, so an ordinary exception there becomes that
+    item's `error`; the serial path has no such wrapper there, so its write-time
+    `exists_fn` exception is fatal.
+  - `resolve_ask_fn`: **fatal** at the ASK flush and, in `mode="ask"`, at the
+    pipeline's write-time re-check (where an ordinary exception is caught by the
+    write step and becomes that item's `error`). It is not called during
+    eligibility or the stop sweep. The serial path calls it in its own
+    eligibility phase (fatal) and also at its write-time re-check without a
+    wrapper (fatal).
   - `progress_cb`, `log_fn`, `localize`, `stop_checker`: propagate on both
     paths — they are never caught. `log_fn` and `localize` are only used by the
     pipeline path: the serial fallback logs through the module logger and never
@@ -326,9 +329,9 @@ CHANGELOG entry.
   and counted in `errors`/`failed`; the duplicate/existing distinction is not
   made once the stop is seen.
 - `PipelineHooks.mode` is one of `overwrite` (default), `append`, `skip`,
-  `ask`; the pipeline path rejects nothing explicitly — an unknown value simply
-  matches none of the branches, and the serial fallback does not validate it
-  either (it behaves like `overwrite`). `ItemStatus.status` is one of `written`, `unchanged`, `corrupt`,
+  `ask`; neither path validates it. An unknown value matches none of the
+  branches, so the item keeps `decision = None` and is still written on both
+  paths — it is not treated as `overwrite` (no decision is recorded). `ItemStatus.status` is one of `written`, `unchanged`, `corrupt`,
   `error`, `skipped_existing`, `skipped_duplicate`, `cancelled`; `reason` is a
   human-readable string and is never machine-parsed. `PipelineResult.errors`
   counts every item with `status` `error` / `corrupt` / `cancelled`.
@@ -383,8 +386,10 @@ CHANGELOG entry.
   happens before the first import. The side effect is skipped when an explicit
   module is passed, when onnxruntime is already loaded, and when the value
   resolves to `cpu` (`cpu` returns before the preparation call). `make_session`
-  is a different entry point: it calls `prepare_runtime(base_dir, device=prefer)`
-  itself *before* resolving providers, so `make_session(prefer="cpu")` still
+  is a different entry point: when it is called with the default module and
+  onnxruntime is not yet loaded it calls
+  `prepare_runtime(base_dir, device=prefer)` itself *before* resolving providers,
+  so in that case `make_session(prefer="cpu")` still
   runs the preparation (the core restore path) while `resolve_providers("cpu")`
   does not.
 - `resolve_providers()` clears the reason slot on entry, so an early CPU
@@ -404,16 +409,24 @@ CHANGELOG entry.
   `ImportError` when onnxruntime is unavailable, and a CPU session creation
   failure propagates to the caller. Only the CPU fallback *after* a failed GPU
   attempt is swallowed.
-- Runtime restore scope (what `prepare_runtime` reports and what it ignores).
-  Restore targets are the required `capi/` files, files the manifest declares
-  for `capi/`, and files with a leftover record. For those targets: someone
-  else's file (not provably ours) is left alone and is *silent*, and a `.bak`
-  without a usable version stamp is reported. Outside that base set, a stray
-  `.bak` is reported as residue (`runtime_residue_notes()`) but does not block
-  the verified restores, and provider DLLs that were merely copied in are
-  exempt from the residue check only in that outside-base-set case. A
-  `DirectML.dll` that is never copied into `capi/` is not a restore target, so
-  a `.bak` next to it can keep being reported until it is removed by hand.
+- Runtime restore scope (what `prepare_runtime` restores, reports and ignores).
+  The restore set is the required `capi/` files, the files the manifest declares
+  for `capi/`, and files with a leftover record; `<name>.bak` stems are added as
+  *candidates* so a manifest-less leftover is still noticed. Inside the restore
+  set: a file that is provably ours (or missing) is restored when its `.bak` has
+  a usable version stamp, a `.bak` without a usable stamp is reported, a swapped
+  file with no `.bak` at all is reported, and a file that is not provably ours
+  is left untouched **silently** (a stale `.bak` next to someone else's file is
+  not used to overwrite it). Outside the restore set: a name whose `.bak` exists
+  (with or without a destination, stamped or not) is never restored and never
+  blocks the verified restores; it is recorded as residue and logged instead.
+  Provider DLLs that were merely copied in are exempt from that residue note
+  only in this outside-set case. A `DirectML.dll` that is never copied into
+  `capi/` is therefore outside the restore set: a `.bak` next to it is a residue
+  note (not a restoration), and no `capi/` file is touched. `runtime_residue_notes()`
+  is a diagnostic helper (not part of the guaranteed surface); it is refreshed at
+  the start of every `prepare_runtime` call, so a launch that never reaches the
+  restore path (for example a DirectML-ready run) reports no stale residue.
 - Distribution logistics (DLL mirroring, manifest repair, core swapping) are
   done by the engine through injected paths; downloading and producing the
   distribution artifacts is the application's job. Swapping must happen before
