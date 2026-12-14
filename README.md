@@ -202,12 +202,15 @@ CHANGELOG entry.
   every underscore-prefixed name, and any submodule import other than the layer
   B names listed for `tagger_engine.providers` (other submodules are internal
   and may be renamed at any time).
-- Names that are still in `__all__` but are not part of layer A or layer B are
-  **not guaranteed but importable**: `DEFAULT_CHARACTER_THRESHOLD`,
-  `DEFAULT_TAG_OUTPUT_CAP`, `flatten_alpha_to_rgb`, `make_cpu_session_options`,
-  `normalize_hidden_onnx_value`, `pixai_fallback_entry`, `resampling_filter`.
-  They are kept in `__all__` (54 names in total) so that their removal can ride
-  on the next breaking change (0.2.0) instead of happening silently.
+- These names are not part of either layer and are **no longer in `__all__`**:
+  `DEFAULT_CHARACTER_THRESHOLD`, `DEFAULT_TAG_OUTPUT_CAP`,
+  `flatten_alpha_to_rgb`, `make_cpu_session_options`,
+  `normalize_hidden_onnx_value`, `pixai_fallback_entry`,
+  `resampling_filter`. 0.2.0 removed them from `__all__` (and stopped
+  re-exporting them at the package root); import them from the submodule that
+  defines them (`tagger_engine.core`, `tagger_engine.registry`) if needed.
+  They stay unguaranteed there — the submodule itself may change. `__all__`
+  now holds 47 names: the layer A and layer B surface only.
 
 ### Behaviour contract
 
