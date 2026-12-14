@@ -504,6 +504,40 @@ def _has_required_kind_files(files: list[dict], kind: str | None) -> bool:
     return True
 
 
+def _ready_files_for_kind(root: Path, data: dict, kind_entry: Any, kind: str,
+                          ort_module: Any) -> list[dict] | None:
+    """kinds 形式の 1 種別を検証し、揃っていれば正規化したファイル列を返す。"""
+    if not isinstance(kind_entry, dict):
+        return None
+    files = kind_entry.get("files")
+    if not isinstance(files, list) or not files:
+        return None
+    manifest_version = kind_entry.get("ort_version") or data.get("ort_version")
+    # 版照合は import 前でも効かせる（ロード済みでなくてもインストール版を引く）。
+    if not _manifest_version_matches(manifest_version, ort_module):
+        return None
+    normalized: list[dict] = []
+    for entry in files:
+        if not isinstance(entry, dict):
+            return None
+        name = entry.get("name")
+        if not isinstance(name, str) or not _is_safe_filename(name):
+            return None
+        try:
+            if not (root / name).is_file():
+                return None
+        except OSError:
+            return None
+        if not _core_entry_ok(root, entry):
+            return None
+        _norm = {"name": name, "location": entry.get("location", "gpu_runtime")}
+        _sha = entry.get("sha256")
+        if isinstance(_sha, str) and _sha:
+            _norm["sha256"] = _sha
+        normalized.append(_norm)
+    return normalized if _has_required_kind_files(normalized, kind) else None
+
+
 def _read_ready_files(base_dir: Path | None = None, *, ort_module: Any = _ORT_DEFAULT,
                       kind: str | None = None) -> list[dict] | None:
     """gpu_runtime/ が「使える状態」か検証し、揃っているなら files のリストを返す。
@@ -541,37 +575,16 @@ def _read_ready_files(base_dir: Path | None = None, *, ort_module: Any = _ORT_DE
         return None
 
     kinds_data = data.get("kinds") if isinstance(data.get("kinds"), dict) else None
-    if kind is not None and kinds_data:
-        kind_entry = kinds_data.get(kind)
-        if not isinstance(kind_entry, dict):
+    if kinds_data:
+        # kind 未指定（公開の ready 判定など）は、完成している種別があれば ready。
+        # 指定時はその種別だけを見る。
+        candidates = [kind] if kind is not None else list(kinds_data)
+        for cand in candidates:
+            ready = _ready_files_for_kind(root, data, kinds_data.get(cand), cand, ort_module)
+            if ready is not None:
+                return ready
+        if kind is not None or not isinstance(data.get("files"), list):
             return None
-        files = kind_entry.get("files")
-        if not isinstance(files, list) or not files:
-            return None
-        manifest_version = kind_entry.get("ort_version") or data.get("ort_version")
-        # 版照合は import 前でも効かせる（ロード済みでなくてもインストール版を引く）。
-        if not _manifest_version_matches(manifest_version, ort_module):
-            return None
-        normalized: list[dict] = []
-        for entry in files:
-            if not isinstance(entry, dict):
-                return None
-            name = entry.get("name")
-            if not isinstance(name, str) or not _is_safe_filename(name):
-                return None
-            try:
-                if not (root / name).is_file():
-                    return None
-            except OSError:
-                return None
-            if not _core_entry_ok(root, entry):
-                return None
-            _norm = {"name": name, "location": entry.get("location", "gpu_runtime")}
-            _sha = entry.get("sha256")
-            if isinstance(_sha, str) and _sha:
-                _norm["sha256"] = _sha
-            normalized.append(_norm)
-        return normalized if _has_required_kind_files(normalized, kind) else None
     files = data.get("files")
     if isinstance(files, list) and files:
         manifest_kind = data.get("kind") or "cuda"
@@ -746,9 +759,21 @@ def _apply_directml_option_overrides(ort_mod: Any, options: Any) -> list[tuple[s
 
 
 def _restore_option_overrides(options: Any, saved: list[tuple[str, Any]]) -> None:
+    """補正した項目を元へ戻す（元に無かった属性は削除する）。
+
+    実 ORT の ``SessionOptions`` はこの 2 項目を必ず持つため ``delattr`` 経路には
+    入らない。属性を持たない duck-typed なオブジェクトでも呼び出し側の状態を
+    元通りに保つための分岐。
+    """
     for name, value in saved:
-        if value is not _OPTION_UNSET:
-            setattr(options, name, value)
+        if value is _OPTION_UNSET:
+            if hasattr(options, name):
+                try:
+                    delattr(options, name)
+                except AttributeError:
+                    pass
+            continue
+        setattr(options, name, value)
 
 
 def _try_create_session(
@@ -1103,6 +1128,15 @@ def _finish_pending_uninstall(base_dir: Path | None) -> bool:
                 os.replace(backup, dst)
                 _drop_backup(backup)  # stampだけ残るので消す（backup本体は移動済み）
                 continue
+            if not dst.is_file() and backup.is_file():
+                # 復元できない .bak しか残っていない: dst 欠落のまま黙って成功にしない。
+                _drop_backup(backup)
+                degraded_reason = (
+                    f"pending uninstall finished but {name} is missing and its backup "
+                    "cannot be restored (stale or unstamped); reinstall onnxruntime "
+                    "to repair")
+                log_dbg(f"prepare_runtime: {degraded_reason}")
+                continue
             if name in _REQUIRED_CAPI_FILES and (backup.is_file() or ours):
                 # コアDLL・Pythonバインディング・共有DLL: 使える .bak が無い状態で
                 # 消すと復元先が無く import 不能になる。我々の差し替えファイルなら
@@ -1191,24 +1225,31 @@ def _manifest_capi_names(root: Path) -> set[str]:
     return names
 
 
-def _restore_target_names(base_dir: Path | None, capi: Path) -> set[str]:
-    """復元対象の候補名。
+def _restore_target_names(base_dir: Path | None, capi: Path) -> tuple[set[str], set[str]]:
+    """復元対象の候補名と、そのうち「基準集合」に入る名前。
 
-    「差し替えで作られたファイル」に限る: 必須の capi ファイル、manifest が
-    ``location == "capi"`` と宣言している名前、capi/ に残る積み残し記録
-    （``<name>.leftover.json``）の名前。gpu_runtime/ 直下の全 dll/pyd は対象外
-    （``DirectML.dll`` のよう capi/ へ複製しないファイルを、差し替えていないのに
-    「バックアップ無し」と誤判定しないため）。
+    基準集合 = 必須の capi ファイル ∪ manifest が ``location == "capi"`` と
+    宣言している名前 ∪ capi/ に残る積み残し記録（``<name>.leftover.json``）の
+    名前。これに加えて capi/ に残る ``<name>.bak`` の語幹も対象にする
+    （manifest ごと消えても、差し替えの痕跡である .bak を無視しない）。
+    gpu_runtime/ 直下の全 dll/pyd は対象外（``DirectML.dll`` のよう capi/ へ
+    複製しないファイルを、差し替えていないのに問題化しないため）。
     """
     root = gpu_runtime_dir(base_dir)
-    names = set(_REQUIRED_CAPI_FILES)
-    names |= _manifest_capi_names(root)
+    base = set(_REQUIRED_CAPI_FILES)
+    base |= _manifest_capi_names(root)
     try:
         for record in capi.glob("*" + _LEFTOVER_SUFFIX):
-            names.add(record.name[: -len(_LEFTOVER_SUFFIX)])
+            base.add(record.name[: -len(_LEFTOVER_SUFFIX)])
     except OSError:
         pass
-    return names
+    names = set(base)
+    try:
+        for backup in capi.glob("*.bak"):
+            names.add(backup.name[: -len(".bak")])
+    except OSError:
+        pass
+    return names, base
 
 
 def _restore_original_core(base_dir: Path | None) -> str | None:
@@ -1229,7 +1270,8 @@ def _restore_original_core(base_dir: Path | None) -> str | None:
     root = gpu_runtime_dir(base_dir)
     problems: list[str] = []
     plans: list[tuple[Path, Path]] = []
-    for name in sorted(_restore_target_names(base_dir, capi)):
+    names, base_names = _restore_target_names(base_dir, capi)
+    for name in sorted(names):
         dst = capi / name
         backup = dst.with_name(dst.name + ".bak")
         try:
@@ -1239,6 +1281,9 @@ def _restore_original_core(base_dir: Path | None) -> str | None:
             problems.append(f"cannot inspect {name} ({exc!r})")
             continue
         if not dst_exists and not backup_exists:
+            continue
+        if name not in base_names and _is_added_capi_component(name):
+            # 追加されただけの provider DLL。import を壊さないので問題化しない。
             continue
         ours = bool(dst_exists and (_same_file(dst, root / name)
                                     or _is_known_component_copy(root, dst, name)
@@ -1250,7 +1295,13 @@ def _restore_original_core(base_dir: Path | None) -> str | None:
                     "exists to restore the original from; reinstall onnxruntime to repair")
             continue
         if dst_exists and not ours:
-            continue  # 他者のファイル（再インストール済みの原本など）。触らない。
+            if name in base_names:
+                continue  # 他者のファイル（再インストール済みの原本など）。触らない。
+            # 基準集合外なのに .bak だけが残っている＝差し替えの痕跡。沈黙しない。
+            problems.append(
+                f"a backup for {name} exists but the current file is not verifiably "
+                "our copy; leaving it in place (reinstall onnxruntime to repair)")
+            continue
         if _ort_loaded():
             problems.append("directml core restore deferred: onnxruntime already loaded")
             break
@@ -1268,7 +1319,8 @@ def _restore_original_core(base_dir: Path | None) -> str | None:
             _drop_backup(backup)
             _drop_leftover_record(dst)
         except OSError as exc:
-            return f"could not restore {dst.name} ({exc!r})"
+            return (f"could not restore {dst.name} ({exc!r}); the remaining swapped "
+                    "files are left in place and retried on the next launch")
     if plans:
         log_dbg("prepare_runtime: restored the original onnxruntime files from backup")
     return None
