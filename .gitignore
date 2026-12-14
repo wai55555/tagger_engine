@@ -1,8 +1,24 @@
-__pycache__/
-*.py[cod]
-.pytest_cache/
-.ruff_cache/
-*.egg-info/
-build/
-dist/
-.venv/
+# Whitelist: ignore everything by default and allow only what is
+# intentionally published. Working documents stay out unless they are
+# explicitly added here.
+*
+!/.gitignore
+!/.github/
+!/.github/workflows/
+!/.github/workflows/ci.yml
+!/CHANGELOG.md
+!/LICENSE
+!/MIGRATION.md
+!/README.md
+!/pyproject.toml
+!/pyrightconfig.json
+!/pytest.ini
+!/ruff.toml
+!/tagger_engine/
+!/tagger_engine/*.py
+!/tagger_engine/README.md
+!/tests/
+!/tests/*.py
+!/tools/
+!/tools/ci_baselines.json
+!/tools/ci_gate.py
