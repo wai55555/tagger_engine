@@ -6,6 +6,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Runtime preparation no longer succeeds silently when only a `.bak` is left
+  behind: a backup whose original cannot be verified is reported as a problem,
+  and deferred cleanup that finds the file missing with an unusable backup keeps
+  the degraded reason instead of dropping the backup quietly. A backup that is
+  added only because a file was copied in (provider DLLs) is still ignored, and
+  files that were never copied into `capi/` are still not treated as swapped.
+- A restore interrupted by an I/O error now says that the remaining swapped
+  files are left for the next launch (which completes them).
+- `gpu_runtime_ready()` without a provider accepts a complete kinds-only
+  manifest (one valid kind is enough) instead of reporting "not ready".
+- Aliased per-category caps (string name together with an enum / int slot for
+  the same category) now resolve deterministically to the enum / int value,
+  matching how thresholds already behaved.
+- Restoring a DirectML `SessionOptions` object removes the attributes the engine
+  had to add, so a duck-typed options object is returned to its original shape
+  (real ORT `SessionOptions` always has both fields and is unchanged).
+
+### Changed
+
+- The public API contract spells out the remaining details it left implicit:
+  path arguments vs the callable default base directory, the single-eligible
+  `auto` route and when the fallback reason is recorded or cleared, the
+  preparation side effect of `resolve_providers()`, the CUDA session-failure
+  reasons, per-phase fatal behaviour for `exists_fn` / `resolve_ask_fn`
+  (eligibility, ASK flush, stop sweep), the progress throttling rule on both
+  paths, `log_fn` / `localize` not being used by the serial path, the fatal
+  scope (cleanup-time and construction-time failures), the unsupported-tagger
+  pipeline mode, and the `mode` / `status` vocabularies. The install example
+  now shows the tag-plus-SHA pin the policy asks for.
+
 ## [0.2.1] - 2026-12-14
 
 ### Fixed
@@ -14,10 +46,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `onnxruntime_pybind11_state.pyd`, `onnxruntime_providers_shared.dll`, and any
   file the manifest declares for `capi/` or that carries a leftover record) from
   their version-stamped backups. All targets are validated first and nothing is
-  replaced when any of them has a problem, so a stale backup cannot leave a
-  half-restored set. Files that were merely copied in (provider DLLs) need no
-  backup, and files that were never copied into `capi/` are not treated as
-  swapped, so a second prepare no longer fails.
+  replaced when any of them fails validation, so a stale backup cannot change
+  only part of the set. An I/O error during the replacement itself can still
+  leave the remaining files swapped; those are reported and retried on the next
+  launch. Files that were merely copied in (provider DLLs) need no backup,
+  files that were never copied into `capi/` are not treated as swapped, and a
+  leftover `.bak` whose original cannot be restored is reported instead of
+  being ignored.
 - Deferred uninstall cleanup never deletes the core, the Python binding or the
   shared DLL when no usable backup exists; when the file is our swapped copy it
   is kept, the leftover provenance is recorded and a degraded reason is

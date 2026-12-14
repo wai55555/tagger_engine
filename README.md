@@ -20,10 +20,14 @@ pip install "tagger_engine[directml]"  # onnxruntime-directml (Windows only)
 
 All three extras pin ONNX Runtime to `1.23.0`. `requires-python = ">=3.10"`.
 
-For a pinned, unreleased state:
+Consumers pin the release tag **and** the commit it points at (see
+[Versioning and compatibility policy](#versioning-and-compatibility-policy)):
 
 ```bash
-pip install "git+https://github.com/wai55555/tagger_engine.git@v0.1.0"
+# tag pin
+pip install "git+https://github.com/wai55555/tagger_engine.git@v0.2.1"
+# commit pin (same release, immune to a moved tag)
+pip install "git+https://github.com/wai55555/tagger_engine.git@a19556f7cb0a195e93b62749a37da46b273705b8"
 ```
 
 ## Usage
@@ -195,9 +199,11 @@ Guaranteed, but a minor release may change it; every such change needs a
 CHANGELOG entry.
 
 - `prepare_runtime`, `prepare_failure_reason`, `preload_gpu_dlls`,
-  `set_default_base_dir`. Base directories are injected by the caller as paths.
-  `set_default_base_dir` takes a zero-argument **callable** returning the base
-  directory (not a path); it is used when a `base_dir` argument is omitted.
+  `set_default_base_dir`. A `base_dir` / `models_root` **argument** is a path;
+  the *default* base directory is injected as a zero-argument **callable** via
+  `set_default_base_dir` (not as a path) and is used when a `base_dir` argument
+  is omitted. Passing a path to `set_default_base_dir` fails at the first call
+  that needs it (the callable is invoked without arguments).
   Without injection the default is the parent of the package directory
   (`tagger_engine/..`), never the current working directory.
 - `make_session`, `resolve_providers`, `classify_provider`,
@@ -237,24 +243,36 @@ CHANGELOG entry.
   `collect_tag_results`) uses the batched pipeline when the tagger has the
   pipeline interface, and a serial `infer_batch` fallback otherwise. Both
   paths honour the contract; where they differ it is stated explicitly below.
+- A tagger whose `unsupported_reason` is set runs the pipeline path in
+  eligibility-only mode: no inference happens, batch/worker are forced to 1/1,
+  `stats["final_cap"]` is 0, and every eligible item is reported as `error`
+  carrying that reason.
 - Hook exceptions are not uniform — the contract depends on the hook and, for
   a few hooks, on which path and which phase is running:
   - `write_fn`: an ordinary exception (or an unknown return kind) becomes that
-    item's `error`, on both paths. `MemoryError` and other `BaseException`s
-    propagate.
-  - `on_accounted`: an exception is logged and ignored (the item is already
-    accounted for), on both paths. `MemoryError` propagates.
+    item's `error`, on both paths. If it already called the `account(...)`
+    callback before raising, the item stays counted as `written` (the write is
+    not un-accounted and is not counted twice). `MemoryError` and other
+    `BaseException`s propagate.
+  - `on_accounted`: an ordinary exception is logged and ignored (the item is
+    already accounted for), on both paths. `MemoryError` **and any other
+    `BaseException`** propagate, so a `KeyboardInterrupt` from this callback
+    aborts the run.
   - `relative_path_for`: pipeline path — **fatal**; serial path — that item's
     `error` and the run continues.
   - `output_path_for`, `ask_target_fn`: **fatal** on both paths.
-  - `exists_fn`, `resolve_ask_fn`: **fatal** during eligibility. On the
-    pipeline path they are called again immediately before the write, and an
-    ordinary exception there is caught by the write step and becomes that
-    item's `error` instead (`MemoryError` and other `BaseException`s still
-    propagate). The serial path has no such wrapper, so its write-time re-check
-    is fatal.
+  - `exists_fn`, `resolve_ask_fn`: **fatal** during eligibility, during the
+    ASK flush (`exists_fn` is re-checked, then `resolve_ask_fn` is called) and
+    during the stop sweep (`exists_fn` is consulted for `mode="skip"` and
+    resolver-less `mode="ask"`). The single exception is the write-time
+    re-check: on the pipeline path an ordinary exception there is caught by the
+    write step and becomes that item's `error` (or, for `exists_fn` in the
+    sweep, a fatal error *after* the stop). The serial path has no such
+    wrapper, so its write-time re-check is fatal.
   - `progress_cb`, `log_fn`, `localize`, `stop_checker`: propagate on both
-    paths — they are never caught.
+    paths — they are never caught. `log_fn` and `localize` are only used by the
+    pipeline path: the serial fallback logs through the module logger and never
+    calls them.
 - Fatal means different things per path:
   - Pipeline: `_fatal_cleanup` runs first. It accounts only the items already
     reached — the contiguous run from the current head whose eligibility
@@ -263,14 +281,23 @@ CHANGELOG entry.
     neither the status list nor `failed`. Then the exception is re-raised.
   - Serial: there is no cleanup; the exception propagates and the partially
     built `PipelineResult` is not returned.
+  - If `_fatal_cleanup` itself raises (for example a `log_fn` / `localize`
+    exception while finalizing a disposition), that new exception propagates
+    and replaces the original one as the exception the caller sees; the
+    original is not re-raised afterwards.
+  - Construction-time failures are not covered by this cleanup at all:
+    `OnnxTagger(...)` raises (`FileNotFoundError`, `ImportError`, session
+    creation errors) are reported through `build_tagger`'s `kind` / `reason`,
+    and `make_session` raises directly.
 - Hooks and progress callbacks are invoked serially from the coordinator
   thread. Preprocessing workers are owned by the engine and are always shut
   down on exit.
 - Progress is reported after an item is finally disposed of, throttled by a
-  budget. On the pipeline path a stop still ends with a `total`/`total`
-  callback; on the serial path the stop breaks out before the closing progress
-  call, so the last reported value is the last processed item and the run can
-  end below `total`.
+  budget: the pipeline calls back when `done % step == 0 or done == total`, and
+  the serial path when `(index + 1) % step == 0 or index == total - 1`. On the
+  pipeline path a stop still ends with a `total`/`total` callback; on the
+  serial path the stop breaks out before the closing progress call, so the last
+  reported value is the last processed item and the run can end below `total`.
 - On stop (pipeline path) items that were already inferred are still finalized
   and written out, so completed results are not lost. Exceptions:
   - an item already classified as `error` / `corrupt` keeps that status — the
@@ -293,6 +320,11 @@ CHANGELOG entry.
   already-existing outputs — is reported as `cancelled` with reason `stopped`
   and counted in `errors`/`failed`; the duplicate/existing distinction is not
   made once the stop is seen.
+- `PipelineHooks.mode` is one of `overwrite` (default), `append`, `skip`,
+  `ask`. `ItemStatus.status` is one of `written`, `unchanged`, `corrupt`,
+  `error`, `skipped_existing`, `skipped_duplicate`, `cancelled`; `reason` is a
+  human-readable string and is never machine-parsed. `PipelineResult.errors`
+  counts every item with `status` `error` / `corrupt` / `cancelled`.
 - Concurrent calls on the same tagger instance are not guaranteed; the caller
   serializes them.
 - Multiprocess: instances are constructed inside the process that uses them.
@@ -331,9 +363,18 @@ CHANGELOG entry.
   CPU. If no route is eligible, neither the probe nor the enumeration runs and
   CPU is returned; the slot was already cleared on entry, so
   `last_runtime_fallback_reason()` reports no reason for that path.
+- When exactly one route is eligible and it differs from the detected route,
+  the candidate list is not empty, so the probe/enumeration still runs and the
+  reason slot records `auto fell back from <detected> to <eligible>`; when the
+  single eligible route *is* the detected route the slot stays clear.
 - An explicit `cuda` / `directml` request is tried without the readiness gate
   when the provider is offered; when it is not offered, a reason is recorded
   and CPU is returned.
+- `resolve_providers()` has a preparation side effect: when it is called with
+  the default ONNX Runtime module and onnxruntime is not yet loaded, it calls
+  `prepare_runtime(base_dir, device=prefer)` before deciding, so the core swap
+  happens before the first import. An explicit module / an already loaded
+  onnxruntime skips that call.
 - `resolve_providers()` clears the reason slot on entry, so an early CPU
   return (`device="cpu"`, or `auto` with onnxruntime missing) reports no
   reason instead of a stale one; an explicit `cuda` / `directml` request with
@@ -341,7 +382,11 @@ CHANGELOG entry.
 - Fallback stops at the session. `make_session` retries on CPU when the session
   creation fails, but it does **not** try the other GPU route: `auto`'s
   "other GPU route" choice happens in `resolve_providers` before the session
-  exists.
+  exists. On the CUDA/CPU path that retry records
+  `<label>: session creation with [...] failed (...); retrying on CPU`, and a
+  session that was created but reports a different effective provider records
+  `<label>: requested [...] but the active provider is <name>; GPU inference is
+  not in effect`. (The DirectML path records its per-candidate reasons instead.)
 - `build_tagger` does not fail because of the device: an unusable GPU route
   becomes a CPU session. `make_session` itself can fail — it raises
   `ImportError` when onnxruntime is unavailable, and a CPU session creation
