@@ -129,6 +129,12 @@ def probe_image(path: Path | str) -> ImageHeader:
         header.error_kind = "load"
         header.error = f"{type(exc).__name__}: {exc}"
         return header
+    # Pillow の DecompressionBombError は Exception 直系で OSError ではない。
+    # ヘッダ確認の失敗は 1 件の load エラーとして扱い、全体を落とさない。
+    bomb = getattr(Image, "DecompressionBombError", None)
+    caught: tuple[type[BaseException], ...] = (OSError, ValueError, SyntaxError)
+    if isinstance(bomb, type) and issubclass(bomb, BaseException):
+        caught = caught + (bomb,)
     try:
         with Image.open(_core.long_path_str(target)) as opened:
             header.format = str(opened.format or "unknown").upper()
@@ -143,7 +149,7 @@ def probe_image(path: Path | str) -> ImageHeader:
                 orientation = None
             header.exif_rotation = orientation in (5, 6, 7, 8)
             alpha = _is_alpha_mode(header.mode, getattr(opened, "info", None))
-    except (OSError, ValueError, SyntaxError) as exc:
+    except caught as exc:
         header.error_kind = "load"
         header.error = f"{type(exc).__name__}: {exc}"
         return header

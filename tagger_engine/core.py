@@ -1429,22 +1429,33 @@ class OnnxTagger:
         shape_key = None
         padded = 0
         try:
+            # 各段は try/finally で測る。段が途中で失敗しても、その段が使った時間を
+            # 段別統計と inference_s / postprocess_s に残す（「失敗時も部分時間を
+            # 記録」の宣言どおり）。
             t0 = perf_counter()
-            batch, extras = self._stack_prepared(items)
-            stage.add("stack", perf_counter() - t0)
+            try:
+                batch, extras = self._stack_prepared(items)
+            finally:
+                stage.add("stack", perf_counter() - t0)
             shape_key = _shape_key(batch.shape)
             padded = max(0, int(batch.shape[0]) - n_items)
             t0 = perf_counter()
-            raw_scores = self._run_scores(batch, extras)
-            stage.add("session_run", perf_counter() - t0)
+            try:
+                raw_scores = self._run_scores(batch, extras)
+            finally:
+                stage.add("session_run", perf_counter() - t0)
             self._validate_score_shape(raw_scores, batch.shape[0])
             scores = raw_scores[:, :len(self.tags)] if raw_scores.shape[1] > len(self.tags) else raw_scores
             t0 = perf_counter()
-            activated = self._activate_scores(scores)
-            stage.add("activate", perf_counter() - t0)
+            try:
+                activated = self._activate_scores(scores)
+            finally:
+                stage.add("activate", perf_counter() - t0)
             t0 = perf_counter()
-            results = self._postprocess_scores(activated, thresholds, max_tags)
-            stage.add("select", perf_counter() - t0)
+            try:
+                results = self._postprocess_scores(activated, thresholds, max_tags)
+            finally:
+                stage.add("select", perf_counter() - t0)
         except BaseException:
             stage.finish(ok=False, shape_key=shape_key, real=n_items, padded=padded)
             raise

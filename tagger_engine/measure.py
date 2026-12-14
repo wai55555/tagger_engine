@@ -41,12 +41,18 @@ S0_SCHEMA_VERSION = 1
 COORDINATOR_STATES = (
     "eligibility",  # 適格判定（重複・既存・ASK 対象・ヘッダ確認）
     "inference",    # 推論（前処理待ちを含むコーディネータ側の推論局面）
-    "postprocess",  # 後処理（活性化・選別。現状は inference 内で内訳を別記録）
     "write",        # 書込
     "wait",         # future 完了待ち（ポーリング間隔を含む）
     "ask",          # ASK の解決待ち（resolver 呼び出し）
     "other",        # 上記以外（明示的に計上した区間のみ。残差では定義しない）
     "teardown",     # 終了処理（executor の shutdown 等）
+)
+# inference 状態の内訳（合計には足さない内数）。後処理はコーディネータ側で
+# 推論呼び出しの内側で起きるため、独立状態ではなく内数として記録する。
+COORDINATOR_SUBSET_STATES = (
+    "head_blocked",   # wait の内数
+    "budget_wait",    # wait の内数
+    "postprocess",    # inference の内数（core の postprocess_s）
 )
 
 # イベント → 状態の対応表。ここに無いイベントは other に落とすのではなく
@@ -56,8 +62,6 @@ EVENT_STATES: dict[str, str] = {
     "eligibility_end": "eligibility",
     "infer_start": "inference",
     "infer_end": "inference",
-    "postprocess_start": "postprocess",
-    "postprocess_end": "postprocess",
     "write_start": "write",
     "write_end": "write",
     "wait_start": "wait",
@@ -285,12 +289,16 @@ def physical_core_count() -> tuple[int | None, str]:
     try:
         if sys.platform.startswith("linux"):
             text = Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="replace")
-            phys = {m.group(1) for m in re.finditer(r"(?m)^physical id\s*:\s*(\d+)$", text)}
             cores = {m.group(1) for m in re.finditer(r"(?m)^cpu cores\s*:\s*(\d+)$", text)}
-            if phys and cores:
-                pairs = re.findall(r"(?ms)^physical id\s*:\s*(\d+).*?^cpu cores\s*:\s*(\d+)", text)
-                if pairs:
-                    return sum(int(c) for _, c in pairs), "proc_cpuinfo_physical_id_x_cpu_cores"
+            pairs = re.findall(
+                r"(?ms)^physical id\s*:\s*(\d+).*?^cpu cores\s*:\s*(\d+)", text)
+            if pairs:
+                # 論理 CPU ブロックごとに同じ組が繰り返されるため、physical id
+                # ごとに 1 回だけ数える（全ブロック合計だと論理コア数倍に膨らむ）。
+                per_package: dict[str, int] = {}
+                for physical_id, count in pairs:
+                    per_package[physical_id] = max(per_package.get(physical_id, 0), int(count))
+                return sum(per_package.values()), "proc_cpuinfo_physical_id_x_cpu_cores"
             if cores:
                 return sum(int(c) for c in cores), "proc_cpuinfo_cpu_cores"
         if sys.platform == "darwin":
@@ -436,6 +444,12 @@ def collect_fixture_metadata(paths: Any, *, augmented: set | None = None) -> dic
     Image = _core.Image
     if Image is None:  # pragma: no cover - Pillow は必須依存
         raise RuntimeError("Pillow is required for fixture metadata")
+    # DecompressionBombError は Exception 直系。1 件の読めないファイルとして
+    # 数え、fixture 全体の収集を落とさない。
+    bomb = getattr(Image, "DecompressionBombError", None)
+    caught: tuple[type[BaseException], ...] = (OSError, ValueError)
+    if isinstance(bomb, type) and issubclass(bomb, BaseException):
+        caught = caught + (bomb,)
 
     augmented = set(augmented or ())
     formats: dict[str, int] = {}
@@ -461,7 +475,7 @@ def collect_fixture_metadata(paths: Any, *, augmented: set | None = None) -> dic
                 except (AttributeError, OSError, ValueError):
                     orientation = None
             rotated = orientation in (5, 6, 7, 8)
-        except (OSError, ValueError):
+        except caught:
             unreadable += 1
             if is_augmented:
                 augmented_count += 1
@@ -539,11 +553,26 @@ def model_fingerprint(model_path: str | Path) -> str:
     return file_fingerprint(model_path)
 
 
-def fixture_fingerprint(paths: Any) -> str:
+def fixture_fingerprint(paths: Any, *, root: str | Path | None = None) -> str:
+    """fixture 指紋（識別名＋内容指紋）。
+
+    名前の連結だけだと内容の差し替えや配置変更を検出できないため、各ファイルの
+    内容指紋（サイズ＋先頭/末尾 1MiB の sha256）も混ぜる。``root`` を渡すと
+    その配下の相対パスを識別名に使う（作業ディレクトリ差で変わらない）。
+    """
     digest = hashlib.sha256()
-    names = sorted(Path(p).name for p in paths)
-    for name in names:
-        digest.update(name.encode("utf-8"))
+    entries: list[tuple[str, str]] = []
+    for raw in paths:
+        path = Path(raw)
+        name = path.name
+        if root is not None:
+            try:
+                name = path.relative_to(Path(root)).as_posix()
+            except ValueError:
+                name = path.name
+        entries.append((name, file_fingerprint(path)))
+    for name, content in sorted(entries):
+        digest.update(f"{name}\0{content}\n".encode())
     return digest.hexdigest()[:32]
 
 
@@ -715,48 +744,72 @@ PROVIDER_DISPLAY = {
 PROVIDER_CELLS = ("cuda", "directml", "cpu")
 
 
-def _normalize_provider(provider: Any) -> str:
+def _normalize_provider(provider: Any) -> str | None:
+    """provider 値を三値へ寄せる（未知・空は ``None``＝未計測。CPU へ寄せない）。"""
     text = str(provider or "").strip()
     if text in PROVIDER_CLASSES:
         return text
-    return PROVIDER_DISPLAY.get(text, "cpu")
+    return PROVIDER_DISPLAY.get(text)
 
 
-def classify_provider_tristate(provider: Any) -> str:
-    """provider 値（cuda/directml/cpu も EP 名も受ける）を三値へ寄せる。"""
+def classify_provider_tristate(provider: Any) -> str | None:
+    """provider 値（cuda/directml/cpu も EP 名も受ける）を三値へ寄せる。
+
+    解釈できない値は ``None``（不明）を返す。CPU セルへ勝手に入れない。
+    """
     return _normalize_provider(provider)
 
 
 def node_assignment(providers_seen: list[str]) -> dict[str, Any]:
-    """ノード割当ての要約（混成実行の検出用）。
+    """セッションの provider 列から「混成実行」を判定できる範囲で要約する。
 
-    現行の ONNX Runtime では EP 別ノード数 API が使えないため、セッションの
-    provider 列と ``get_providers()`` の先頭値から「GPU と CPU が同居したか」を
-    判定できる範囲で記録する（プロファイリング用の別セッションは計測区間外）。
+    現行の ONNX Runtime では EP 別ノード数 API が使えない。``get_providers()`` は
+    ノード割当てではなく EP の列で、CUDA / DirectML の候補列は設計上
+    ``[GPU, CPU]`` になる（CPU はフォールバック先として並ぶだけ）。したがって
+    「CPU が列にある」ことは混成の証拠にしない。混成とみなすのは:
+
+    - 実効 provider（先頭）が CPU なのに GPU クラスも同居している（GPU が
+      効いていないのに GPU セッションとして数えられかねない）、または
+    - 異なる GPU クラスが同居している（CUDA と DirectML の同時列挙）。
+
+    ノード単位の混成（グラフ分割で CPU へ落ちたノード）はこの API では取得
+    できないため、計測区間外のプロファイリング等で別途確認する前提とする。
     """
     classes = [classify_provider_tristate(name) for name in providers_seen]
-    gpu = [name for name in classes if name != "cpu"]
+    known = [name for name in classes if name is not None]
+    gpu = sorted({name for name in known if name in ("cuda", "directml")})
+    effective = known[0] if known else None
+    mixed = bool(gpu) and (effective == "cpu" or len(gpu) > 1)
     return {
         "providers": list(providers_seen),
         "classes": classes,
-        "has_cpu_fallback": "cpu" in classes,
-        "gpu_classes": sorted(set(gpu)),
-        "mixed": bool(gpu) and "cpu" in classes,
+        "effective_class": effective,
+        "has_cpu_fallback": "cpu" in known,
+        "gpu_classes": gpu,
+        "unknown_classes": [name for name, cls in zip(providers_seen, classes) if cls is None],
+        "mixed": mixed,
     }
 
 
 def detect_provider_mixing(expected: str, effective: str, assignment: dict[str, Any]) -> list[str]:
-    """期待 provider と実効 provider の混入を検出する（空なら整合）。"""
+    """期待 provider と実効 provider の混入を検出する（空なら整合）。
+
+    ``expected`` が ``auto`` など三値に落ちない値のときは「特定の provider を
+    要求していない」とみなし、実効側の混成・不明だけを見る。
+    """
     issues: list[str] = []
-    expected = classify_provider_tristate(expected)
-    effective = classify_provider_tristate(effective)
-    if expected != effective:
-        issues.append(f"expected {expected} but effective is {effective}")
-    for name in assignment.get("gpu_classes", ()):  # 複数 GPU 種別の同居
-        if name != expected:
-            issues.append(f"unexpected gpu class in session: {name}")
-    if assignment.get("mixed") and expected != "cpu":
-        issues.append("cpu fallback nodes present in a gpu cell")
+    exp = classify_provider_tristate(expected)
+    eff = classify_provider_tristate(effective)
+    if eff is None and assignment.get("classes"):
+        issues.append(f"unknown effective provider: {effective!r}")
+    if exp is not None:
+        if exp != eff:
+            issues.append(f"expected {exp} but effective is {eff}")
+        for name in assignment.get("gpu_classes", ()):
+            if name != exp:
+                issues.append(f"unexpected gpu class in session: {name}")
+    if assignment.get("mixed"):
+        issues.append("mixed execution: a gpu class and cpu are both in effect")
     return issues
 
 
@@ -802,6 +855,42 @@ MANDATORY_CELLS = (
 )
 
 
+def estimate_fixed_seconds(
+    *,
+    fixture_count: int,
+    per_image_s: float = 0.05,
+    legacy_iterations: int = 1,
+    score_compare_s: float = 0.0,
+) -> float:
+    """1 実行あたりの固定費（子プロセス起動・セッション生成・legacy 反復・比較）。
+
+    条件数に依らない部分。条件ごとの評価は :func:`estimate_condition_seconds` を
+    使い、合計を二重計上しない。
+    """
+    fixed = CHILD_STARTUP_S + SESSION_CREATE_S
+    fixed += int(legacy_iterations) * int(fixture_count) * float(per_image_s)
+    fixed += float(score_compare_s)
+    return round(fixed, 3)
+
+
+def estimate_condition_seconds(
+    condition: Any, *,
+    fixture_count: int,
+    per_image_s: float = 0.05,
+    iterations: int = 1,
+) -> float:
+    """1 条件ぶんの周辺費用（ウォームアップ＋反復）。固定費は含めない。"""
+    images = int(fixture_count)
+    workers = int(getattr(condition, "workers", 1) or 1)
+    repetitions = int(getattr(condition, "iterations", iterations) or iterations)
+    warmup = int(getattr(condition, "warmup", 0) or 0)
+    parallel = max(1, workers)
+    cost = (images / parallel) * float(per_image_s) * repetitions
+    # ウォームアップは条件ごとに回るので、条件の周辺費用として数える。
+    cost += float(warmup) * images * float(per_image_s)
+    return round(cost, 3)
+
+
 def estimate_run_seconds(
     conditions: Any, *,
     fixture_count: int,
@@ -810,17 +899,14 @@ def estimate_run_seconds(
     legacy_iterations: int = 1,
     score_compare_s: float = 0.0,
 ) -> float:
-    """1 実行の見積り（子プロセス起動・セッション・ウォームアップ・legacy 反復を含む）。"""
-    total = CHILD_STARTUP_S + SESSION_CREATE_S + WARMUP_PER_ITERATION_S * int(fixture_count)
+    """1 実行の見積り（固定費＋条件ごとの周辺費用）。固定費は 1 回だけ数える。"""
+    total = estimate_fixed_seconds(
+        fixture_count=fixture_count, per_image_s=per_image_s,
+        legacy_iterations=legacy_iterations, score_compare_s=score_compare_s)
     for condition in conditions:
-        images = int(fixture_count)
-        workers = int(getattr(condition, "workers", 1) or 1)
-        repetitions = int(getattr(condition, "iterations", iterations) or iterations)
-        # 逐次実行の下限（並列度で割るが 1 未満にはしない）＋反復。
-        parallel = max(1, workers)
-        total += (images / parallel) * float(per_image_s) * repetitions
-    total += float(score_compare_s)
-    total += int(legacy_iterations) * int(fixture_count) * float(per_image_s)
+        total += estimate_condition_seconds(
+            condition, fixture_count=fixture_count, per_image_s=per_image_s,
+            iterations=iterations)
     return round(total, 3)
 
 
@@ -830,6 +916,7 @@ class ConditionPlan:
     scheduled: list = field(default_factory=list)
     dropped: list = field(default_factory=list)
     estimated_s: float = 0.0
+    fixed_s: float = 0.0
     budget_s: float = 0.0
     within_budget: bool = True
 
@@ -838,21 +925,26 @@ class ConditionPlan:
             "scheduled": [getattr(item, "key", str(item)) for item in self.scheduled],
             "dropped_unmeasured": [getattr(item, "key", str(item)) for item in self.dropped],
             "estimated_s": self.estimated_s,
+            "fixed_s": self.fixed_s,
             "budget_s": self.budget_s,
             "within_budget": self.within_budget,
         }
 
 
 def plan_conditions(conditions: Any, *, budget_s: float, mandatory: Any = MANDATORY_CELLS,
-                    estimate: Callable[[Any], float] | None = None) -> ConditionPlan:
+                    estimate: Callable[[Any], float] | None = None,
+                    fixed_s: float = 0.0) -> ConditionPlan:
     """予算内に収まるよう条件を絞る（削減順序: 反復削減→条件除外）。
 
+    ``estimate`` は **条件 1 件あたりの周辺費用**を返す関数（固定費を含めない）。
+    固定費は ``fixed_s`` として 1 回だけ足す（条件数分の多重計上をしない）。
     必須セルの下限が予算を超える場合は ``within_budget=False`` とし、どの条件も
     黙って落とさない（落とした条件は未計測として明示する）。分割実行した
     総計は予算と比較しない（予算は 1 実行あたり。分割の合計は別記録）。
     """
     items = list(conditions)
     per_condition = estimate or (lambda item: 1.0)
+    fixed_s = float(fixed_s)
     # 削減順序の 1 段目: 反復を 1 に落とす（条件そのものは落とさない）。
     total_now = sum(float(per_condition(item)) for item in items)
     if total_now > budget_s:
@@ -863,15 +955,14 @@ def plan_conditions(conditions: Any, *, budget_s: float, mandatory: Any = MANDAT
     mandatory_keys = {tuple(m) for m in mandatory}
     mandatory_items = [c for c in items if _condition_key(c) in mandatory_keys]
     optional_items = [c for c in items if _condition_key(c) not in mandatory_keys]
-    plan = ConditionPlan(budget_s=float(budget_s))
-    total = 0.0
+    plan = ConditionPlan(budget_s=float(budget_s), fixed_s=round(fixed_s, 3))
+    total = fixed_s
     for condition in mandatory_items:
         total += float(per_condition(condition))
         plan.scheduled.append(condition)
     plan.estimated_s = round(total, 3)
     if total > budget_s:
         # 必須セルだけで予算超過: 何も落とさず未計測として扱う。
-        plan.estimated_s = round(total, 3)
         plan.within_budget = False
         for condition in optional_items:
             plan.dropped.append(condition)
@@ -961,8 +1052,33 @@ def effective_agreement_gate(self_agreement: float | None, *,
     return {"gate": min(cap, self_agreement), "unmeasured": False, "reason": "ok"}
 
 
+def _scores_equal(left: Any, right: Any, *, tolerance: float = 1e-6) -> bool:
+    """丸めたスコアの一致（両方にあるタグだけを比べる）。"""
+    left = left if isinstance(left, dict) else {}
+    right = right if isinstance(right, dict) else {}
+    for tag, value in left.items():
+        other = right.get(tag)
+        if other is None:
+            return False
+        try:
+            if abs(float(value) - float(other)) > tolerance:
+                return False
+        except (TypeError, ValueError):
+            if value != other:
+                return False
+    for tag in right:
+        if tag not in left:
+            return False
+    return True
+
+
 def compare_legacy(legacy: dict[str, Any], current: dict[str, Any]) -> dict[str, Any]:
-    """legacy 結果と現行結果の比較（ファイル単位・粗い一致率＋差分の内訳）。"""
+    """legacy 結果と現行結果の比較（ファイル単位の一致率＋差分の内訳）。
+
+    一致の定義: タグ集合が同じ **かつ** 丸めたスコアが同じ（順序は問わない）。
+    スコアだけ違う場合も ``score_diff`` として数える。対象ファイルが 0 件なら
+    ``agreement`` は ``None``（未計測）で、1.0 とみなさない。
+    """
     legacy_results = legacy.get("results") or {}
     current_results = current.get("results") or {}
     if isinstance(legacy_results, list):
@@ -974,31 +1090,36 @@ def compare_legacy(legacy: dict[str, Any], current: dict[str, Any]) -> dict[str,
     tag_set_diff = 0
     score_diff = 0
     threshold_cross = 0
+    status_diff = 0
     for path in paths:
         left = legacy_results.get(path) or {}
         right = current_results.get(path) or {}
         left_tags = set(left.get("tags") or ())
         right_tags = set(right.get("tags") or ())
         if left_tags == right_tags:
-            same += 1
+            if _scores_equal(left.get("scores"), right.get("scores")):
+                same += 1
+            else:
+                score_diff += 1
         else:
             tag_set_diff += 1
             left_scores = left.get("scores") or {}
             right_scores = right.get("scores") or {}
             for tag in left_tags ^ right_tags:
-                left_score = left_scores.get(tag)
-                right_score = right_scores.get(tag)
-                if left_score is not None and right_score is not None:
+                if tag in left_scores and tag in right_scores:
                     score_diff += 1
                 else:
                     threshold_cross += 1
-    agreement = (same / len(paths)) if paths else 1.0
+        if left.get("status") and right.get("status") and left["status"] != right["status"]:
+            status_diff += 1
+    agreement = (same / len(paths)) if paths else None
     return {
         "files": len(paths),
-        "agreement": round(agreement, 6),
+        "agreement": None if agreement is None else round(agreement, 6),
         "tag_set_diff": tag_set_diff,
         "score_diff": score_diff,
         "threshold_cross": threshold_cross,
+        "status_diff": status_diff,
     }
 
 
@@ -1017,10 +1138,21 @@ def version_compatibility(legacy_env: Any, current_env: Any) -> list[str]:
     problems: list[str] = []
     left = legacy_env if isinstance(legacy_env, dict) else {}
     right = current_env if isinstance(current_env, dict) else {}
+    left_has = any(left.get(key) for key in VERSION_PINNED_KEYS)
+    right_has = any(right.get(key) for key in VERSION_PINNED_KEYS)
+    if not left_has and not right_has:
+        return ["no version information on either side"]
+    if not left_has:
+        return ["no version information in the legacy payload"]
+    if not right_has:
+        return ["no version information in the current payload"]
     for key in VERSION_PINNED_KEYS:
         before, after = left.get(key), right.get(key)
-        if before and after and before != after:
-            problems.append(f"{key} differs: {before} != {after}")
+        if before and after:
+            if before != after:
+                problems.append(f"{key} differs: {before} != {after}")
+        elif before or after:
+            problems.append(f"{key} cannot be verified (missing on one side)")
     return problems
 
 
@@ -1045,7 +1177,8 @@ def stats_schema() -> dict[str, Any]:
                     + ["coordinator_total_s", "coordinator_other_s",
                        "head_blocked_s", "budget_wait_s", "coordinator_unmeasured"],
             "nested": {"head_blocked_s": "coordinator_wait_s の内数",
-                       "budget_wait_s": "coordinator_wait_s の内数"},
+                       "budget_wait_s": "coordinator_wait_s の内数",
+                       "coordinator_postprocess_s": "coordinator_inference_s の内数"},
             "other_max_ratio": OTHER_MAX_RATIO,
             "residual_tolerance_s": RESIDUAL_TOLERANCE_S,
         },

@@ -149,6 +149,28 @@ def _pipeline_entry_problem(tagger) -> str | None:
     for method in ("infer_prepared", "infer_prepared_scores"):
         if not callable(getattr(tagger, method, None)):
             missing.append(method)
+    infer = getattr(tagger, "infer_prepared", None)
+    if callable(infer):
+        try:
+            params = inspect.signature(infer).parameters
+        except (TypeError, ValueError):  # pragma: no cover - C 実装等
+            params = {}
+        if params and "stats" not in params:
+            missing.append("infer_prepared(stats=...)")
+    scores = getattr(tagger, "infer_prepared_scores", None)
+    prepare = getattr(tagger, "prepare_one", None)
+    for label, func in (("infer_prepared_scores", scores), ("prepare_one", prepare)):
+        if not callable(func):
+            continue
+        try:
+            params = inspect.signature(func).parameters
+        except (TypeError, ValueError):  # pragma: no cover - C 実装等
+            continue
+        positional = [p for p in params.values()
+                      if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
+        required = [p for p in positional if p.default is p.empty]
+        if len(required) > 1:
+            missing.append(f"{label}(...) takes more than one required argument")
     if missing:
         return ("tagger has a callable prepare_one but is missing the pipeline "
                 f"interface ({', '.join(sorted(missing))}); refusing to fall back to "
@@ -215,14 +237,19 @@ class _PipelineUnsupportedNow(Exception):
         self.reason = reason
 
 
-def measure_stats(clock, budget, queue_depth_max: int) -> dict:
-    """S0 の計測 stats（コーディネータ時間・深度・バジェット）を 1 つにまとめる。"""
+def measure_stats(clock, budget, queue_depth_max: int,
+                  leaked_bytes: int | None = None) -> dict:
+    """S0 の計測 stats（コーディネータ時間・深度・バジェット）を 1 つにまとめる。
+
+    ``leaked_bytes`` は「どの経路でも解放されなかった取得分」（安全解放の前に
+    測った値）。渡されない場合は残量で代用する（後方互換）。
+    """
     stats = clock.as_stats()
     stats["queue_depth_max"] = int(queue_depth_max)
     if budget is not None:
         budget_stats = budget.as_stats()
-        # 解放漏れは停止・例外経路の門なので、残量をそのまま出す。
-        budget_stats["pixel_budget_leaked_bytes"] = int(budget.reserved_bytes)
+        budget_stats["pixel_budget_leaked_bytes"] = (
+            int(leaked_bytes) if leaked_bytes is not None else int(budget.reserved_bytes))
         stats.update(budget_stats)
         if budget_held_marker := getattr(budget, "oversize_active", False):
             stats["pixel_budget_oversize_active"] = bool(budget_held_marker)
@@ -293,6 +320,8 @@ class _TaggingPipeline:
                        if (budget_capable(tagger) and not unsupported_reason) else None)
         self.probes: dict[int, Any] = {}
         self.budget_held: dict[int, int] = {}
+        self._budget_waiting = False
+        self._budget_leaked: int | None = None
         self.fixed_dim = getattr(tagger, "input_batch_dim", None)
         if not isinstance(self.fixed_dim, int) or isinstance(self.fixed_dim, bool) or self.fixed_dim <= 0:
             self.fixed_dim = None
@@ -624,14 +653,11 @@ class _TaggingPipeline:
         return self.executor
 
     def _note_budget_wait(self) -> None:
-        """バジェット待ちの開始時刻を覚える（解放後に内数として記録する）。"""
-        if self._budget_wait_since is None:
-            self._budget_wait_since = perf_counter()
+        """バジェット待ちの状態を立てる（実測は待ち状態の中だけで行う）。"""
+        self._budget_waiting = True
 
     def _settle_budget_wait(self) -> None:
-        if self._budget_wait_since is not None:
-            self.clock.record_subset("budget_wait", perf_counter() - self._budget_wait_since)
-            self._budget_wait_since = None
+        self._budget_waiting = False
 
     def _prepare_gate(self, idx: int) -> str:
         """投入前の門: ヘッダ確認 → バジェット取得。
@@ -649,9 +675,15 @@ class _TaggingPipeline:
                 self.probes[idx] = probe
         if getattr(probe, "error_kind", None) is not None:
             # ヘッダ確認自体の失敗は load エラーとして順序を保って処分する。
+            # 最終処分は prep.error_kind == "load" を見て corrupt を選ぶため、
+            # prep=None にせず load エラーを表す PreparedItem を渡す（経路で
+            # 状態が error/corrupt に分かれない）。
             cause = RuntimeError(str(getattr(probe, "error", "header probe failed")))
+            prep = PreparedItem()
+            prep.error_kind = "load"
+            prep.error = cause
             self.dispositions[idx] = ("error", self.contexts[idx],
-                                      {"cause": cause, "prep": None})
+                                      {"cause": cause, "prep": prep})
             self.probes.pop(idx, None)
             return "error"
         estimate = int(getattr(probe, "estimate_bytes", 0) or 0)
@@ -727,14 +759,20 @@ class _TaggingPipeline:
 
     def _wait_some(self) -> None:
         if self.futures:
+            head_blocked = bool(self.prepared and self.head not in self.prepared)
+            budget_blocked = bool(getattr(self, "_budget_waiting", False))
             wait_start = perf_counter()
             with self.clock.state("wait"):
-                # 先頭が未準備のまま準備済みが溜まっている時間は内数で記録する。
-                if self.prepared and self.head not in self.prepared:
-                    self.clock.record_subset("head_blocked", perf_counter() - wait_start)
                 _futures_wait(list(self.futures.values()), timeout=0.05,
                               return_when=FIRST_COMPLETED)
                 self._collect_done()
+                waited = perf_counter() - wait_start
+            # 内数は「待っていた時間」に対して記録する（待ちの前に測らない）。
+            if head_blocked:
+                self.clock.record_subset("head_blocked", waited)
+            if budget_blocked:
+                # 取得できるまで待っていた時間。推論・書込は含めない。
+                self.clock.record_subset("budget_wait", waited)
 
     # --- バッチ形成 -------------------------------------------------------
     def _collect_batch(self) -> list[int]:
@@ -1018,20 +1056,31 @@ class _TaggingPipeline:
             raise
         finally:
             with self.clock.state("teardown"):
-                for idx in list(self.budget_held):
-                    self._release_budget(idx)
                 if self.executor is not None:
                     # 停止・致命的例外では未実行 future を捨てる。正常終了時は全て完了済み。
                     stopped = self.result.stopped_at is not None
                     self.executor.shutdown(wait=True, cancel_futures=stopped or _fatal)
                     self.executor = None
+                # デコードが終わった時点で、バジェット側の残量と「追跡中の取得分」の
+                # 差を解放漏れとして数える（安全解放の前に測る）。追跡中の分は
+                # 実行中 future の正当な保持なので漏れではない。
+                if self.budget is not None:
+                    tracked = sum(int(amount) for amount in self.budget_held.values())
+                    self._budget_leaked = max(0, int(self.budget.reserved_bytes) - tracked)
+                for idx in list(self.budget_held):
+                    self._release_budget(idx)
                 if self.stats is not None and self.first_submit_at is not None and self.last_collect_at is not None:
                     self.stats['preprocess_wall_s'] = max(
                         float(self.stats.get('preprocess_wall_s', 0.0)),
                         self.last_collect_at - self.first_submit_at,
                     )
             if self.stats is not None:
-                self.stats.update(measure_stats(self.clock, self.budget, self.queue_depth_max))
+                merged = measure_stats(self.clock, self.budget, self.queue_depth_max,
+                                       leaked_bytes=getattr(self, "_budget_leaked", None))
+                # 後処理は inference 状態の内数（core が測った postprocess_s）。
+                merged["coordinator_postprocess_s"] = round(
+                    float(self.stats.get("postprocess_s", 0.0)), 6)
+                self.stats.update(merged)
         return self.result.changes
 
     def _run_loop(self) -> None:
@@ -1111,7 +1160,8 @@ class _TaggingPipeline:
                 continue  # 次周の投入フェーズへ（停止チェックを経由する）
             if batch:
                 # flush 条件に当たらないが前進手段がない場合は部分flushで進める。
-                self._attempt_infer(batch, force=batch[0] in self.answered_single)
+                with self.clock.state("inference"):
+                    self._attempt_infer(batch, force=batch[0] in self.answered_single)
                 continue
             if self.elig_ptr < self.total and not self.futures and not self.prepared:
                 # ウィンドウが塞がれて前進できない異常系。保持分を処分して先へ進める。
