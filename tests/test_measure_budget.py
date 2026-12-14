@@ -13,6 +13,7 @@ from typing import Any
 import tagger_engine
 from tagger_engine import budget as budget_mod
 from tagger_engine import measure
+from tagger_engine import pipeline as pipeline_mod
 from tagger_engine.core import (
     Image,
     InferenceConfig,
@@ -96,6 +97,7 @@ def test_coordinator_event_table_and_schema_are_fixed():
     assert "postprocess" in measure.COORDINATOR_SUBSET_STATES
     schema = measure.stats_schema()
     assert "coordinator_postprocess_s" in schema["coordinator"]["nested"]
+    assert "coordinator_postprocess_s" in schema["coordinator"]["keys"]
     for key in ("coordinator_eligibility_s", "coordinator_inference_s",
                 "coordinator_write_s", "coordinator_wait_s", "coordinator_ask_s",
                 "coordinator_teardown_s", "head_blocked_s", "budget_wait_s",
@@ -358,13 +360,21 @@ def test_plan_reduces_iterations_before_dropping_conditions():
 def test_version_ownership_policy_marks_mismatch_unmeasured():
     policy = measure.version_mismatch_policy()
     assert policy["rule"] == "exact" and policy["on_mismatch"] == "unmeasured"
-    assert measure.version_compatibility({"numpy": "2.0", "pillow": "10"},
-                                         {"numpy": "2.0", "pillow": "10"}) == []
-    problems = measure.version_compatibility({"numpy": "2.0", "pillow": "10", "onnxruntime": "1.23.0"},
-                                             {"numpy": "2.1", "pillow": "10", "onnxruntime": "1.24.0"})
+    full = {"numpy": "2.0", "pillow": "10", "onnxruntime": "1.23.0"}
+    assert measure.version_compatibility(full, dict(full)) == []
+    problems = measure.version_compatibility(full, {**full, "numpy": "2.1",
+                                                    "onnxruntime": "1.24.0"})
     assert any("numpy" in problem for problem in problems)
     assert any("onnxruntime" in problem for problem in problems)
     assert not any("pillow" in problem for problem in problems)
+    # 片側でもキーが欠けたら検証不能（素通りさせない）。
+    incomplete = {"numpy": "2.0", "pillow": "10"}
+    for left, right in ((incomplete, dict(incomplete)),
+                        (dict(full), incomplete),
+                        (incomplete, dict(full)),
+                        ({}, {})):
+        reported = measure.version_compatibility(left, right)
+        assert any("cannot be verified" in problem for problem in reported), (left, right)
 
 
 def test_physical_cores_dedupe_per_package(monkeypatch):
@@ -415,6 +425,31 @@ def test_compare_legacy_counts_score_and_status_differences():
     assert measure.compare_legacy(legacy, status_changed)["status_diff"] == 1
     # 対象 0 件は未計測（1.0 にしない）。
     assert measure.compare_legacy({}, {})["agreement"] is None
+
+
+def test_plan_reduction_trigger_includes_the_fixed_cost():
+    from tagger_engine.bench import Condition
+
+    conditions = [Condition(iterations=4), Condition(workers=4, iterations=4)]
+    fixed = 3.0
+    def marginal_high(c):
+        return 3.0 if c.iterations > 1 else 1.0
+    # 固定費を含めないと「削減すれば収まる」が落ちる予算。
+    plan = measure.plan_conditions(conditions, budget_s=6.0, fixed_s=fixed,
+                                   estimate=marginal_high)
+    assert plan.within_budget is True
+    assert plan.as_dict()["dropped_unmeasured"] == []
+    assert plan.estimated_s == 5.0  # 固定 3 + 条件 1+1（反復削減後）
+
+
+def test_warmup_estimate_is_divided_by_workers():
+    from tagger_engine.bench import Condition
+
+    single = measure.estimate_condition_seconds(Condition(warmup=2, workers=1),
+                                               fixture_count=10, per_image_s=0.1)
+    parallel = measure.estimate_condition_seconds(Condition(warmup=2, workers=4),
+                                                 fixture_count=10, per_image_s=0.1)
+    assert parallel < single
 
 
 def test_estimate_and_plan_count_fixed_cost_once():
@@ -803,6 +838,58 @@ def test_probe_and_fixture_metadata_treat_decompression_bomb_as_load_error(tmp_p
         Image.MAX_IMAGE_PIXELS = original
 
 
+def test_entry_signature_edge_cases_fail_loudly(tmp_path):
+    """引数ゼロ・キーワード専用必須・thresholds 等の欠落・signature 不能を弾く。"""
+    paths = _paths(tmp_path, ["a_0.png"])
+
+    base = {
+        "session": object(),
+        "inference_config": SimpleNamespace(input_size=8, extra_inputs=()),
+        "tags": [], "tag_meta_lookup": {},
+        "effective_provider": "CPUExecutionProvider",
+        "input_batch_dim": None, "unsupported_reason": None,
+    }
+
+    def _tagger(**overrides):
+        data = dict(base)
+        data.update(overrides)
+        return SimpleNamespace(**data)
+
+    cases = {
+        "zero-arg prepare_one": _tagger(
+            prepare_one=lambda: PreparedItem(),
+            infer_prepared=lambda items, thresholds=None, max_tags=None, stats=None: [],
+            infer_prepared_scores=lambda items: np.zeros((len(items), 1))),
+        "kw-only required scores": _tagger(
+            prepare_one=lambda p: PreparedItem(),
+            infer_prepared=lambda items, thresholds=None, max_tags=None, stats=None: [],
+            infer_prepared_scores=lambda *, x: np.zeros((0, 1))),
+        "infer_prepared without thresholds/max_tags": _tagger(
+            prepare_one=lambda p: PreparedItem(),
+            infer_prepared=lambda items, stats=None: [],
+            infer_prepared_scores=lambda items: np.zeros((len(items), 1))),
+    }
+    for label, tagger in cases.items():
+        error = _raises(TypeError, lambda t=tagger: run_tagging(
+            t, paths, thresholds={}, max_tags={}, hooks=_hooks()))
+        assert "refusing to fall back" in str(error), label
+
+    # signature を取れない実装も明示失敗（compatible=False で直列へ落とさない）。
+    tagger = cases["zero-arg prepare_one"]
+    original = pipeline_mod.inspect.signature
+
+    def broken_signature(func, *a, **k):
+        raise ValueError("no signature")
+
+    pipeline_mod.inspect.signature = broken_signature
+    try:
+        error = _raises(TypeError, lambda: run_tagging(
+            tagger, paths, thresholds={}, max_tags={}, hooks=_hooks()))
+    finally:
+        pipeline_mod.inspect.signature = original
+    assert "refusing to fall back" in str(error)
+
+
 def test_partial_pipeline_signature_is_rejected_explicitly(tmp_path):
     """stats を受けない infer_prepared など、シグネチャだけ不完全なら明示失敗。"""
 
@@ -815,6 +902,126 @@ def test_partial_pipeline_signature_is_rejected_explicitly(tmp_path):
         _BadSignature(), paths, thresholds={}, max_tags={}, hooks=_hooks()))
     assert "refusing to fall back" in str(error)
     assert "stats" in str(error)
+
+
+def _pipeline_for(tagger, paths, stats=None, stop_checker=None):
+    from tagger_engine.pipeline import _TaggingPipeline
+
+    return _TaggingPipeline(
+        tagger=tagger, image_paths=paths, thresholds={}, max_tags={},
+        batch_setting=1, workers_setting=1, onnx_threads_setting=0,
+        hooks=_hooks(), progress_cb=None, stop_checker=stop_checker,
+        failed_paths=None, stats=stats if stats is not None else {},
+    )
+
+
+def _done_future(result=None, *, cancel_result=True, error=None):
+    import concurrent.futures
+
+    fut = concurrent.futures.Future()
+    if error is not None:
+        fut.set_exception(error)
+    else:
+        fut.set_result(result)
+
+    class _Fake(concurrent.futures.Future):
+        def cancel(self, *a, **k):
+            return cancel_result
+
+    return _Fake()
+
+
+def test_wait_window_subsets_are_recorded_even_when_collection_raises(tmp_path):
+    """待ち窓の内数は例外で抜けても失われない（head_blocked / budget_wait）。"""
+    paths = _paths(tmp_path, ["a_0.png", "b_1.png"])
+    pipeline = _pipeline_for(_PipelineTagger(), paths)
+    pipeline.clock.start()
+    pipeline.prepared = {1: PreparedItem(tensor=np.zeros((3, 2, 2), dtype=np.float32), nbytes=48)}
+    pipeline.head = 0  # 先頭は未準備、後続が準備済み＝head blocked
+    pipeline._budget_waiting = True
+    pipeline.futures = {0: _done_future()}
+
+    def boom():
+        raise RuntimeError("collection exploded")
+
+    pipeline._collect_done = boom
+    _raises(RuntimeError, pipeline._wait_some)
+    stats = pipeline.clock.as_stats()
+    assert stats["head_blocked_s"] > 0
+    assert stats["budget_wait_s"] > 0
+
+
+def test_cancel_that_fails_keeps_the_budget_until_teardown(tmp_path):
+    """実行中で取り消せない future の予算は、その場で解放しない。"""
+    paths = _paths(tmp_path, ["a_0.png"])
+    tagger = _BudgetTagger(estimate=1000, pixel_budget_bytes=10_000)
+    pipeline = _pipeline_for(tagger, paths, stop_checker=lambda: True)
+    assert pipeline.budget is not None
+    acquired, _ = pipeline.budget.try_acquire(1000)
+    assert acquired
+    pipeline.budget_held[0] = 1000
+    pipeline.futures = {0: _done_future(cancel_result=False)}
+    _raises(pipeline_mod._PipelineStop, pipeline._cancel_if_stopped)
+    assert pipeline.budget_held.get(0) == 1000  # 解放していない
+    pipeline.futures = {0: _done_future(cancel_result=True)}
+    _raises(pipeline_mod._PipelineStop, pipeline._cancel_if_stopped)
+    assert 0 not in pipeline.budget_held  # 取り消せたので解放する
+
+
+def test_budget_leak_is_detected_for_both_release_failures(tmp_path, monkeypatch):
+    """(a) 完了済みで未解放 (b) 解放呼び出し自体の欠落 の両方を漏れとして数える。"""
+    # (a) 完了済みなのに解放記録が無いケース
+    paths = _paths(tmp_path, ["a_0.png"])
+    tagger = _BudgetTagger(estimate=1000, pixel_budget_bytes=10_000)
+    original_release = budget_mod.MemoryBudget.release
+
+    def unreleased_done(self, nbytes):
+        # 予算側は減らすが、pipeline 側の解放記録は残す（= 未解放は budget_held に残る）
+        original_release(self, nbytes)
+
+    monkeypatch.setattr(budget_mod.MemoryBudget, "release", unreleased_done)
+    original_pipeline_release = pipeline_mod._TaggingPipeline._release_budget
+    monkeypatch.setattr(pipeline_mod._TaggingPipeline, "_release_budget",
+                        lambda self, idx: None)  # 解放の記録そのものを止める
+    stats: dict = {}
+    run_tagging(tagger, paths, thresholds={}, max_tags={},
+                batch_setting=1, workers_setting=1, hooks=_hooks(), stats=stats)
+    assert stats["pixel_budget_leaked_bytes"] >= 1000
+    monkeypatch.setattr(pipeline_mod._TaggingPipeline, "_release_budget", original_pipeline_release)
+
+
+def test_stats_dict_reuse_does_not_mix_the_postprocess_subset(tmp_path):
+    """stats dict を使い回しても coordinator_postprocess_s は今回分だけ。"""
+    paths = _paths(tmp_path, ["a_0.png"])
+    stats: dict = {"postprocess_s": 10.0}  # 前 run 分が残っている
+    run_tagging(_PipelineTagger(), paths, thresholds={}, max_tags={},
+                batch_setting=1, workers_setting=1, hooks=_hooks(), stats=stats)
+    assert stats["coordinator_postprocess_s"] <= 1.0
+
+
+def test_unknown_execution_provider_gets_no_cell(tmp_path, monkeypatch):
+    """セッション列に未知 EP があれば cell を付けない（cuda セルへ入れない）。"""
+    images = _paths(tmp_path, ["a.png"])
+    from tagger_engine import bench
+
+    tagger = SimpleNamespace(
+        session=SimpleNamespace(get_providers=lambda: ["CUDAExecutionProvider", "WeirdEP"]),
+        effective_provider="CUDAExecutionProvider", model_path=None)
+    monkeypatch.setattr(bench.tagger_engine, "build_tagger",
+                        lambda *a, **k: SimpleNamespace(kind="ok", tagger=tagger,
+                                                        model_path=None))
+    monkeypatch.setattr(bench.tagger_engine, "collect_tag_results",
+                        lambda tagger_obj, paths, **kwargs: SimpleNamespace(
+                            results=[tagger_engine.TagResult(tags=[]) for _ in paths],
+                            statuses=[tagger_engine.ItemStatus(index=i, path=Path(p),
+                                                               status="written")
+                                      for i, p in enumerate(paths)],
+                            written=len(paths), errors=0, effective_batch=1,
+                            effective_workers=1))
+    run = bench.run_condition(bench.Condition(), model_id="m", models_root=tmp_path,
+                              images=images)
+    assert run["contract"]["cell"] is None
+    assert any("unknown" in issue.lower() for issue in run["contract"]["provider_issues"])
 
 
 # --- バジェット単体 ---------------------------------------------------------

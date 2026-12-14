@@ -368,9 +368,167 @@ def test_tags_csv_fingerprint_is_measured(tmp_path):
     (model_dir / "model.onnx").write_bytes(b"onnx")
     tags = model_dir / "selected_tags.csv"
     tags.write_text("name,category\nt,0\n", encoding="utf-8")
-    fingerprint = bench._tags_csv_fingerprint(SimpleNamespace(), model_dir / "model.onnx")
+    fingerprint = bench._tags_csv_fingerprint(model_dir / "model.onnx")
     assert fingerprint != "unavailable"
     assert fingerprint == measure.file_fingerprint(tags)
+
+
+def test_tags_csv_fingerprint_follows_the_configured_file_name(tmp_path):
+    """model_config.json が指すカスタム名のタグ CSV を指紋対象にする。"""
+    model_dir = tmp_path / "models" / "m"
+    model_dir.mkdir(parents=True)
+    (model_dir / "model.onnx").write_bytes(b"onnx")
+    (model_dir / "model_config.json").write_text(
+        json.dumps({"model_id": "m", "tags_csv": {"file_name": "labels.csv"}}),
+        encoding="utf-8")
+    labels = model_dir / "labels.csv"
+    labels.write_text("name,category\nt,0\n", encoding="utf-8")
+    (model_dir / "selected_tags.csv").write_text("name,category\nz,1\n", encoding="utf-8")
+    assert bench._tags_csv_fingerprint(model_dir / "model.onnx") == measure.file_fingerprint(labels)
+    # カスタム名のファイルを差し替えると指紋が変わる（再開を許さない）。
+    labels.write_text("name,category\nt,0\nu,1\n", encoding="utf-8")
+    assert bench._tags_csv_fingerprint(model_dir / "model.onnx") == measure.file_fingerprint(labels)
+
+
+def test_model_config_fingerprint_uses_content(tmp_path):
+    model_dir = tmp_path / "models" / "m"
+    model_dir.mkdir(parents=True)
+    (model_dir / "model.onnx").write_bytes(b"onnx")
+    config = model_dir / "model_config.json"
+    config.write_text(json.dumps({"model_id": "m", "input_size": 448}), encoding="utf-8")
+    first = bench._model_config_fingerprint(model_dir / "model.onnx")
+    assert first != "unavailable"
+    config.write_text(json.dumps({"model_id": "m", "input_size": 512}), encoding="utf-8")
+    assert bench._model_config_fingerprint(model_dir / "model.onnx") != first
+
+
+def test_legacy_without_provider_is_not_ok():
+    """provider が null・不明な legacy は未計測として弾く。"""
+    current = _payload(agreement=1.0, results={"a.png": {"tags": ["x"], "scores": {"x": 0.9},
+                                                         "status": "written"}})
+    for provider in (None, "gpu", "auto"):
+        legacy = _legacy_payload({"a.png": {"tags": ["x"], "scores": {"x": 0.9},
+                                            "status": "written"}})
+        legacy["provider"] = provider
+        report = bench.compare(legacy, current)
+        assert report["ok"] is False, provider
+        assert any("provider" in problem for problem in report["legacy_problems"]), provider
+
+
+def test_fixture_fingerprint_detects_reordering_of_same_named_files(tmp_path):
+    """再帰 fixture で同名ファイルの内容が入れ替わっても指紋が変わる。"""
+    from tagger_engine.core import Image
+
+    assert Image is not None
+    root = tmp_path / "imgs"
+    (root / "a").mkdir(parents=True)
+    (root / "b").mkdir(parents=True)
+    a = root / "a" / "same.png"
+    b = root / "b" / "same.png"
+    Image.new("RGB", (4, 4), (1, 1, 1)).save(a)
+    Image.new("RGB", (4, 4), (2, 2, 2)).save(b)
+    condition = bench.Condition(iterations=1)
+    before = bench.build_payload(
+        condition, {"contract": {"condition_fingerprint": "c"},
+                    "environment": {}, "model_path": None},
+        images=[a, b], models_root=tmp_path, model_id="m", env_summary={},
+        order=[condition.key], grouping={condition.key: condition.key},
+        images_root=root)["resume_key"]["fixture_fingerprint"]
+    # 内容を入れ替える（配置は同じ・識別名と内容の対応が変わる）。
+    first = a.read_bytes()
+    a.write_bytes(b.read_bytes())
+    b.write_bytes(first)
+    after = bench.build_payload(
+        condition, {"contract": {"condition_fingerprint": "c"},
+                    "environment": {}, "model_path": None},
+        images=[a, b], models_root=tmp_path, model_id="m", env_summary={},
+        order=[condition.key], grouping={condition.key: condition.key},
+        images_root=root)["resume_key"]["fixture_fingerprint"]
+    assert after != before
+
+
+def test_failed_run_does_not_overwrite_the_saved_artifacts(tmp_path, monkeypatch, capsys):
+    """失敗 run は payload も legacy 基準も書き換えない。"""
+    images = _write_images(tmp_path / "imgs", 1)
+    # cell が付かない（provider 不明）run を作る。
+    tagger = SimpleNamespace(session=SimpleNamespace(get_providers=lambda: ["WeirdEP"]),
+                             effective_provider="WeirdEP", model_path=Path("model.onnx"))
+    monkeypatch.setattr(bench.tagger_engine, "build_tagger",
+                        lambda *a, **k: SimpleNamespace(kind="ok", tagger=tagger,
+                                                        model_path=Path("model.onnx")))
+    monkeypatch.setattr(bench.tagger_engine, "collect_tag_results",
+                        lambda tagger_obj, paths, **kwargs: SimpleNamespace(
+                            results=[tagger_engine.TagResult(tags=[]) for _ in paths],
+                            statuses=[tagger_engine.ItemStatus(index=i, path=Path(p),
+                                                               status="error")
+                                      for i, p in enumerate(paths)],
+                            written=0, errors=len(paths), effective_batch=1,
+                            effective_workers=1))
+    output = tmp_path / "out.json"
+    legacy = tmp_path / "legacy.json"
+    output.write_text("{\"previous\": true}", encoding="utf-8")
+    legacy.write_text("{\"previous\": true}", encoding="utf-8")
+    code = bench.main([
+        "run", "--models-root", str(tmp_path), "--model-id", "m",
+        "--images", str(tmp_path / "imgs"), "--provider", "cpu",
+        "--output", str(output), "--write-legacy", str(legacy),
+    ])
+    summary = json.loads(capsys.readouterr().out)
+    assert code == 1 and summary["ok"] is False
+    assert summary["not_saved"]
+    # 既存の成果物はそのまま（失敗 run で上書きしない）。
+    assert json.loads(output.read_text(encoding="utf-8")) == {"previous": True}
+    assert json.loads(legacy.read_text(encoding="utf-8")) == {"previous": True}
+    assert len(images) == 1
+
+
+def test_run_rejects_unstable_self_agreement_without_legacy(tmp_path, monkeypatch, capsys):
+    """自己一致率が不安定（<0.95）なら --legacy 無しでも成功扱いにしない。"""
+    _write_images(tmp_path / "imgs", 1)
+    _fake_run(monkeypatch)
+    calls = {"n": 0}
+
+    def alternating(tagger_obj, paths, **kwargs):
+        calls["n"] += 1
+        tag = "a" if calls["n"] % 2 else "b"
+        results = [tagger_engine.TagResult(tags=[tagger_engine.TagPrediction(
+            name=tag, score=0.9, category=tagger_engine.TagCategory.GENERAL)])
+            for _ in paths]
+        statuses = [tagger_engine.ItemStatus(index=i, path=Path(p), status="written")
+                    for i, p in enumerate(paths)]
+        return SimpleNamespace(results=results, statuses=statuses, written=len(paths),
+                               errors=0, effective_batch=1, effective_workers=1)
+
+    monkeypatch.setattr(bench.tagger_engine, "collect_tag_results", alternating)
+    code = bench.main([
+        "run", "--models-root", str(tmp_path), "--model-id", "m",
+        "--images", str(tmp_path / "imgs"), "--provider", "cpu", "--iterations", "2",
+    ])
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["self_agreement"] is not None and summary["self_agreement"] < 0.95
+    assert summary["ok"] is False and code == 1
+
+
+def test_results_outside_the_fixture_root_never_collapse_to_a_basename(tmp_path):
+    """root 外のファイルはフルパスで一意化する（同名の取り違えを戻さない）。"""
+    from tagger_engine.core import Image
+
+    assert Image is not None
+    root = tmp_path / "imgs"
+    outside = tmp_path / "elsewhere"
+    root.mkdir()
+    outside.mkdir()
+    inside = root / "same.png"
+    other = outside / "same.png"
+    Image.new("RGB", (4, 4)).save(inside)
+    Image.new("RGB", (4, 4)).save(other)
+    statuses = [tagger_engine.ItemStatus(index=0, path=inside, status="written"),
+                tagger_engine.ItemStatus(index=1, path=other, status="written")]
+    collected = SimpleNamespace(statuses=statuses, results=[None, None])
+    keys = bench._serialize_results(collected, [inside, other], root=root)
+    assert "same.png" in keys  # root 内は相対パス
+    assert len(keys) == 2  # basename へ落として 1 つに潰れない
+    assert any(key != "same.png" for key in keys)
 
 
 def test_run_cli_rejects_over_budget(tmp_path, capsys):

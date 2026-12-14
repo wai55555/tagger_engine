@@ -131,17 +131,47 @@ class _WriteOutcome:
     change: Any = None
 
 
+def _entry_signature_problems(tagger) -> list[str]:
+    """パイプライン経路が要求する呼び出し形を満たさない箇所を列挙する。
+
+    ``_pipeline_compatible`` と同じ ``inspect.signature().bind`` で判定する
+    （引数の数だけでは位置専用・キーワード専用・必須キーワードを見逃す）。
+    """
+    problems: list[str] = []
+    sentinel = object()
+    for label, method in (("prepare_one", "prepare_one"),
+                          ("infer_prepared_scores", "infer_prepared_scores")):
+        func = getattr(tagger, method, None)
+        if not callable(func):
+            continue
+        try:
+            inspect.signature(func).bind(sentinel)
+        except (TypeError, ValueError) as exc:
+            problems.append(f"{label}(...) is not callable with one positional argument "
+                            f"({type(exc).__name__})")
+    infer = getattr(tagger, "infer_prepared", None)
+    if callable(infer):
+        try:
+            inspect.signature(infer).bind(
+                [], thresholds=None, max_tags=None, stats=None)
+        except (TypeError, ValueError) as exc:
+            problems.append("infer_prepared(items, thresholds=..., max_tags=..., stats=...) "
+                            f"cannot be bound ({type(exc).__name__})")
+    return problems
+
+
 def _pipeline_entry_problem(tagger) -> str | None:
     """パイプライン入口の移行判定（S2 の二段入口を含む）。
 
-    ``prepare_one`` が呼べるのに他の要件が欠ける場合は「直列へ静かに落とす」
-    のではなく明示的に失敗させる（外部タガーが無言で直列化される形を禁止）。
-    ``prepare_one`` 自体が無い／None の場合は、直列経路の明示的な選択とみなす。
+    ``prepare_one`` が呼べるのに他の要件・シグネチャが欠ける場合は「直列へ
+    静かに落とす」のではなく明示的に失敗させる（外部タガーが無言で直列化される
+    形を禁止）。``prepare_one`` 自体が無い／None の場合は、直列経路の明示的な
+    選択とみなす。
     """
     prepare = getattr(tagger, "prepare_one", None)
     if not callable(prepare):
         return None
-    missing = []
+    missing: list[str] = []
     for attr in ("session", "inference_config", "tags", "tag_meta_lookup",
                  "effective_provider", "input_batch_dim", "unsupported_reason"):
         if not hasattr(tagger, attr):
@@ -149,28 +179,7 @@ def _pipeline_entry_problem(tagger) -> str | None:
     for method in ("infer_prepared", "infer_prepared_scores"):
         if not callable(getattr(tagger, method, None)):
             missing.append(method)
-    infer = getattr(tagger, "infer_prepared", None)
-    if callable(infer):
-        try:
-            params = inspect.signature(infer).parameters
-        except (TypeError, ValueError):  # pragma: no cover - C 実装等
-            params = {}
-        if params and "stats" not in params:
-            missing.append("infer_prepared(stats=...)")
-    scores = getattr(tagger, "infer_prepared_scores", None)
-    prepare = getattr(tagger, "prepare_one", None)
-    for label, func in (("infer_prepared_scores", scores), ("prepare_one", prepare)):
-        if not callable(func):
-            continue
-        try:
-            params = inspect.signature(func).parameters
-        except (TypeError, ValueError):  # pragma: no cover - C 実装等
-            continue
-        positional = [p for p in params.values()
-                      if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
-        required = [p for p in positional if p.default is p.empty]
-        if len(required) > 1:
-            missing.append(f"{label}(...) takes more than one required argument")
+    missing.extend(_entry_signature_problems(tagger))
     if missing:
         return ("tagger has a callable prepare_one but is missing the pipeline "
                 f"interface ({', '.join(sorted(missing))}); refusing to fall back to "
@@ -183,9 +192,9 @@ def _pipeline_compatible(tagger) -> bool:
 
     属性 session / inference_config / tags / tag_meta_lookup /
     effective_provider / input_batch_dim / unsupported_reason を持ち、
-    prepare_one / infer_prepared_scores が callable で、
-    infer_prepared が stats 引数を受ける場合だけパイプライン経路を使う。
-    欠ける場合は呼び出し側が現行の直列経路へ落とす（フェイク互換）。
+    ``prepare_one`` / ``infer_prepared`` / ``infer_prepared_scores`` が
+    パイプラインと同じ呼び出し形で束縛できる場合だけ True。
+    シグネチャ判定は ``_entry_signature_problems`` と共通（同じ規則）。
     """
     for attr in ("session", "inference_config", "tags", "tag_meta_lookup",
                  "effective_provider", "input_batch_dim", "unsupported_reason"):
@@ -194,24 +203,7 @@ def _pipeline_compatible(tagger) -> bool:
     for method in ("prepare_one", "infer_prepared", "infer_prepared_scores"):
         if not callable(getattr(tagger, method, None)):
             return False
-
-    tagger_plugin_sentinel = object()
-    # prepare_one / infer_prepared_scores are called with one positional arg.
-    for method in ("prepare_one", "infer_prepared_scores"):
-        try:
-            inspect.signature(getattr(tagger, method)).bind(tagger_plugin_sentinel)
-        except (TypeError, ValueError):
-            return False
-    # infer_prepared はパイプラインと同じ呼び出し形式（items は位置引数、
-    # thresholds/max_tags/stats はキーワード引数）で束縛できること。
-    # 引数数だけでは位置専用引数の実装を弾けないため bind で検証する。
-    # **kwargs を受ける実装と現行 OnnxTagger はこの形式で束縛できる。
-    try:
-        inspect.signature(tagger.infer_prepared).bind(
-            [], thresholds=None, max_tags=None, stats=None)
-    except (TypeError, ValueError):
-        return False
-    return True
+    return not _entry_signature_problems(tagger)
 
 
 class _PipelineStop(Exception):
@@ -241,8 +233,10 @@ def measure_stats(clock, budget, queue_depth_max: int,
                   leaked_bytes: int | None = None) -> dict:
     """S0 の計測 stats（コーディネータ時間・深度・バジェット）を 1 つにまとめる。
 
-    ``leaked_bytes`` は「どの経路でも解放されなかった取得分」（安全解放の前に
-    測った値）。渡されない場合は残量で代用する（後方互換）。
+    ``leaked_bytes`` は「後始末の安全解放の前」に測った漏れ（完了済みなのに
+    解放されていない取得分＋解放呼び出し自体が無く残量と追跡分が食い違う分）。
+    実行中の future が保持している分は漏れではない。渡されない場合は残量で
+    代用する（後方互換）。
     """
     stats = clock.as_stats()
     stats["queue_depth_max"] = int(queue_depth_max)
@@ -322,6 +316,9 @@ class _TaggingPipeline:
         self.budget_held: dict[int, int] = {}
         self._budget_waiting = False
         self._budget_leaked: int | None = None
+        # stats を使い回す呼び出しでも内数が前 run 分を含まないよう、開始時の
+        # core 記録を控える。
+        self._stats_at_start = dict(stats) if isinstance(stats, dict) else {}
         self.fixed_dim = getattr(tagger, "input_batch_dim", None)
         if not isinstance(self.fixed_dim, int) or isinstance(self.fixed_dim, bool) or self.fixed_dim <= 0:
             self.fixed_dim = None
@@ -746,8 +743,9 @@ class _TaggingPipeline:
         if not self._stopped():
             return
         for idx, fut in list(self.futures.items()):
-            if idx not in self.answered_single:
-                fut.cancel()
+            if idx not in self.answered_single and fut.cancel():
+                # 実行中で取り消せなかった future はデコードが続くため、解放は
+                # 後始末（executor shutdown 後）まで待つ（予算の過小計上を避ける）。
                 self._release_budget(idx)
         if not self.answered_single:
             raise _PipelineStop()
@@ -762,17 +760,21 @@ class _TaggingPipeline:
             head_blocked = bool(self.prepared and self.head not in self.prepared)
             budget_blocked = bool(getattr(self, "_budget_waiting", False))
             wait_start = perf_counter()
-            with self.clock.state("wait"):
-                _futures_wait(list(self.futures.values()), timeout=0.05,
-                              return_when=FIRST_COMPLETED)
-                self._collect_done()
+            try:
+                with self.clock.state("wait"):
+                    _futures_wait(list(self.futures.values()), timeout=0.05,
+                                  return_when=FIRST_COMPLETED)
+                    self._collect_done()
+            finally:
+                # 例外（ワーカー例外・フック例外）で抜けても、待っていた時間の
+                # 内数は記録する（最終窓分が未精算で消えないように）。
                 waited = perf_counter() - wait_start
-            # 内数は「待っていた時間」に対して記録する（待ちの前に測らない）。
-            if head_blocked:
-                self.clock.record_subset("head_blocked", waited)
-            if budget_blocked:
-                # 取得できるまで待っていた時間。推論・書込は含めない。
-                self.clock.record_subset("budget_wait", waited)
+                if head_blocked or budget_blocked:
+                    if head_blocked:
+                        self.clock.record_subset("head_blocked", waited)
+                    if budget_blocked:
+                        # 取得できるまで待っていた時間。推論・書込は含めない。
+                        self.clock.record_subset("budget_wait", waited)
 
     # --- バッチ形成 -------------------------------------------------------
     def _collect_batch(self) -> list[int]:
@@ -1061,14 +1063,23 @@ class _TaggingPipeline:
                     stopped = self.result.stopped_at is not None
                     self.executor.shutdown(wait=True, cancel_futures=stopped or _fatal)
                     self.executor = None
-                # デコードが終わった時点で、バジェット側の残量と「追跡中の取得分」の
-                # 差を解放漏れとして数える（安全解放の前に測る）。追跡中の分は
-                # 実行中 future の正当な保持なので漏れではない。
+                # デコードが終わった時点で漏れを数える（安全解放の前に測る）。
+                #   (a) 完了済み（future から消えた）のに解放記録が無い取得分
+                #   (b) 解放呼び出し自体が無く、バジェット側の残量が追跡分より多い分
+                # 実行中の future は正当な保持なので漏れではない。
+                unreleased_done = sum(
+                    int(amount) for idx, amount in self.budget_held.items()
+                    if idx not in self.futures)
+                untracked = 0
                 if self.budget is not None:
                     tracked = sum(int(amount) for amount in self.budget_held.values())
-                    self._budget_leaked = max(0, int(self.budget.reserved_bytes) - tracked)
+                    untracked = max(0, int(self.budget.reserved_bytes) - tracked)
+                self._budget_leaked = unreleased_done + untracked
                 for idx in list(self.budget_held):
                     self._release_budget(idx)
+                if self.budget is not None:
+                    # 台帳が合わない分はもう追えないので、run 終了時に残量を捨てる。
+                    self.budget.reserved_bytes = 0
                 if self.stats is not None and self.first_submit_at is not None and self.last_collect_at is not None:
                     self.stats['preprocess_wall_s'] = max(
                         float(self.stats.get('preprocess_wall_s', 0.0)),
@@ -1077,9 +1088,12 @@ class _TaggingPipeline:
             if self.stats is not None:
                 merged = measure_stats(self.clock, self.budget, self.queue_depth_max,
                                        leaked_bytes=getattr(self, "_budget_leaked", None))
-                # 後処理は inference 状態の内数（core が測った postprocess_s）。
+                # 後処理は inference 状態の内数（core が測った postprocess_s の
+                # **この run の増分**）。呼び出し側が stats dict を使い回しても
+                # 前 run 分が混ざらない。
                 merged["coordinator_postprocess_s"] = round(
-                    float(self.stats.get("postprocess_s", 0.0)), 6)
+                    max(0.0, float(self.stats.get("postprocess_s", 0.0))
+                        - float(self._stats_at_start.get("postprocess_s", 0.0))), 6)
                 self.stats.update(merged)
         return self.result.changes
 
