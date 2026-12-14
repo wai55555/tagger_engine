@@ -30,6 +30,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 S0_SCHEMA_VERSION = 1
@@ -847,10 +848,18 @@ def plan_conditions(conditions: Any, *, budget_s: float, mandatory: Any = MANDAT
     """予算内に収まるよう条件を絞る（削減順序: 反復削減→条件除外）。
 
     必須セルの下限が予算を超える場合は ``within_budget=False`` とし、どの条件も
-    黙って落とさない（落とした条件は未計測として明示する）。
+    黙って落とさない（落とした条件は未計測として明示する）。分割実行した
+    総計は予算と比較しない（予算は 1 実行あたり。分割の合計は別記録）。
     """
     items = list(conditions)
     per_condition = estimate or (lambda item: 1.0)
+    # 削減順序の 1 段目: 反復を 1 に落とす（条件そのものは落とさない）。
+    total_now = sum(float(per_condition(item)) for item in items)
+    if total_now > budget_s:
+        reduced = [reduce_iterations(item) for item in items]
+        total_reduced = sum(float(per_condition(item)) for item in reduced)
+        if total_reduced < total_now:
+            items = reduced
     mandatory_keys = {tuple(m) for m in mandatory}
     mandatory_items = [c for c in items if _condition_key(c) in mandatory_keys]
     optional_items = [c for c in items if _condition_key(c) not in mandatory_keys]
@@ -877,6 +886,22 @@ def plan_conditions(conditions: Any, *, budget_s: float, mandatory: Any = MANDAT
     plan.estimated_s = round(total, 3)
     plan.within_budget = True
     return plan
+
+
+def reduce_iterations(condition: Any) -> Any:
+    """反復回数だけを 1 に落とした条件を返す（条件の同一性は key で保つ）。"""
+    try:
+        current = int(getattr(condition, "iterations", 1) or 1)
+    except (TypeError, ValueError):
+        return condition
+    if current <= 1:
+        return condition
+    try:
+        from dataclasses import replace
+
+        return replace(condition, iterations=1)
+    except (TypeError, ValueError):  # pragma: no cover - dataclass でない条件
+        return SimpleNamespace(**{**vars(condition), "iterations": 1})
 
 
 def _condition_key(condition: Any) -> tuple:

@@ -319,6 +319,22 @@ def test_condition_plan_marks_dropped_conditions_unmeasured():
     assert set(plan.as_dict()["scheduled"]) >= {"cpu-1-1", "cpu-4-1", "cpu-1-8"}
 
 
+def test_plan_reduces_iterations_before_dropping_conditions():
+    from tagger_engine.bench import Condition
+
+    conditions = [Condition(iterations=4), Condition(workers=2, iterations=4)]
+    plan = measure.plan_conditions(
+        conditions, budget_s=3.0,
+        estimate=lambda c: 1.0 if c.iterations == 1 else 3.0)
+    assert plan.within_budget is True
+    assert plan.as_dict()["dropped_unmeasured"] == []
+    assert plan.estimated_s == 2.0
+    tighter = measure.plan_conditions(
+        conditions, budget_s=1.5, estimate=lambda c: 1.0)
+    assert tighter.within_budget is True
+    assert tighter.as_dict()["dropped_unmeasured"] == ["cpu-b1-w2"]
+
+
 # --- legacy 比較契約 --------------------------------------------------------
 def test_legacy_payload_validation():
     good = {
@@ -549,6 +565,28 @@ def test_header_probe_failure_becomes_a_load_error_item(tmp_path):
     assert [item.status for item in result.items] == ["error"]
     assert result.errors == 1
     assert tagger.prepared_from_probe == []  # デコードまで進まない
+
+
+def test_oversize_head_blocks_small_followers_then_all_complete(tmp_path):
+    """先頭が単体超過・後続が小さい競合条件でも、単独実行→解放→続行で完了する。"""
+    paths = _paths(tmp_path, ["big_0.png", "small_1.png", "small_2.png"])
+
+    class _MixedBudgetTagger(_BudgetTagger):
+        def probe_one(self, image_path):
+            self.probed.append(image_path)
+            big = Path(image_path).name.startswith("big")
+            return SimpleNamespace(path=Path(image_path), error_kind=None, error=None,
+                                   estimate_bytes=50_000 if big else 1_000,
+                                   identity_ok=lambda: True)
+
+    tagger = _MixedBudgetTagger(pixel_budget_bytes=10_000)
+    stats: dict = {}
+    result = run_tagging(tagger, paths, thresholds={}, max_tags={},
+                         batch_setting=1, workers_setting=2, hooks=_hooks(), stats=stats)
+    assert result.written == 3
+    assert stats["pixel_budget_oversize"] >= 1
+    assert stats["pixel_budget_leaked_bytes"] == 0
+    assert stats["pixel_budget_acquired"] >= 3
 
 
 def test_stop_releases_budget_without_leak(tmp_path):
