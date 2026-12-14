@@ -5,7 +5,10 @@ README の「Public API contract」節（層A / 層B / 保証外）と実コー�
 同時に更新する（本テストはその一致だけを見る。振る舞いは既存テストが見る）。
 """
 import dataclasses
+import inspect
 import re
+import types
+import typing
 from pathlib import Path
 
 import tagger_engine
@@ -16,14 +19,14 @@ ROOT = Path(__file__).resolve().parent.parent
 # 層A: 公開API契約として保証する名前（モジュール直下）。
 LAYER_A = frozenset({
     "BuildResult",
+    "EngineItemContext",
     "InferenceConfig",
     "ItemStatus",
     "ModelEntry",
     "OnnxTagger",
+    "PREPROCESS_VERSION",
     "PipelineHooks",
     "PipelineResult",
-    "EngineItemContext",
-    "PREPROCESS_VERSION",
     "PreparedItem",
     "TagCategory",
     "TagMeta",
@@ -55,19 +58,23 @@ LAYER_A = frozenset({
     "thresholds_limits_for_tagger",
 })
 
-# 層A のうち OnnxTagger のメソッド／属性として保証する名前。
-LAYER_A_TAGGER_MEMBERS = frozenset({
-    "prepare_one",
+# 層A のうち OnnxTagger のメソッドとして保証する名前。
+LAYER_A_TAGGER_METHODS = frozenset({
     "infer_prepared",
     "infer_prepared_scores",
+    "prepare_one",
     "tag_image_file",
+})
+
+# 層A のうち OnnxTagger の公開属性として保証する名前。
+LAYER_A_TAGGER_ATTRIBUTES = frozenset({
     "effective_provider",
-    "session_providers",
-    "input_batch_dim",
-    "unsupported_reason",
-    "model_id",
-    "tags",
     "inference_config",
+    "input_batch_dim",
+    "model_id",
+    "session_providers",
+    "tags",
+    "unsupported_reason",
 })
 
 # 層B: 配布統合API（モジュール直下）。
@@ -108,14 +115,65 @@ UNGUARANTEED_BUT_IMPORTABLE = frozenset({
 
 EXPECTED_ALL = LAYER_A | LAYER_B | UNGUARANTEED_BUT_IMPORTABLE
 
+# tagger_identity() が返す dict のキー集合（README の層A で宣言）。
+IDENTITY_KEYS = frozenset({
+    "effective_provider",
+    "engine_version",
+    "input_batch_dim",
+    "input_size",
+    "model_id",
+    "ort_version",
+    "preprocess",
+    "preprocess_version",
+    "providers",
+    "tag_count",
+    "tags_fingerprint",
+    "unsupported_reason",
+    "weights_fingerprint",
+    "weights_partial_fingerprint",
+})
 
-def _backticked(readme: str, name: str) -> bool:
-    """README がその名前を ``コード`` として列挙しているか（``name()`` 形も可）。"""
-    return f"`{name}`" in readme or f"`{name}()`" in readme
+_CONTRACT_HEADING = "## Public API contract"
+_LAYER_A_PREFIX = "Layer A"
+_LAYER_B_PREFIX = "Layer B"
+_NOT_GUARANTEED_PREFIX = "Not guaranteed"
+
+_CODE_SPAN = re.compile(r"`([A-Za-z_][A-Za-z0-9_]*)(?:\(\))?`")
 
 
-def _documented_names() -> frozenset[str]:
-    return LAYER_A | LAYER_A_TAGGER_MEMBERS | LAYER_B | LAYER_B_PROVIDERS
+def _contract_sections() -> dict[str, str]:
+    """README の契約節を "### " 見出しごとに切り出す（次の "## " で打ち切る）。"""
+    text = (ROOT / "README.md").read_text(encoding="utf-8")
+    start = text.index(_CONTRACT_HEADING)
+    sections: dict[str, str] = {}
+    current = ""
+    for line in text[start:].splitlines()[1:]:
+        if line.startswith("## "):
+            break
+        if line.startswith("### "):
+            current = line[4:].strip()
+            sections[current] = ""
+            continue
+        if current:
+            sections[current] += line + "\n"
+    return sections
+
+
+def _section(sections: dict[str, str], prefix: str) -> str:
+    for name, body in sections.items():
+        if name.startswith(prefix):
+            return body
+    raise AssertionError(f"README contract section starting with {prefix!r} is missing")
+
+
+def _code_spans(body: str) -> frozenset[str]:
+    return frozenset(_CODE_SPAN.findall(body))
+
+
+def _is_public_value(name: str) -> bool:
+    """モジュール直下の値（サブモジュール参照は除く）。"""
+    value = getattr(tagger_engine, name, None)
+    return value is not None and not isinstance(value, types.ModuleType)
 
 
 def test_all_matches_the_declared_name_set():
@@ -124,69 +182,137 @@ def test_all_matches_the_declared_name_set():
     assert len(tagger_engine.__all__) == len(EXPECTED_ALL) == 54
 
 
-def test_guaranteed_module_names_are_importable():
-    missing = sorted(n for n in LAYER_A | LAYER_B if not hasattr(tagger_engine, n))
-    assert missing == [], f"layer A/B names missing from tagger_engine: {missing}"
+def test_layer_a_names_are_declared_and_importable():
+    section = _code_spans(_section(_contract_sections(), _LAYER_A_PREFIX))
+    missing_in_readme = sorted(LAYER_A - section)
+    assert missing_in_readme == [], f"layer A names not declared in the layer A section: {missing_in_readme}"
+    missing_in_code = sorted(n for n in LAYER_A if not hasattr(tagger_engine, n))
+    assert missing_in_code == [], f"layer A names missing from tagger_engine: {missing_in_code}"
+    # 逆向き: 層A節に書かれた tagger_engine の実名は層Aに属していること。
+    undocumented = sorted(
+        n for n in section
+        if _is_public_value(n) and n not in LAYER_A
+    )
+    assert undocumented == [], f"names in the layer A section that are not layer A: {undocumented}"
 
 
-def test_guaranteed_provider_names_are_importable():
-    missing = sorted(n for n in LAYER_B_PROVIDERS if not hasattr(provider_module, n))
-    assert missing == [], f"layer B names missing from tagger_engine.providers: {missing}"
+def test_layer_b_names_are_declared_and_importable():
+    section = _code_spans(_section(_contract_sections(), _LAYER_B_PREFIX))
+    missing_in_readme = sorted((LAYER_B | LAYER_B_PROVIDERS) - section)
+    assert missing_in_readme == [], f"layer B names not declared in the layer B section: {missing_in_readme}"
+    missing_in_code = sorted(n for n in LAYER_B if not hasattr(tagger_engine, n))
+    assert missing_in_code == [], f"layer B names missing from tagger_engine: {missing_in_code}"
+    missing_provider = sorted(n for n in LAYER_B_PROVIDERS if not hasattr(provider_module, n))
+    assert missing_provider == [], f"layer B names missing from tagger_engine.providers: {missing_provider}"
+    undocumented = sorted(
+        n for n in section
+        if _is_public_value(n) and n not in LAYER_B
+    )
+    assert undocumented == [], f"names in the layer B section that are not layer B: {undocumented}"
 
 
-def _tagger_member_exists(name: str) -> bool:
-    """メソッドは実体、公開属性はクラス注釈（__init__ で代入）として存在する。"""
-    if hasattr(tagger_engine.OnnxTagger, name):
-        return True
-    return name in getattr(tagger_engine.OnnxTagger, "__annotations__", {})
+def test_unguaranteed_names_are_declared_and_importable():
+    section = _code_spans(_section(_contract_sections(), _NOT_GUARANTEED_PREFIX))
+    missing_in_readme = sorted(UNGUARANTEED_BUT_IMPORTABLE - section)
+    assert missing_in_readme == [], f"unguaranteed names not declared: {missing_in_readme}"
+    missing_in_code = sorted(n for n in UNGUARANTEED_BUT_IMPORTABLE if not hasattr(tagger_engine, n))
+    assert missing_in_code == [], f"unguaranteed names no longer importable: {missing_in_code}"
+    assert "54 names" in _section(_contract_sections(), _NOT_GUARANTEED_PREFIX)
+
+
+def test_layer_sections_are_disjoint():
+    sections = _contract_sections()
+    layer_a = _code_spans(_section(sections, _LAYER_A_PREFIX))
+    layer_b = _code_spans(_section(sections, _LAYER_B_PREFIX))
+    assert sorted(LAYER_A & layer_b) == [], "layer A names leaked into the layer B list"
+    assert sorted(LAYER_B & layer_a) == [], "layer B names leaked into the layer A list"
 
 
 def test_guaranteed_tagger_members_exist():
-    missing = sorted(n for n in LAYER_A_TAGGER_MEMBERS if not _tagger_member_exists(n))
-    assert missing == [], f"guaranteed OnnxTagger members missing: {missing}"
+    problems = []
+    for name in sorted(LAYER_A_TAGGER_METHODS):
+        if not callable(getattr(tagger_engine.OnnxTagger, name, None)):
+            problems.append(f"{name} is not a callable method")
+    annotations = getattr(tagger_engine.OnnxTagger, "__annotations__", {})
+    init_source = inspect.getsource(tagger_engine.OnnxTagger.__init__)
+    for name in sorted(LAYER_A_TAGGER_ATTRIBUTES):
+        if name not in annotations:
+            problems.append(f"{name} is not annotated on OnnxTagger")
+        # __init__ で代入するか、クラス側に既定値があること（どちらも公開属性）。
+        if f"self.{name}" not in init_source and not hasattr(tagger_engine.OnnxTagger, name):
+            problems.append(f"{name} is neither assigned in __init__ nor a class attribute")
+    assert problems == [], problems
 
 
-def test_unguaranteed_names_stay_importable():
-    """0.2.0 まで __all__ に残す約束（黙って消えないこと）。"""
-    missing = sorted(n for n in UNGUARANTEED_BUT_IMPORTABLE if not hasattr(tagger_engine, n))
-    assert missing == [], f"unguaranteed but importable names missing: {missing}"
-
-
-def test_version_matches_pyproject():
-    text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    match = re.search(r'(?m)^version = "([^"]+)"', text)
-    assert match is not None, "version is missing from pyproject.toml"
-    assert match.group(1) == tagger_engine.__version__
-    assert tagger_engine.engine_version() == tagger_engine.__version__
-
-
-def test_readme_documents_every_guaranteed_name():
-    readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    missing = sorted(n for n in _documented_names() if not _backticked(readme, n))
-    assert missing == [], f"names missing from README's Public API contract: {missing}"
-
-
-def test_readme_declares_layers_and_policy():
-    readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    for heading in (
-        "## Public API contract",
-        "### Layer A",
-        "### Layer B",
-        "### Not guaranteed",
-        "### Behaviour contract",
-        "### Providers",
-        "### Versioning and compatibility policy",
-    ):
-        assert heading in readme, heading
-
-
-def test_build_result_kind_vocabulary_is_documented():
-    """kind の語彙が README・docstring・実コードで一致していること。"""
+def test_build_result_kind_vocabulary_matches_code():
+    """kind の語彙が README・docstring・生成箇所で一致していること。"""
+    kinds = ("ok", "missing", "unknown_model", "unsupported", "error")
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     docstring = tagger_engine.BuildResult.__doc__ or ""
-    for kind in ("ok", "missing", "unknown_model", "unsupported", "error"):
+    source = inspect.getsource(tagger_engine.build_tagger)
+    for kind in kinds:
         assert kind in readme, kind
         assert kind in docstring, kind
+        assert f'"{kind}"' in source, f"{kind} is never produced by build_tagger"
     fields = {field.name: field for field in dataclasses.fields(tagger_engine.BuildResult)}
     assert set(fields) == {"tagger", "entry", "reason", "model_path", "kind"}
     assert fields["kind"].default == "error"
+
+
+def test_metadata_matches_pyproject():
+    text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    project = text.split("[project]", 1)[1].split("\n[", 1)[0]
+    version = re.search(r'(?m)^version = "([^"]+)"', project)
+    assert version is not None, "version is missing from [project]"
+    assert version.group(1) == tagger_engine.__version__
+    assert tagger_engine.engine_version() == tagger_engine.__version__
+    assert 'requires-python = ">=3.10"' in project
+    for pin in (
+        'cpu = ["onnxruntime==1.23.0"]',
+        'gpu = ["onnxruntime-gpu==1.23.0"]',
+        'directml = ["onnxruntime-directml==1.23.0"]',
+    ):
+        assert pin in text, pin
+
+
+def test_declared_constants_keep_their_values():
+    """定数は名前だけでなく値も固定する（差し替え・改変を検出する）。"""
+    assert tagger_engine.PREPROCESS_VERSION == "1"
+    assert tagger_engine.preprocess_version() == tagger_engine.PREPROCESS_VERSION
+    assert tagger_engine.GPU_PROVIDER_NAMES == frozenset({
+        "CUDAExecutionProvider",
+        "DmlExecutionProvider",
+        "TensorRTExecutionProvider",
+        "TensorrtExecutionProvider",
+    })
+    assert tagger_engine.DEFAULT_TAG_OUTPUT_CAP == 100
+    assert tagger_engine.classify_provider("DmlExecutionProvider") == "gpu"
+    assert tagger_engine.classify_provider("CPUExecutionProvider") == "cpu"
+
+
+def test_identity_keys_are_declared():
+    assert set(tagger_engine.tagger_identity(object())) == IDENTITY_KEYS
+
+
+def test_entry_point_signatures_are_frozen():
+    build = inspect.signature(tagger_engine.build_tagger)
+    assert list(build.parameters)[:2] == ["model_id", "models_root"]
+    assert build.parameters["device"].default == "cpu"
+
+    run = inspect.signature(tagger_engine.run_tagging)
+    kinds = {name: param.kind for name, param in run.parameters.items()}
+    assert list(kinds)[:2] == ["tagger", "image_paths"]
+    assert all(
+        kind is inspect.Parameter.KEYWORD_ONLY
+        for name, kind in kinds.items() if name not in ("tagger", "image_paths")
+    )
+    assert "hooks" in kinds
+
+    required = {
+        field.name for field in dataclasses.fields(tagger_engine.PipelineHooks)
+        if field.default is dataclasses.MISSING
+    }
+    assert required == {"output_path_for", "relative_path_for", "exists_fn", "write_fn"}
+
+    hints = typing.get_type_hints(provider_module.resolve_providers)
+    assert "tuple[str, dict" in str(hints["return"])

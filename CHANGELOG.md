@@ -29,16 +29,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   multiprocess usage), the provider responsibilities, and the versioning and
   compatibility policy.
 - `tests/test_public_api_contract.py` pins that declaration: the `__all__` name
-  set, importability of every guaranteed name, `__version__` against
-  `pyproject.toml`, and the per-section README name lists.
+  set, importability of every guaranteed name, the per-section README name
+  lists (and that no name is listed under the wrong layer), callable tagger
+  methods, `__version__` / `requires-python` / the ONNX Runtime pins against
+  `pyproject.toml`, the `tagger_identity()` key set, and the entry-point
+  signatures and defaults.
 - `tagger_engine/__init__.py`'s module docstring now uses the same layer A /
   layer B / unguaranteed structure as the README.
 
 ### Changed
 
+- Stopping a run now reports the items it cannot reach as `cancelled` with
+  reason `stopped` (the serial path already did), and a final progress callback
+  reports `total`/`total`, so progress always reaches the end.
 - The README usage example matches the real API: `BuildResult`'s fields, the
   `ok` / `missing` / `unknown_model` / `unsupported` / `error` vocabulary, the
-  required `PipelineHooks` arguments, and `run_tagging`'s arguments.
+  required `PipelineHooks` arguments, `run_tagging`'s arguments, and
+  `exists_fn` receiving the output path.
+- The contract now describes the code as it is instead of as intended:
+  per-hook exception behaviour, the `auto` routing preconditions and its silent
+  CPU return, `make_session`'s own failure modes, `set_default_base_dir` taking
+  a callable, `base_dir`'s default, the multiprocess preparation being re-run by
+  construction, the `missing` / `unsupported` field matrix, and the
+  `tagger_identity()` key set.
+
+### Breaking
+
+- `resolve_providers()` now returns `list[str | tuple[str, dict]]` instead of
+  `list[str]`: the DirectML route returns a candidate chain whose first two
+  entries are `(name, provider_options)` tuples. Callers that hand the result
+  straight to `onnxruntime.InferenceSession` / `make_session` are unaffected.
+  Otherwise, read a name with `entry[0] if isinstance(entry, tuple) else entry`
+  (annotate as `list[str | tuple[str, dict]]`, or use the
+  `tagger_engine.providers.ProviderSpec` element alias). Nothing else in the
+  list — CUDA and CPU routes — changed shape.
 
 ### Breaking
 

@@ -58,13 +58,14 @@ def write_tags(ctx, tag_result, account) -> tuple[str, object]:
 hooks = tagger_engine.PipelineHooks(
     output_path_for=output_path_for,
     relative_path_for=lambda image_path: image_path.name,
-    exists_fn=lambda image_path: output_path_for(image_path).exists(),
+    # exists_fn receives the OUTPUT path, not the image path.
+    exists_fn=lambda output_path: output_path.exists(),
     write_fn=write_tags,
 )
 result = tagger_engine.run_tagging(
     built.tagger,
     [Path("sample.png")],
-    thresholds={},
+    thresholds={},  # empty = the model's defaults (see the note below)
     max_tags={},
     workers_setting=2,
     hooks=hooks,
@@ -74,13 +75,38 @@ result = tagger_engine.run_tagging(
 print(result.written, result.total)
 ```
 
+`thresholds={}` and `max_tags={}` mean "no per-category override": every category
+falls back to `model_default_threshold()` (which is `0.0` when the model
+config has no entry) and the total output is capped by
+`DEFAULT_TAG_OUTPUT_CAP` (100). Pass explicit per-category values to narrow
+either one.
+
 `build_tagger` returns a `BuildResult` (`tagger`, `entry`, `reason`,
 `model_path`, `kind`) whose `kind` is `ok` / `missing` / `unknown_model` /
 `unsupported` / `error`. It never raises for "the model is simply not
-installed"; failures are reported through `kind` and `reason`. With
-`unsupported` the tagger is not `None` but must not be used for inference.
+installed"; failures are reported through `kind` and `reason`.
 `PipelineHooks` requires `output_path_for`, `relative_path_for`, `exists_fn`
 and `write_fn`; the rest have defaults.
+
+`tagger` is only usable when `kind == "ok"`. The other kinds differ in which
+fields are set:
+
+- `unsupported`, non-tagger model (`entry.model_type != "tagger"`): `tagger` is
+  `None`, `entry` is set, `model_path` is `None`.
+- `unsupported`, built but unusable model (e.g. a captioner config or an
+  unsupported session shape): `tagger` is **not** `None` so the caller can
+  read `tagger.effective_provider` / `tagger.unsupported_reason`, but it must
+  not be used for inference.
+- `missing`: the model file is absent (`entry`/`model_path` may be set), **or**
+  construction raised `FileNotFoundError` for something else — for example a
+  model directory without the tag CSV — in which case `entry` and `model_path`
+  are `None` and the exception text is in `reason`.
+- `unknown_model`: no registry entry and no fallback model path
+  (`tagger`/`entry` are `None`).
+- `error`: anything else, including unsafe file names (`tagger` is `None`;
+  `entry`/`model_path` may be `None`).
+
+Always branch on `kind` first and check `tagger is not None` before use.
 
 The guaranteed surface, the compatibility policy and the behaviour contracts
 are declared in [Public API contract](#public-api-contract). Anything not listed
@@ -103,8 +129,13 @@ may alter these names, their argument meanings/defaults, or their return values.
 - Construction: `build_tagger`, `BuildResult`. `BuildResult.kind` is one of
   `ok` / `missing` / `unknown_model` / `unsupported` / `error`; failures are
   returned through `kind` and `reason`, never raised as exceptions for
-  "the model is simply not there". With `unsupported` the tagger is not `None`
-  but must not be used for inference.
+  "the model is simply not there". `tagger` is usable only when `kind == "ok"`;
+  `unsupported` comes in two shapes — a non-tagger model type returns
+  `tagger is None` with `entry` set, while a built but unusable tagger returns
+  a non-`None` `tagger` that must not be used for inference (see
+  [Usage](#usage) for the full per-kind field matrix). `missing` covers both a
+  missing model file and a construction-time `FileNotFoundError` such as a
+  missing tag CSV, where `entry` / `model_path` stay `None`.
 - Batch: `collect_tag_results`, `TaggingResults`, `run_tagging`,
   `PipelineHooks`, `PipelineResult`, `EngineItemContext`, `ItemStatus`.
   Results keep input order and correspondence; a failed, corrupt or cancelled
@@ -126,7 +157,16 @@ may alter these names, their argument meanings/defaults, or their return values.
   `auto_workers_value`.
 - Version and effective values: `__version__`, `engine_version()`,
   `ort_version()`, `preprocess_version()`, `PREPROCESS_VERSION`,
-  `tagger_identity()`.
+  `tagger_identity()`. `tagger_identity()` returns a flat dict whose keys are
+  exactly: `model_id`, `weights_partial_fingerprint`, `weights_fingerprint`,
+  `preprocess`, `engine_version`, `ort_version`, `preprocess_version`,
+  `effective_provider`, `providers`, `input_batch_dim`, `unsupported_reason`,
+  `tag_count`, `tags_fingerprint`, `input_size`. `weights_fingerprint` is an
+  alias of `weights_partial_fingerprint` (a size plus first/last 1 MiB hash,
+  `"unavailable"` when the weights cannot be read); `providers` holds provider
+  names only; `preprocess` holds the `InferenceConfig` fields described by that
+  type. Adding a key is additive; removing or renaming one is a breaking
+  change.
 - Logging injection: `set_log_fn`.
 
 ### Layer B — distribution integration API
@@ -136,6 +176,10 @@ CHANGELOG entry.
 
 - `prepare_runtime`, `prepare_failure_reason`, `preload_gpu_dlls`,
   `set_default_base_dir`. Base directories are injected by the caller as paths.
+  `set_default_base_dir` takes a zero-argument **callable** returning the base
+  directory (not a path); it is used when a `base_dir` argument is omitted.
+  Without injection the default is the parent of the package directory
+  (`tagger_engine/..`), never the current working directory.
 - `make_session`, `resolve_providers`, `classify_provider`,
   `GPU_PROVIDER_NAMES`, `last_runtime_fallback_reason`. The return type of
   `resolve_providers` is `list[str | tuple[str, dict]]`.
@@ -145,8 +189,10 @@ CHANGELOG entry.
 
 ### Not guaranteed
 
-- Any name not listed above: `tagger_engine.text_io` as a whole, direct
-  submodule access, and every underscore-prefixed name.
+- Any name not listed above. In particular `tagger_engine.text_io` as a whole,
+  every underscore-prefixed name, and any submodule import other than the layer
+  B names listed for `tagger_engine.providers` (other submodules are internal
+  and may be renamed at any time).
 - Names that are still in `__all__` but are not part of layer A or layer B are
   **not guaranteed but importable**: `DEFAULT_CHARACTER_THRESHOLD`,
   `DEFAULT_TAG_OUTPUT_CAP`, `flatten_alpha_to_rgb`, `make_cpu_session_options`,
@@ -158,37 +204,77 @@ CHANGELOG entry.
 
 - Importing the package has no side effects: no file writes, no config reads,
   no device probes. The engine is Qt-free and never imports PySide6. No model
-  assets (weights, tag CSVs, translation data) are bundled; every path is
-  injected by the caller. The engine never reads the application's settings
-  files.
-- An ordinary exception raised by a hook (or by `write_fn`) becomes that single
-  item's error. `MemoryError` and other `BaseException`s propagate into the
-  fatal path.
+  assets (weights, tag CSVs, translation data) are bundled; model, label-CSV,
+  output and base directories are supplied by the caller. `base_dir` is
+  optional: when it is omitted the engine uses the `set_default_base_dir`
+  callable if one was injected, and otherwise the parent of the package
+  directory (never the current working directory). The engine never reads the
+  application's settings files.
+- Hook exceptions are not uniform; each hook has its own contract:
+  - `write_fn`: an ordinary exception (or an unknown return kind) becomes that
+    single item's `error`. `MemoryError` and other `BaseException`s propagate
+    into the fatal path.
+  - `on_accounted`: an exception is logged and ignored — the item is already
+    accounted for at that point, so the run continues. `MemoryError`
+    propagates.
+  - `output_path_for`, `relative_path_for`, `exists_fn`, `ask_target_fn`,
+    `resolve_ask_fn`, `progress_cb`, `log_fn` and `localize`: an exception is
+    **fatal**. The run aborts through the fatal path (in-flight and remaining
+    items are accounted as failed) and the exception is re-raised to the
+    caller. This also applies to the serial/no-worker path.
 - Hooks and progress callbacks are invoked serially from the coordinator
   thread. Preprocessing workers are owned by the engine and are always shut
   down on exit.
 - Progress is reported after an item is finally disposed of, throttled by a
-  budget. On stop, items that were already inferred are still finalized and
-  written out, so completed results are not lost; the remaining items are
-  reported as `cancelled` with reason `stopped`.
+  budget. On stop, a final callback reports `total`/`total`, so progress
+  always reaches the end even when the run was cancelled.
+- On stop, items that were already inferred are still finalized and written
+  out, so completed results are not lost. The remaining items are reported as
+  `cancelled` with reason `stopped`, except items that are duplicates or
+  already-existing outputs: those keep `skipped_duplicate` /
+  `skipped_existing` (and count as `skipped`), because the stop does not make
+  them processable.
 - Concurrent calls on the same tagger instance are not guaranteed; the caller
   serializes them.
 - Multiprocess: instances are constructed inside the process that uses them.
   Pickling a tagger or a session is not guaranteed. Runtime preparation (DLL
   mirroring, manifest repair, core swapping) must be done once in the parent
-  process before starting children; building and inferring concurrently from an
-  already-prepared state is fine, but running the preparation itself
-  concurrently is not guaranteed. Automatic values are per-process; dividing
-  them by the number of processes is the caller's job.
+  process before starting children. Note that it is *not* skipped by
+  construction: `build_tagger` → `OnnxTagger(...)` → `prepare_runtime()` runs
+  again in every process that builds a tagger, and `prepare_runtime` has no
+  "already prepared" fast path. Therefore building in several children
+  **concurrently** is concurrent preparation and is not guaranteed; the safe
+  patterns are to prepare in the parent and then build in the children one at a
+  time (or serially), or to build in the parent and keep inference inside it.
+  Inferring concurrently from already-built instances is fine. Automatic values
+  are per-process; dividing them by the number of processes is the caller's job.
 
 ### Providers
 
 - Detection, selection and fallback live in the engine. `device` is `auto` /
-  `cpu` / `cuda` / `directml`. `auto` tries the detected route (NVIDIA vendor
-  id -> CUDA, anything else including enumeration failure -> DirectML), then the
-  other GPU route, then CPU. An explicit request tries that provider and, when
-  it is unusable, records a reason and falls back to CPU; construction never
-  fails because of it.
+  `cpu` / `cuda` / `directml`; an empty string, `None`, or any other value is
+  treated as `auto`. The default differs per entry point:
+  `build_tagger(device="cpu")` but `make_session(prefer="auto")`.
+- `auto` first checks which providers this ONNX Runtime build offers and, for
+  each GPU route, whether the `gpu_runtime/` components are ready. Only those
+  eligible routes are considered: the detected route (NVIDIA vendor id -> CUDA,
+  anything else including enumeration failure -> DirectML) is tried first, then
+  the other GPU route, then CPU. If no route is eligible, the vendor
+  enumeration is skipped entirely and CPU is returned — this path neither
+  records nor clears a reason, so `last_runtime_fallback_reason()` keeps
+  whatever value it had (usually `None` in a fresh process).
+- An explicit `cuda` / `directml` request is tried without the readiness gate
+  when the provider is offered; when it is not offered, a reason is recorded
+  and CPU is returned.
+- Fallback stops at the session. `make_session` retries on CPU when the session
+  creation fails, but it does **not** try the other GPU route: `auto`'s
+  "other GPU route" choice happens in `resolve_providers` before the session
+  exists.
+- `build_tagger` does not fail because of the device: an unusable GPU route
+  becomes a CPU session. `make_session` itself can fail — it raises
+  `ImportError` when onnxruntime is unavailable, and a CPU session creation
+  failure propagates to the caller. Only the CPU fallback *after* a failed GPU
+  attempt is swallowed.
 - Distribution logistics (DLL mirroring, manifest repair, core swapping) are
   done by the engine through injected paths; downloading and producing the
   distribution artifacts is the application's job. Swapping must happen before
@@ -200,16 +286,30 @@ CHANGELOG entry.
   2. `("DmlExecutionProvider", {"device_id": 0})`
   3. `CPUExecutionProvider`
 
-  A candidate fails when creating the session raises, or when
+  `resolve_providers()` returns this chain and `make_session()` is what
+  consumes it: each candidate is tried as its own session, so handing the
+  returned list straight to `onnxruntime.InferenceSession` does **not** get the
+  retry or effective-provider semantics described here.
+- A candidate fails when creating the session raises (any exception), or when
   `session.get_providers()[0]` after creation is not `DmlExecutionProvider`
   (an invalid provider option does not raise: ONNX Runtime silently runs on the
-  CPU, so the effective provider must be checked). On every DirectML attempt the
-  engine forces `enable_mem_pattern=False` and `execution_mode=ORT_SEQUENTIAL`
-  in the session options. The effective adapter name is not guaranteed, and
-  `tagger_identity`'s `providers` entry lists provider **names only**.
-  Preferring the high-performance adapter is best effort: whether a discrete GPU
-  is actually chosen on a machine with both an iGPU and a dGPU has not been
-  verified.
+  CPU, so the effective provider must be checked). The next candidate is tried,
+  and if the final CPU session creation fails, that exception propagates.
+- On every DirectML attempt the engine forces `enable_mem_pattern=False` and
+  `execution_mode=ORT_SEQUENTIAL`. A `SessionOptions` object owned by the
+  caller is only changed for those two fields while the candidates are tried
+  and is restored before returning; the final CPU fallback is created with the
+  caller's original options, and no other field is touched at any point.
+- `last_runtime_fallback_reason()` is a single slot, not a log: candidate
+  failures overwrite each other, a successful DirectML session clears them, and
+  the final CPU reason carries the last candidate failure's detail. A
+  route-level reason produced by `auto` (for example
+  `auto fell back from cuda to directml`) is preserved even when a later
+  candidate succeeds.
+- The effective adapter name is not guaranteed, and `tagger_identity`'s
+  `providers` entry lists provider **names only**. Preferring the
+  high-performance adapter is best effort: whether a discrete GPU is actually
+  chosen on a machine with both an iGPU and a dGPU has not been verified.
 
 ### Versioning and compatibility policy
 
@@ -223,8 +323,10 @@ CHANGELOG entry.
   vocabulary; weakening the error, threading or cancellation contracts;
   incompatibly changing the model layout or the manifest format; raising the
   Python floor (currently `>=3.10`); changing the pinned ONNX Runtime version.
-- Changing the semantics of preprocessing means bumping `PREPROCESS_VERSION`
-  and saying so in the CHANGELOG.
+- Changing the semantics of preprocessing (resize, padding, normalisation,
+  channel order, extra inputs) bumps `PREPROCESS_VERSION` and is treated as a
+  breaking change even though no signature changes: a minor bump while the
+  major version is 0, and a `Breaking` entry in the CHANGELOG.
 - The CHANGELOG separates Added / Changed / Breaking / Fixed per release, and
   every breaking entry states how to migrate.
 

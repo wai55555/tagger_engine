@@ -6,7 +6,11 @@ Qt 非依存。公開面は README の「Public API contract」節で宣言し�
 層A（公開API契約として保証。削除・改名・引数の意味変更・戻り値や語彙の変更は
 破壊的変更）:
 - 構築: ``build_tagger`` / ``BuildResult``（``kind`` は ok / missing /
-  unknown_model / unsupported / error。失敗は例外ではなく kind / reason で返す）
+  unknown_model / unsupported / error。失敗は例外ではなく kind / reason で返す）。
+  ``tagger`` を使えるのは kind が ok のときだけ。unsupported は「非 tagger 型で
+  tagger=None」「構築済みだが推論不可で tagger 非None」の 2 形態、missing は
+  モデルファイル欠落のほか構築時の FileNotFoundError（タグCSV欠落等。entry と
+  model_path は None）も含む
 - 一括: ``collect_tag_results`` / ``TaggingResults`` / ``run_tagging`` /
   ``PipelineHooks`` / ``PipelineResult`` / ``EngineItemContext`` / ``ItemStatus``
 - 単一・生スコア: ``OnnxTagger.prepare_one`` / ``infer_prepared`` /
@@ -14,7 +18,7 @@ Qt 非依存。公開面は README の「Public API contract」節で宣言し�
   ``effective_provider`` / ``session_providers`` / ``input_batch_dim`` /
   ``unsupported_reason`` / ``model_id`` / ``tags`` / ``inference_config``
 - 型: ``TagResult`` / ``TagPrediction`` / ``TagMeta`` / ``TagCategory`` /
-  ``PreparedItem`` / ``InferenceConfig`` / ``ModelEntry``
+  ``PreparedItem`` / ``InferenceConfig`` / ``ModelEntry`` / ``OnnxTagger``
 - レジストリ・設定: ``discover_models`` / ``get_model_entry`` /
   ``primary_onnx_file_name`` / ``build_inference_config`` /
   ``load_selected_tags`` / ``discover_labels_csv`` / ``filter_tags_by_solo_rule``
@@ -29,20 +33,30 @@ Qt 非依存。公開面は README の「Public API contract」節で宣言し�
 - ``prepare_runtime`` / ``prepare_failure_reason``: ORT を import する前に呼ぶ
   差し替えブートストラップ（DirectML コア含む）。``make_session`` /
   ``build_tagger`` は未ロード時に内部でこれを呼ぶため通常は意識しなくてよい
-- ``preload_gpu_dlls`` / ``set_default_base_dir``（基準ディレクトリはパス注入）
+- ``preload_gpu_dlls`` / ``set_default_base_dir``（基準ディレクトリはパス注入。
+  ``set_default_base_dir`` が取るのはパスではなく「基準ディレクトリを返す
+  引数なし callable」。未注入時の既定はパッケージ親ディレクトリで、
+  カレントディレクトリは使わない）
 - ``make_session`` / ``resolve_providers``（戻り型は
-  ``list[str | tuple[str, dict]]``） / ``classify_provider`` /
-  ``GPU_PROVIDER_NAMES`` / ``last_runtime_fallback_reason``
+  ``list[str | tuple[str, dict]]``。注釈にはこの形か、要素型の別名
+  ``tagger_engine.providers.ProviderSpec``（別名自体は保証外）を使う） /
+  ``classify_provider`` / ``GPU_PROVIDER_NAMES`` /
+  ``last_runtime_fallback_reason``（単一スロット。候補失敗は上書きされ、
+  DirectML 成功時は候補分だけ消え、auto の経路レベル理由は残る）
 - ``tagger_engine.providers``: ``gpu_runtime_dir`` / ``gpu_runtime_ready`` /
   ``gpu_runtime_partial`` / ``route_from_vendor_ids`` /
   ``resolve_runtime_route`` / ``prompt_kind_for_device`` /
   ``enumerate_gpu_vendor_ids`` / ``has_nvidia_gpu``
 
 保証外:
-- 上記以外の名前、``tagger_engine.text_io`` 全体、サブモジュール直接参照、
-  アンダースコア名。``__all__`` に残っているが上記 2 層に無い名前
-  （``DEFAULT_CHARACTER_THRESHOLD`` 等）は「保証外だが import 可」。
-  ``__all__`` からの削除は次の破壊的変更（0.2.0）に相乗りさせる。
+- 上記以外の名前、``tagger_engine.text_io`` 全体、層B に挙げた
+  ``tagger_engine.providers`` 以外のサブモジュール直接参照、アンダースコア名。
+- ``__all__`` に残っているが上記 2 層に無い名前は「保証外だが import 可」:
+  ``DEFAULT_CHARACTER_THRESHOLD`` / ``DEFAULT_TAG_OUTPUT_CAP`` /
+  ``flatten_alpha_to_rgb`` / ``make_cpu_session_options`` /
+  ``normalize_hidden_onnx_value`` / ``pixai_fallback_entry`` /
+  ``resampling_filter``。``__all__`` からの削除は次の破壊的変更（0.2.0）に
+  相乗りさせる（現行 54 名）。
 """
 
 from __future__ import annotations

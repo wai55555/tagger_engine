@@ -811,7 +811,7 @@ class _TaggingPipeline:
                     self._add_prep_stats(self.prepared.pop(idx))
                 self._release_reservation(idx)
                 self.result.errors += 1
-                self._record_status(idx, "cancelled")
+                self._record_status(idx, "cancelled", reason="stopped")
                 self._mark_failed(ctx.image_path)
                 self.head = idx + 1
                 continue
@@ -837,9 +837,11 @@ class _TaggingPipeline:
                 self.head = idx + 1
                 continue
             self.result.errors += 1
-            self._record_status(idx, "cancelled")
+            self._record_status(idx, "cancelled", reason="stopped")
             self._mark_failed(self.image_paths[idx])
             self.head = idx + 1
+        # 停止しても進捗は最後まで到達させる（残件を処分した後の最終通知）。
+        self._emit_progress(self.head)
 
     # --- 致命的例外時の後片付け ---------------------------------------------
     def _fatal_cleanup(self) -> None:
