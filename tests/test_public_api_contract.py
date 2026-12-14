@@ -141,7 +141,7 @@ NON_API_TOKENS = {
         "model_path", "ok", "reason", "session", "tagger", "unknown_model",
         "unsupported",
     }),
-    "layer_b": frozenset({"base_dir"}),
+    "layer_b": frozenset({"base_dir", "models_root"}),
     "not_guaranteed": frozenset({"__all__"}),
 }
 
@@ -204,6 +204,15 @@ def test_all_matches_the_declared_name_set():
     assert len(tagger_engine.__all__) == len(EXPECTED_ALL) == 47
     # 保証外名は __all__ に入らない（0.2.0 の整理）。
     assert sorted(UNGUARANTEED_BUT_IMPORTABLE & set(tagger_engine.__all__)) == []
+
+
+def test_readme_dotted_references_resolve():
+    """README の `tagger_engine.<name>` 形式の参照が実在する（照合の射程外を作らない）。"""
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    dotted = set(re.findall(r"`tagger_engine\.([A-Za-z_][A-Za-z0-9_]*)", readme))
+    assert dotted, "no dotted references found"
+    missing = sorted(name for name in dotted if not hasattr(tagger_engine, name))
+    assert missing == [], f"README references missing attributes: {missing}"
 
 
 def test_layer_a_names_are_declared_and_importable():
@@ -301,7 +310,9 @@ def test_build_result_kind_vocabulary_matches_code():
         assert kind in readme, kind
         assert kind in docstring, kind
     # 生成される kind は閉じていること（新しい語彙が増えたら宣言も更新する）。
-    produced = set(re.findall(r'kind="([a-z_]+)"', source)) | {"ok"}
+    produced = set(re.findall(r'kind="([a-z_]+)"', source))
+    assert '"ok"' in source, "build_tagger never produces kind=ok"
+    produced.add("ok")
     assert produced == set(kinds), f"build_tagger produces unexpected kinds: {sorted(produced)}"
     fields = {field.name: field for field in dataclasses.fields(tagger_engine.BuildResult)}
     assert set(fields) == {"tagger", "entry", "reason", "model_path", "kind"}
@@ -318,12 +329,15 @@ def test_metadata_matches_pyproject():
     assert 'requires-python = ">=3.10"' in project
     assert text.count('"numpy>=1.26,<3"') == 1
     assert text.count('"Pillow>=10,<14"') == 1
-    for pin in (
+    expected_pins = {
         'cpu = ["onnxruntime==1.23.0"]',
         'gpu = ["onnxruntime-gpu==1.23.0"]',
         'directml = ["onnxruntime-directml==1.23.0"]',
-    ):
-        assert pin in text, pin
+    }
+    ort_lines = [line.strip() for line in text.splitlines() if "onnxruntime" in line]
+    assert {line for line in ort_lines if line in expected_pins} == expected_pins
+    for line in ort_lines:
+        assert line in expected_pins or line.startswith("#"), f"unexpected onnxruntime line: {line}"
 
 
 def test_declared_constants_keep_their_values():
@@ -344,6 +358,31 @@ def test_declared_constants_keep_their_values():
 
 def test_identity_keys_are_declared():
     assert set(tagger_engine.tagger_identity(object())) == IDENTITY_KEYS
+
+
+def test_identity_values_match_the_same_named_public_values():
+    """キー名が同じ公開値（版・実効値）と一致する（別名キーの取り違えを防ぐ）。"""
+    class _IdentityTagger:
+        def __init__(self):
+            self.model_id = "m1"
+            self.effective_provider = "CPUExecutionProvider"
+            self.session_providers = ["CPUExecutionProvider"]
+            self.input_batch_dim = 4
+            self.unsupported_reason = None
+            self.tags: list = []
+            self.inference_config = None
+            self.model_path = None
+
+    tagger = _IdentityTagger()
+    identity = tagger_engine.tagger_identity(tagger)
+    assert identity["engine_version"] == tagger_engine.engine_version()
+    assert identity["ort_version"] == tagger_engine.ort_version()
+    assert identity["preprocess_version"] == tagger_engine.preprocess_version()
+    assert identity["model_id"] == tagger.model_id
+    assert identity["effective_provider"] == tagger.effective_provider
+    assert identity["providers"] == tagger.session_providers
+    assert identity["input_batch_dim"] == tagger.input_batch_dim
+    assert identity["weights_fingerprint"] == identity["weights_partial_fingerprint"]
 
 
 def test_entry_point_signatures_are_frozen():

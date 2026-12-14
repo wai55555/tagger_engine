@@ -275,6 +275,22 @@ def test_directml_final_reason_includes_last_failure():
     assert "last failure" in reason and "adapter exploded" in reason
 
 
+def test_directml_restores_duck_typed_session_options_exactly():
+    """属性を持たない duck-typed オブジェクトでも、補正した属性は残さない。"""
+    class _DuckOptions:
+        def __init__(self):
+            self.intra_op_num_threads = 4
+
+    options = _DuckOptions()
+    ort = _FakeAdapterOrt(["dml"])
+    prov.make_session(Path("x.onnx"), sess_options=options, prefer="directml", ort_module=ort)
+
+    assert ort.options_seen[0][:2] == (False, _FakeAdapterOrt.ExecutionMode.ORT_SEQUENTIAL)
+    assert not hasattr(options, "enable_mem_pattern")
+    assert not hasattr(options, "execution_mode")
+    assert options.intra_op_num_threads == 4
+
+
 def test_directml_creates_session_options_when_none():
     ort = _FakeAdapterOrt(["dml"])
     prov.make_session(Path("x.onnx"), prefer="directml", ort_module=ort)
@@ -954,6 +970,105 @@ def test_restore_sees_leftover_records_outside_the_required_set(tmp_path, monkey
     assert prov.prepare_runtime(tmp_path, device="cpu") is False
     assert "cudnn64_9.dll" in (prov.prepare_failure_reason() or "")
     assert "no backup" in (prov.prepare_failure_reason() or "")
+
+
+def test_restore_reports_a_leftover_backup_whose_original_is_unprovable(tmp_path, monkeypatch):
+    """manifest も root コピーも無い状態で .bak だけ残るなら、沈黙せず理由を残す。"""
+    capi = _fake_capi_env(tmp_path, monkeypatch)
+    (capi / "cudnn64_9.dll").write_bytes(b"our-copy")
+    (capi / "cudnn64_9.dll.bak").write_bytes(b"orig-cudnn")
+    (capi / "cudnn64_9.dll.bak.version").write_text("1.23.0", encoding="utf-8")
+
+    assert prov.prepare_runtime(tmp_path, device="cpu") is False
+    reason = prov.prepare_failure_reason() or ""
+    assert "cudnn64_9.dll" in reason
+    assert "backup" in reason
+
+
+def test_restore_still_ignores_copiess_never_copied_into_capi(tmp_path, monkeypatch):
+    """capi へ複製しないファイル（.bak も無い）は従来どおり問題化しない。"""
+    _two_kind_manifest(tmp_path)
+    capi = _fake_capi_env(tmp_path, monkeypatch)
+    (capi / "DirectML.dll").write_bytes(b"dml")
+
+    assert prov.prepare_runtime(tmp_path, device="cpu") is True
+    assert prov.prepare_failure_reason() is None
+
+
+def test_pending_finish_records_degraded_when_only_an_unusable_backup_is_left(tmp_path, monkeypatch):
+    """dst 欠落＋復元不能な .bak は無言成功にせず、degraded 理由を残す。"""
+    root = _two_kind_manifest(tmp_path)
+    capi = _fake_capi_env(tmp_path, monkeypatch)
+    (capi / "onnxruntime.dll").unlink()
+    (capi / "onnxruntime.dll.bak").write_bytes(b"orig-core")  # 版スタンプ無し
+    (root / "uninstall_pending.json").write_text(json.dumps(
+        {"kinds": ["directml"], "files": [], "capi": ["onnxruntime.dll"]}),
+        encoding="utf-8")
+
+    assert prov.prepare_runtime(tmp_path, device="cpu") is False
+    reason = prov.prepare_failure_reason() or ""
+    assert "onnxruntime.dll" in reason and "missing" in reason
+    assert not (capi / "onnxruntime.dll.bak").exists()
+
+
+def test_restore_reports_and_retries_after_a_replace_failure(tmp_path, monkeypatch):
+    """置換途中の OSError は残りを次回へ回し、その旨を理由に残す。"""
+    _two_kind_manifest(tmp_path)
+    capi = _fake_capi_env(tmp_path, monkeypatch)
+    (capi / "onnxruntime.dll").write_bytes(b"dml-core")
+    (capi / "onnxruntime.dll.bak").write_bytes(b"orig-core")
+    (capi / "onnxruntime.dll.bak.version").write_text("1.23.0", encoding="utf-8")
+    (capi / "onnxruntime_pybind11_state.pyd").write_bytes(b"dml-pyd")
+    (capi / "onnxruntime_pybind11_state.pyd.bak").write_bytes(b"orig-pyd")
+    (capi / "onnxruntime_pybind11_state.pyd.bak.version").write_text(
+        "1.23.0", encoding="utf-8")
+
+    original_replace = prov.os.replace
+    calls = {"n": 0}
+
+    def flaky_replace(src, dst):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise OSError("simulated replace failure")
+        return original_replace(src, dst)
+
+    monkeypatch.setattr(prov.os, "replace", flaky_replace)
+    reason = prov._restore_original_core(tmp_path)
+    monkeypatch.setattr(prov.os, "replace", original_replace)
+    assert reason is not None
+    assert "retried on the next launch" in reason
+
+    # 1件目は戻り、失敗した分は .bak ごと残っている（次回で完了できる）。
+    assert (capi / "onnxruntime.dll").read_bytes() == b"orig-core"
+    assert (capi / "onnxruntime_pybind11_state.pyd").read_bytes() == b"dml-pyd"
+    assert (capi / "onnxruntime_pybind11_state.pyd.bak").read_bytes() == b"orig-pyd"
+    assert prov._restore_original_core(tmp_path) is None
+    assert (capi / "onnxruntime_pybind11_state.pyd").read_bytes() == b"orig-pyd"
+
+
+def test_gpu_runtime_ready_accepts_a_complete_kinds_only_manifest(tmp_path, monkeypatch):
+    """kinds 形式のみ（top-level files 無し）でも、完成していれば kind 未指定で ready。"""
+    monkeypatch.setattr(prov, "_installed_ort_version", lambda *a, **k: "1.23.0")
+    root = tmp_path / "gpu_runtime"
+    root.mkdir(parents=True)
+    for name in ("onnxruntime.dll", "onnxruntime_pybind11_state.pyd",
+                 "onnxruntime_providers_shared.dll", "DirectML.dll"):
+        (root / name).write_bytes(b"x")
+    manifest = {"schema": 1, "kinds": {"directml": {"ort_version": "1.23.0", "files": [
+        {"name": "onnxruntime.dll", "location": "capi"},
+        {"name": "onnxruntime_pybind11_state.pyd", "location": "capi"},
+        {"name": "onnxruntime_providers_shared.dll", "location": "capi"},
+        {"name": "DirectML.dll", "location": "gpu_runtime"}]}}}
+    (root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    assert prov.gpu_runtime_ready(tmp_path) is True
+    assert prov.gpu_runtime_ready(tmp_path, provider_name="DmlExecutionProvider") is True
+
+    # 不完全ならどの種別も ready でない。
+    manifest["kinds"]["directml"]["files"] = [
+        entry for entry in manifest["kinds"]["directml"]["files"]
+        if entry["name"] != "onnxruntime_pybind11_state.pyd"]
+    (root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    assert prov.gpu_runtime_ready(tmp_path) is False
 
 
 def test_pending_finish_core_without_backup_keeps_core_and_recovers(tmp_path, monkeypatch):

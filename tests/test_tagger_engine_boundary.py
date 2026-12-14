@@ -329,6 +329,27 @@ def test_postprocess_defaults_for_empty_partial_and_unrecognised_mappings():
     assert [tag.name for tag in kept] == ["g0"]
 
 
+def test_duplicate_alias_keys_pick_the_enum_value_for_limits_and_thresholds():
+    """別名キーが同じカテゴリを指すときは enum / int を優先する（辞書順に依存しない）。"""
+    from tagger_engine.core import OnnxTagger, TagMeta
+
+    tagger = object.__new__(OnnxTagger)
+    tagger.tags = [TagMeta(name="t0", category=TagCategory.GENERAL)]
+    tagger._build_tag_arrays()
+
+    for limits in ({"general": 2, TagCategory.GENERAL: 5},
+                   {TagCategory.GENERAL: 5, "general": 2},
+                   {"general": 2, 0: 5},
+                   {0: 5, "general": 2}):
+        assert tagger._limit_vector(_policy(limits))[0] == 5.0, limits
+
+    for thresholds in ({"general": 0.2, TagCategory.GENERAL: 0.5},
+                       {TagCategory.GENERAL: 0.5, "general": 0.2},
+                       {"general": 0.2, 0: 0.5},
+                       {0: 0.5, "general": 0.2}):
+        assert tagger._threshold_vector(_policy(thresholds))[0] == 0.5, thresholds
+
+
 def test_version_and_effective_values_are_retrievable():
     assert tagger_engine.__version__ == "0.2.1"
     assert tagger_engine.engine_version() == "0.2.1"
