@@ -479,6 +479,15 @@ Fixed definitions:
   environment comparison uses a relative tolerance only for the timing keys.
   Split groupings and the condition order are part of the key, so a split that
   mixes condition groups cannot be resumed.
+- **Version ownership** covers NumPy, Pillow and ONNX Runtime: the versions must
+  match the legacy run exactly, and a mismatch marks the comparison *unmeasured*
+  (the gate is never lowered). Each payload records all three.
+- **Provider runs use separate process environments**: the caller selects the
+  extra / venv / runtime components *before* starting the process, so one
+  process never switches providers at run time. Conditions of different
+  providers therefore run in separate processes with their own legacy result
+  (`grouping` keeps them apart, so a split cannot mix them), and the legacy
+  baseline is re-taken per provider environment.
 - **Provider identity is three-valued** (`cuda` / `directml` / `cpu`). A session
   that mixes a GPU provider with CPU nodes (`node_assignment`) is not written
   into any cell, and DirectML results are stored under their own cell — they are
