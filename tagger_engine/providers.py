@@ -51,6 +51,13 @@ def log_dbg(message, *args, **kwargs) -> None:
 # 初めて必要になったときに遅延ロードする（失敗は覚えて再試行しない）。
 _ort_cache = None
 _ort_load_attempted = False
+# 欠けると onnxruntime を import できなくなる capi ファイル。使える .bak が
+# 無いまま消してはいけない（後始末の保留を含む）。
+_REQUIRED_CAPI_FILES = frozenset({
+    "onnxruntime.dll",
+    "onnxruntime_pybind11_state.pyd",
+    "onnxruntime_providers_shared.dll",
+})
 
 
 def _load_ort():
@@ -77,6 +84,8 @@ def _ort_loaded() -> bool:
 GPU_RUNTIME_DIRNAME = "gpu_runtime"
 _MANIFEST_NAME = "manifest.json"
 _PENDING_UNINSTALL_NAME = "uninstall_pending.json"
+# 保留後始末で残置した差し替えファイルの素性記録の接尾辞（capi/<name> + これ）。
+_LEFTOVER_SUFFIX = ".leftover.json"
 
 CPU_ONLY: list[str] = ["CPUExecutionProvider"]
 
@@ -150,10 +159,6 @@ def resolve_runtime_route(preference, vendor_ids=None) -> str:
     ids = vendor_ids if vendor_ids is not None else enumerate_gpu_vendor_ids()
     kind = prompt_kind_for_device("auto", ids, has_nvidia=has_nvidia_gpu())
     return kind or "directml"
-
-
-_UNSET: Any = object()
-_VENDOR_IDS_CACHE: Any = _UNSET
 
 
 def prompt_kind_for_device(device, vendor_ids, *, has_nvidia: bool) -> str | None:
@@ -478,16 +483,39 @@ def _core_entry_ok(root: Path, entry: dict) -> bool:
         return False
 
 
+def _has_required_kind_files(files: list[dict], kind: str | None) -> bool:
+    """kind の必須ファイルが manifest に揃っているか。
+
+    DirectML はコア差し替えで onnxruntime.dll / バインディング / 共有 DLL を
+    capi/ へ複製するため、この 3 件は ``location == "capi"`` であることまで
+    要求する（``location`` が違うとミラーされず、コアだけが差し替わって
+    import 不能になり得る）。``DirectML.dll`` は gpu_runtime/ から読むだけなので
+    どちらの location でもよい。
+    """
+    if kind != "directml":
+        return True
+    by_name = {entry.get("name"): entry for entry in files}
+    if "DirectML.dll" not in by_name:
+        return False
+    for name in _REQUIRED_CAPI_FILES:
+        entry = by_name.get(name)
+        if entry is None or entry.get("location") != "capi":
+            return False
+    return True
+
+
 def _read_ready_files(base_dir: Path | None = None, *, ort_module: Any = _ORT_DEFAULT,
                       kind: str | None = None) -> list[dict] | None:
     """gpu_runtime/ が「使える状態」か検証し、揃っているなら files のリストを返す。
 
     gpu_runtime/manifest.json を読み、記載された各ファイルが **gpu_runtime/ 直下に**
-    実在すれば OK（`location` は「起動時に capi/ へも複製が要るか」のメタ情報でしか
-    なく、実在チェック自体は gpu_runtime/ 単体で完結する — model.onnx の DL 判定と
-    同じ「ファイルがあるか」チェック。Phase 4 で判明した「capi/ にしか無いファイルの
-    存在まで要求すると、gpu_runtime/ を丸ごとコピーしただけでは『未整備』判定になる」
-    問題への対応。capi/ への複製は preload_gpu_dlls() が毎起動時に自動でやる）。
+    実在すれば OK（実在チェック自体は gpu_runtime/ 単体で完結する — model.onnx の
+    DL 判定と同じ「ファイルがあるか」チェック。Phase 4 で判明した「capi/ にしか
+    無いファイルの存在まで要求すると、gpu_runtime/ を丸ごとコピーしただけでは
+    『未整備』判定になる」問題への対応。capi/ への複製は preload_gpu_dlls() が
+    毎起動時に自動でやる）。ただし `location` は複製対象の判定に使う: DirectML の
+    必須 capi ファイルは `location == "capi"` でなければ ``_has_required_kind_files``
+    が未整備と判定する（複製されずコアだけ差し替わる事故を防ぐ）。
     JSON パース失敗・キー欠け・型違い・ファイル欠けはすべて None
     （CLAUDE.md #2: is_file() だけで判断しない）。
 
@@ -543,7 +571,7 @@ def _read_ready_files(base_dir: Path | None = None, *, ort_module: Any = _ORT_DE
             if isinstance(_sha, str) and _sha:
                 _norm["sha256"] = _sha
             normalized.append(_norm)
-        return normalized
+        return normalized if _has_required_kind_files(normalized, kind) else None
     files = data.get("files")
     if isinstance(files, list) and files:
         manifest_kind = data.get("kind") or "cuda"
@@ -574,7 +602,8 @@ def _read_ready_files(base_dir: Path | None = None, *, ort_module: Any = _ORT_DE
             if isinstance(_sha, str) and _sha:
                 _norm["sha256"] = _sha
             normalized.append(_norm)
-        return normalized
+        effective_kind = kind if kind is not None else manifest_kind
+        return normalized if _has_required_kind_files(normalized, effective_kind) else None
 
     if kind is not None and kind != "cuda":
         return None
@@ -595,7 +624,9 @@ def _read_ready_files(base_dir: Path | None = None, *, ort_module: Any = _ORT_DE
                 return None
         except OSError:
             return None
-    return [{"name": rel, "location": "gpu_runtime"} for rel in required]
+    entries = [{"name": rel, "location": "gpu_runtime"} for rel in required]
+    effective_kind = kind if kind is not None else manifest_kind
+    return entries if _has_required_kind_files(entries, effective_kind) else None
 
 
 def gpu_runtime_ready(base_dir: Path | None = None, *, ort_module: Any = _ORT_DEFAULT,
@@ -827,6 +858,8 @@ def resolve_providers(
     （高性能アダプタ → device_id 0 → CPU）を返し、``make_session`` が順に試す。
     CUDA / CPU 経路は provider 名の列のまま。
     """
+    # 直前の呼び出しの理由を持ち越さない（cpu・候補なしの早期 CPU でも残らない）。
+    _clear_fallback_reason()
     device = _normalize_device(prefer)
     if device == "cpu":
         return list(CPU_ONLY)
@@ -1062,15 +1095,19 @@ def _finish_pending_uninstall(base_dir: Path | None) -> bool:
         dst = capi / name
         backup = dst.with_name(dst.name + ".bak")
         try:
-            if backup.is_file() and _backup_usable(backup):
+            ours = _same_file(dst, root / name) or _is_known_component_copy(root, dst, name) \
+                or _is_leftover_core_copy(dst)
+            # 復元は「dst が無い」か「dst が我々の差し替えコピー」のときだけ。
+            # 他者のファイル（再インストール済みの原本など）は上書きしない。
+            if backup.is_file() and _backup_usable(backup) and (not dst.is_file() or ours):
                 os.replace(backup, dst)
                 _drop_backup(backup)  # stampだけ残るので消す（backup本体は移動済み）
                 continue
-            ours = _same_file(dst, root / name) or _is_known_component_copy(root, dst, name)
-            if name == "onnxruntime.dll" and (backup.is_file() or ours):
-                # コアDLL: 使える .bak が無い状態で消すと復元先が無く import 不能になる。
-                # 我々の差し替えコアなら残置して後始末だけ完了させ（degraded）、
-                # 他者のファイルなら古い .bak 残骸だけ捨てる。
+            if name in _REQUIRED_CAPI_FILES and (backup.is_file() or ours):
+                # コアDLL・Pythonバインディング・共有DLL: 使える .bak が無い状態で
+                # 消すと復元先が無く import 不能になる。我々の差し替えファイルなら
+                # 残置して後始末だけ完了させ（degraded）、他者のファイルなら古い
+                # .bak 残骸だけ捨てる。
                 _drop_backup(backup)
                 if ours:
                     _record_leftover_core(dst)
@@ -1112,48 +1149,128 @@ def _finish_pending_uninstall(base_dir: Path | None) -> bool:
     return True
 
 
-def _restore_original_core(base_dir: Path | None) -> str | None:
-    """DirectMLコアが capi/ に残っていれば原本（.bak）へ戻す。失敗理由か None。
+def _is_added_capi_component(name: str) -> bool:
+    """capi/ へ追加されただけのファイル（戻す原本が無い）か。
 
-    「我々の差し替えコアが残っている」判定は、root側コピーとの一致か
-    manifest登録shaとの一致で行う。判定対象なら、.bak が無い／古い／
-    dstが欠けている／dstが旧コピーに入れ替わっている場合も無言で成功にせず、
-    理由を返す（呼び出し側が記録してGUIに出す）。判定外（他者のコア・
-    通常の原本）には触らず None を返す。
+    provider DLL は gpu_runtime/ から capi/ へ複製される追加物で、インストール
+    済み onnxruntime のファイルを置き換えたものではない。コア／共有 DLL／
+    バインディングだけが「戻すべき原本」を持つ。
+    """
+    lower = name.lower()
+    return (lower.startswith("onnxruntime_providers_")
+            and lower != "onnxruntime_providers_shared.dll")
+
+
+def _manifest_capi_names(root: Path) -> set[str]:
+    """manifest が capi/ への複製を宣言しているファイル名（版・種別は問わない）。
+
+    復元対象を「差し替えで作られたファイル」に限るために使う。manifest が
+    無い／壊れている場合は空（必須集合と積み残し記録で補う）。
+    """
+    try:
+        data = json.loads((root / _MANIFEST_NAME).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()
+    if not isinstance(data, dict):
+        return set()
+    entries: list = []
+    kinds_data = data.get("kinds")
+    if isinstance(kinds_data, dict):
+        for kind_entry in kinds_data.values():
+            if isinstance(kind_entry, dict) and isinstance(kind_entry.get("files"), list):
+                entries.extend(kind_entry["files"])
+    if isinstance(data.get("files"), list):
+        entries.extend(data["files"])
+    names: set[str] = set()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        name = entry.get("name")
+        if isinstance(name, str) and _is_safe_filename(name) and entry.get("location") == "capi":
+            names.add(name)
+    return names
+
+
+def _restore_target_names(base_dir: Path | None, capi: Path) -> set[str]:
+    """復元対象の候補名。
+
+    「差し替えで作られたファイル」に限る: 必須の capi ファイル、manifest が
+    ``location == "capi"`` と宣言している名前、capi/ に残る積み残し記録
+    （``<name>.leftover.json``）の名前。gpu_runtime/ 直下の全 dll/pyd は対象外
+    （``DirectML.dll`` のよう capi/ へ複製しないファイルを、差し替えていないのに
+    「バックアップ無し」と誤判定しないため）。
+    """
+    root = gpu_runtime_dir(base_dir)
+    names = set(_REQUIRED_CAPI_FILES)
+    names |= _manifest_capi_names(root)
+    try:
+        for record in capi.glob("*" + _LEFTOVER_SUFFIX):
+            names.add(record.name[: -len(_LEFTOVER_SUFFIX)])
+    except OSError:
+        pass
+    return names
+
+
+def _restore_original_core(base_dir: Path | None) -> str | None:
+    """差し替えた capi ファイルを、版スタンプ付き .bak から戻す。
+
+    対象は :func:`_restore_target_names` の名前だけ。まず全対象を検証し、
+    問題が 1 件でもあれば**何も置換しない**（core の .bak だけ古いまま一部だけ
+    戻る「混成セット」を避ける）。問題が無ければまとめて置換する。
+
+    黙って見送る条件（= 我々の差し替えだと証明できない）: capi 側にファイルが
+    あり、gpu_runtime/ の同一コピー・manifest 登録 sha・積み残し記録のいずれとも
+    一致しない場合。manifest ごと消えている場合は名前の手掛かりが必須集合と
+    積み残し記録だけになるため、その他のファイルは対象外になる。
     """
     capi = capi_dir(_ORT_DEFAULT)
     if capi is None:
         return "cannot locate onnxruntime capi/ to restore the original core"
     root = gpu_runtime_dir(base_dir)
-    dst = capi / "onnxruntime.dll"
-    backup = dst.with_name(dst.name + ".bak")
-    try:
-        dst_exists = dst.is_file()
-        backup_exists = backup.is_file()
-    except OSError as exc:
-        return f"cannot inspect the onnxruntime core files ({exc!r})"
-    ours = bool(dst_exists and (_same_file(dst, root / "onnxruntime.dll")
-                                or _is_known_component_copy(root, dst, "onnxruntime.dll")
-                                or _is_leftover_core_copy(dst)))
-    if not backup_exists:
-        if ours:
-            return ("a swapped onnxruntime core is in place but no backup exists to "
-                    "restore the original from; reinstall onnxruntime to repair")
-        return None
-    if dst_exists and not ours:
-        return None  # 誰か別のコア（再インストール済みの原本など）。触らない。
-    if _ort_loaded():
-        return "directml core restore deferred: onnxruntime already loaded"
-    if not _backup_usable(backup):
-        return ("directml core backup is stale or unstamped; "
-                "leaving the current core as-is (reinstall onnxruntime to repair)")
-    try:
-        os.replace(backup, dst)
-        _drop_backup(backup)
-        _drop_leftover_record(dst)
-    except OSError as exc:
-        return f"could not restore the original onnxruntime core ({exc!r})"
-    log_dbg("prepare_runtime: restored the original onnxruntime core from backup")
+    problems: list[str] = []
+    plans: list[tuple[Path, Path]] = []
+    for name in sorted(_restore_target_names(base_dir, capi)):
+        dst = capi / name
+        backup = dst.with_name(dst.name + ".bak")
+        try:
+            dst_exists = dst.is_file()
+            backup_exists = backup.is_file()
+        except OSError as exc:
+            problems.append(f"cannot inspect {name} ({exc!r})")
+            continue
+        if not dst_exists and not backup_exists:
+            continue
+        ours = bool(dst_exists and (_same_file(dst, root / name)
+                                    or _is_known_component_copy(root, dst, name)
+                                    or _is_leftover_core_copy(dst)))
+        if not backup_exists:
+            if ours and not _is_added_capi_component(name):
+                problems.append(
+                    f"a swapped onnxruntime file {name} is in place but no backup "
+                    "exists to restore the original from; reinstall onnxruntime to repair")
+            continue
+        if dst_exists and not ours:
+            continue  # 他者のファイル（再インストール済みの原本など）。触らない。
+        if _ort_loaded():
+            problems.append("directml core restore deferred: onnxruntime already loaded")
+            break
+        if not _backup_usable(backup):
+            problems.append(
+                f"backup for {name} is stale or unstamped; leaving it in place "
+                "(reinstall onnxruntime to repair)")
+            continue
+        plans.append((dst, backup))
+    if problems:
+        return "; ".join(problems)
+    for dst, backup in plans:
+        try:
+            os.replace(backup, dst)
+            _drop_backup(backup)
+            _drop_leftover_record(dst)
+        except OSError as exc:
+            return f"could not restore {dst.name} ({exc!r})"
+    if plans:
+        log_dbg("prepare_runtime: restored the original onnxruntime files from backup")
     return None
 
 
@@ -1416,7 +1533,7 @@ def _is_known_component_copy(root: Path, path: Path, name: str) -> bool:
 
 
 def _leftover_record_path(dst: Path) -> Path:
-    return dst.with_name(dst.name + ".leftover.json")
+    return dst.with_name(dst.name + _LEFTOVER_SUFFIX)
 
 
 def _record_leftover_core(dst: Path) -> None:

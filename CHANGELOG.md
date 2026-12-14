@@ -6,6 +6,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-14
+
+### Fixed
+
+- Runtime preparation now restores the replaced `capi/` files (core,
+  `onnxruntime_pybind11_state.pyd`, `onnxruntime_providers_shared.dll`, and any
+  file the manifest declares for `capi/` or that carries a leftover record) from
+  their version-stamped backups. All targets are validated first and nothing is
+  replaced when any of them has a problem, so a stale backup cannot leave a
+  half-restored set. Files that were merely copied in (provider DLLs) need no
+  backup, and files that were never copied into `capi/` are not treated as
+  swapped, so a second prepare no longer fails.
+- Deferred uninstall cleanup never deletes the core, the Python binding or the
+  shared DLL when no usable backup exists; when the file is our swapped copy it
+  is kept, the leftover provenance is recorded and a degraded reason is
+  reported (someone else's file is left untouched and only the stale backup is
+  dropped).
+- A DirectML `gpu_runtime/` manifest is only ready when
+  `onnxruntime.dll`, `onnxruntime_pybind11_state.pyd`,
+  `onnxruntime_providers_shared.dll` and `DirectML.dll` are all declared and
+  present, and the first three are declared for `capi/` (otherwise nothing is
+  mirrored and only the core would be swapped). The check uses the caller's
+  requested kind, or the manifest's own `kind` when the caller omits it.
+- `resolve_providers()` clears the fallback reason on entry, so `device="cpu"`
+  and an `auto` call without onnxruntime no longer report a stale reason.
+
+### Changed
+
+- The README usage example and its note now state exactly what empty
+  `thresholds` / `max_tags` (or omitting them) mean: per-category threshold
+  `0.0` with the `1e-4` score floor, the `DEFAULT_TAG_OUTPUT_CAP` total, and
+  the rule that per-category caps sum into the image-wide cap. A cap counts
+  only when its key resolves to a category slot (exact lowercase category name,
+  `TagCategory` member, or in-range integer slot); if none is recognised the
+  image-wide cap stays `DEFAULT_TAG_OUTPUT_CAP` instead of collapsing.
+- The stop contract now scopes `skipped_existing` on the pipeline path: an
+  already-existing output keeps it only in `mode="skip"` or resolver-less
+  `mode="ask"`, and is `cancelled` in every other mode; duplicates keep
+  `skipped_duplicate` in any mode. The serial fallback classifies every
+  remaining item — duplicates and existing outputs included — as `cancelled`.
+
 ## [0.2.0] - 2026-12-14
 
 ### Added
@@ -113,4 +154,5 @@ Qt-free package.
 
 [0.1.0]: https://github.com/wai55555/tagger_engine/releases/tag/v0.1.0
 [0.2.0]: https://github.com/wai55555/tagger_engine/releases/tag/v0.2.0
-[Unreleased]: https://github.com/wai55555/tagger_engine/compare/v0.2.0...HEAD
+[0.2.1]: https://github.com/wai55555/tagger_engine/releases/tag/v0.2.1
+[Unreleased]: https://github.com/wai55555/tagger_engine/compare/v0.2.1...HEAD

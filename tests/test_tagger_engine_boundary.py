@@ -12,6 +12,7 @@ import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pytest
@@ -21,6 +22,11 @@ from tagger_engine import PipelineHooks, run_tagging
 from tagger_engine.core import PreparedItem, TagCategory, TagPrediction, TagResult
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+def _policy(mapping: dict) -> Any:
+    """閾値/上限のマッピング（文字列・enum・int が混在し得る）を型検査の外で渡す。"""
+    return mapping
 
 
 def _run_fresh_python(code: str, cwd: Path) -> subprocess.CompletedProcess:
@@ -42,7 +48,19 @@ def test_engine_imports_without_pyside6(tmp_path):
         cwd=tmp_path,
     )
     assert proc.returncode == 0, proc.stderr
-    assert "0.2.0" in proc.stdout
+    assert "0.2.1" in proc.stdout
+
+
+def test_engine_import_does_not_load_onnxruntime(tmp_path):
+    """差し替えは import 前が必須なので、import で onnxruntime を読み込まない。"""
+    proc = _run_fresh_python(
+        "import sys\n"
+        "import tagger_engine\n"
+        "print('onnxruntime' in sys.modules)\n",
+        cwd=tmp_path,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip().endswith("False")
 
 
 def test_engine_import_has_no_file_side_effects(tmp_path):
@@ -199,13 +217,125 @@ def test_progress_reaches_total_after_stop(tmp_path):
     assert progress[-1] == (4, 4)
 
 
+def test_stop_sweep_classifies_every_unreached_item_by_mode(tmp_path):
+    """停止時 sweep の未到達分岐を、全モードで status/reason/件数まで固定する。
+
+    停止を最初から立てると全件が「未到達」になり、sweep の分岐だけを通る:
+    重複は全モードで skipped_duplicate、既存出力は skip と ask（resolver 無し）
+    だけ skipped_existing、それ以外は cancelled/stopped。
+    """
+    paths = _paths(tmp_path, ["a_0.png", "a_0.jpg", "b_1.png"])
+    (Path(str(paths[2])[:-3] + "txt")).write_text("old", encoding="utf-8")
+
+    def sweep(mode, resolve_ask_fn=None):
+        hooks = _hooks(tmp_path, [])
+        hooks.mode = mode
+        hooks.exists_fn = lambda output_path: output_path.exists()
+        hooks.resolve_ask_fn = resolve_ask_fn
+        return run_tagging(
+            _FakeTagger(), paths, thresholds={}, max_tags={},
+            batch_setting=1, workers_setting=1, hooks=hooks,
+            stop_checker=lambda: True, stats={},
+        )
+
+    def statuses(result):
+        return {item.path.name: (item.status, item.reason) for item in result.items}
+
+    for mode in ("overwrite", "append"):
+        result = sweep(mode)
+        assert statuses(result) == {
+            "a_0.png": ("cancelled", "stopped"),
+            "a_0.jpg": ("skipped_duplicate", "duplicate of index 0"),
+            "b_1.png": ("cancelled", "stopped"),
+        }, mode
+        assert (result.errors, result.skipped) == (2, 1), mode
+        assert [path.name for path in result.failed] == ["a_0.png", "b_1.png"], mode
+        assert result.stopped_at == 0, mode
+
+    for mode, resolver in (("skip", None), ("ask", None)):
+        result = sweep(mode, resolver)
+        assert statuses(result) == {
+            "a_0.png": ("cancelled", "stopped"),
+            "a_0.jpg": ("skipped_duplicate", "duplicate of index 0"),
+            "b_1.png": ("skipped_existing", "existing txt"),
+        }, mode
+        assert (result.errors, result.skipped) == (1, 2), mode
+        assert [path.name for path in result.failed] == ["a_0.png"], mode
+
+    # ask でも resolver があれば、sweep は解決せず cancelled にする（存在判定もしない）。
+    asked = sweep("ask", lambda output_path: "skip")
+    assert statuses(asked) == {
+        "a_0.png": ("cancelled", "stopped"),
+        "a_0.jpg": ("skipped_duplicate", "duplicate of index 0"),
+        "b_1.png": ("cancelled", "stopped"),
+    }
+    assert (asked.errors, asked.skipped) == (2, 1)
+
+
+def test_postprocess_defaults_for_empty_partial_and_unrecognised_mappings():
+    """空・部分・未知キーのマッピングで、既定上限・スコア床・合計規則を固定する。"""
+    from tagger_engine.core import DEFAULT_TAG_OUTPUT_CAP, OnnxTagger, TagMeta
+
+    def build(tags):
+        tagger = object.__new__(OnnxTagger)
+        tagger.tags = tags
+        tagger._build_tag_arrays()
+        return tagger
+
+    three = build([TagMeta(name=f"t{index}", category=TagCategory.GENERAL)
+                   for index in range(3)])
+
+    # 床は 1e-4「ちょうどは残る」／未満は落ちる。省略（None）も空マッピングと同じ。
+    for thresholds, max_tags in ((_policy({}), _policy({})), (None, None)):
+        tags = three._postprocess_scores(
+            np.array([[0.9, 1e-4, 9e-5]]), thresholds=thresholds, max_tags=max_tags)[0].tags
+        assert [tag.name for tag in tags] == ["t0", "t1"]
+
+    # 空マッピングの全体上限は既定（100）。
+    many = build([TagMeta(name=f"t{index}", category=TagCategory.GENERAL)
+                  for index in range(105)])
+    scores = np.linspace(0.9, 0.1, 105).reshape(1, -1)
+    assert len(many._postprocess_scores(scores, _policy({}), _policy({}))[0].tags) == DEFAULT_TAG_OUTPUT_CAP
+
+    # カテゴリ上限は「名前（完全一致）/ enum / int スロット」で認識される。
+    for key in ("general", TagCategory.GENERAL, 0):
+        assert len(three._postprocess_scores(
+            np.array([[0.9, 0.5, 0.4]]), _policy({}), _policy({key: 1}))[0].tags) == 1, key
+
+    # 認識できる上限が 0 件なら、既定上限へ戻る（未知キーでは切り詰めない）。
+    assert len(three._postprocess_scores(
+        np.array([[0.9, 0.5, 0.4]]), _policy({}), _policy({"nosuch": 1}))[0].tags) == 3
+
+    # 2 カテゴリの上限合計が全体上限になり、上限なしカテゴリはその中で消費する。
+    mixed = build([
+        TagMeta(name="g0", category=TagCategory.GENERAL),
+        TagMeta(name="a0", category=TagCategory.ARTIST),
+        TagMeta(name="c0", category=TagCategory.CHARACTER),
+        TagMeta(name="c1", category=TagCategory.CHARACTER),
+    ])
+    mixed_scores = np.array([[0.9, 0.8, 0.95, 0.94]])
+    assert len(mixed._postprocess_scores(mixed_scores, _policy({}), _policy({}))[0].tags) == 4
+    capped = mixed._postprocess_scores(
+        mixed_scores, _policy({}), _policy({"general": 1, "artist": 1}))[0].tags
+    # 合計 2 件が全体上限。上限の無い character が高分で先に枠を埋める。
+    assert [tag.name for tag in capped] == ["c0", "c1"]
+
+    # 部分指定: GENERAL が無ければ未指定カテゴリの閾値は 0.0。
+    two = build([TagMeta(name="g0", category=TagCategory.GENERAL),
+                 TagMeta(name="a0", category=TagCategory.ARTIST)])
+    kept = two._postprocess_scores(
+        np.array([[0.2, 0.2]]), thresholds=_policy({"artist": 0.5}),
+        max_tags=_policy({}))[0].tags
+    assert [tag.name for tag in kept] == ["g0"]
+
+
 def test_version_and_effective_values_are_retrievable():
-    assert tagger_engine.__version__ == "0.2.0"
-    assert tagger_engine.engine_version() == "0.2.0"
+    assert tagger_engine.__version__ == "0.2.1"
+    assert tagger_engine.engine_version() == "0.2.1"
     assert tagger_engine.preprocess_version()
     assert isinstance(tagger_engine.ort_version(), str)
     identity = tagger_engine.tagger_identity(_FakeTagger())
-    assert identity["engine_version"] == "0.2.0"
+    assert identity["engine_version"] == "0.2.1"
     assert identity["effective_provider"] == "CPUExecutionProvider"
     assert identity["tag_count"] == 1
     assert identity["input_size"] == 8

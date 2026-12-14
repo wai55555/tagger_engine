@@ -117,7 +117,7 @@ from .registry import (
     primary_onnx_file_name,
 )
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 # 前処理（読込・EXIF・合成・resize・正規化）の意味論の版。テンソルの
 # 並びや補間・背景色の扱いを変えたら上げる（分離キーの材料として公開する）。
