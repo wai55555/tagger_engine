@@ -421,6 +421,98 @@ does):
 python -c "import tagger_engine; print(tagger_engine.__version__)"
 ```
 
+## Engine bench (S0 measurement infrastructure)
+
+`python -m tagger_engine.bench` (module `tagger_engine/bench.py`) measures the engine through the public API only
+(`build_tagger` + `collect_tag_results`) and writes a JSON payload. The
+measurement *definitions* live in `tagger_engine/measure.py` (not part of the
+guaranteed surface) so that later slices compare like with like.
+
+```bash
+python -m tagger_engine.bench run \
+    --models-root models --model-id MODEL_ID --images inputs --limit 3 \
+    --provider cpu --batch 2 --workers 1 --warmup 1 --iterations 2 \
+    --thresholds general=0.35 --max-tags general=10 \
+    --output bench.json --write-legacy legacy.json
+python -m tagger_engine.bench compare --legacy legacy.json --current bench.json
+python -m tagger_engine.bench plan --conditions conditions.json --budget-min 30
+```
+
+Fixed definitions:
+
+- **Agreement**: the bench writes no txt, so agreement is defined on the
+  serialized `TagResult` (per-file tag set plus rounded scores). The GUI owns
+  legacy result generation (`generated_by` in the payload); the engine bench
+  only reads it (`--legacy`) and can emit the same schema for comparison.
+  `concurrent` / `score` modes stay on the GUI side, and DirectML conditions are
+  excluded from `concurrent` comparisons.
+- **Coordinator time** is exclusive: `coordinator_<state>_s` for
+  eligibility / inference / postprocess / write / wait / ask / other / teardown,
+  plus `coordinator_total_s`. `head_blocked_s` and `budget_wait_s` are *subsets*
+  of the wait time (recorded once, never added to the total). If a run is
+  dominated by `other` (> 10 %) or the states do not close to the wall clock,
+  the run is reported as unmeasured (`coordinator_unmeasured`) instead of
+  publishing partial values.
+- **Histograms**: `batch_hist` = `{"ok": {"4": n}, "failed": {...}}` and
+  `shape_hist` = `{"real": {"Bx3xHxW": n}, "padded": {...}}` (padded rows are
+  counted separately from real rows). `infer_calls` counts attempts including
+  failures (`infer_failed_calls` is the failed subset).
+- **Stage timings** are recorded once, inside `infer_prepared`
+  (`stack_*`, `session_run_*`, `activate_*`, `select_*` with `_s` / `_n` /
+  `_avg_s` / `_max_s`). `inference_s` = stack + session.run and
+  `postprocess_s` = activate + select; the coordinator does not add them again
+  (no double counting).
+- **Environment metadata** records OS / Python / NumPy / Pillow / ORT / logical
+  CPUs / affinity / RAM / GPU identification, plus `physical_cpu` with the
+  method that produced it. Physical cores are never derived from half the
+  logical CPUs: when the OS API is unavailable the value is `null` and the
+  source says `unavailable`. Session creation and warm-up are separate,
+  out-of-interval keys.
+- **Fixture metadata** records format counts, pixel median / p90 / max, alpha
+  and EXIF-rotation counts; augmented fixtures are split out and the run is
+  marked unmeasured when the augmentation ratio exceeds 25 %.
+- **Resume**: the payload carries a resume key (engine version, commit, model
+  fingerprint, fixture fingerprint, condition schema, environment summary,
+  order, grouping) and a condition fingerprint (batch / workers / provider /
+  threads / warmup / iterations / thresholds / caps / fingerprints / effective
+  provider / budget / provider options). A mismatch refuses to resume; the
+  environment comparison uses a relative tolerance only for the timing keys.
+  Split groupings and the condition order are part of the key, so a split that
+  mixes condition groups cannot be resumed.
+- **Provider identity is three-valued** (`cuda` / `directml` / `cpu`). A session
+  that mixes a GPU provider with CPU nodes (`node_assignment`) is not written
+  into any cell, and DirectML results are stored under their own cell — they are
+  never written back into the CUDA/GPU cell. Freezing a cell keeps the existing
+  rule: unstable self-agreement (< 0.95) or a legacy ratio below the threshold
+  means *unmeasured*, not a lowered gate.
+- **Time budget**: the estimate includes child startup, session creation,
+  warm-up, iterations and the legacy pass. Dropped conditions are recorded as
+  unmeasured; if the mandatory cells alone exceed the budget the plan reports
+  `within_budget: false` instead of silently dropping them.
+- **Install provenance**: the payload records the commit, whether the working
+  tree is dirty and whether the install is editable, so M1/M2 runs can be tied
+  to fixed tags. Peak memory is read from `VmHWM` where available and the
+  sampler never spawns `nvidia-smi` inside the measurement interval.
+
+Pixel budget (S2, provisional): the engine now has a two-stage entry
+(`OnnxTagger.probe_one` → `OnnxTagger.prepare_probed`). Header probing only reads
+dimensions/format/mode/EXIF and closes the handle (no FD is held); the decode
+step re-opens the file and verifies size + mtime before using it. The
+coordinator owns the budget and acquires it in submission order before a decode
+is submitted, releasing it when the decode finishes (including error, stop and
+cancel paths). A single item larger than the whole budget runs alone. The cap is
+configured on the tagger (`tagger.pixel_budget_bytes`) or via
+`TAGGER_ENGINE_PIXEL_BUDGET_MB`; the default is 1 GiB. Header failures become
+`load` errors and keep only stringified error text (no exception object or
+traceback is retained). Pillow's own limits still apply before the budget does:
+an image above `Image.MAX_IMAGE_PIXELS` raises `DecompressionBombError` at decode
+time and is reported as a `load` error, not as an oversized budget item. Tests
+for the budget use small synthetic images plus explicit estimates; a header-only
+giant does not reproduce real decode cost, so full-scale budget tests use
+synthetic pixel data with the estimate injected. A tagger that has a callable `prepare_one` but lacks the
+rest of the pipeline interface is rejected instead of being silently serialized
+(`prepare_one = None` remains an explicit opt-out).
+
 ## License
 
 MIT. See [LICENSE](LICENSE). This project was extracted from ImageTaggerGUI;

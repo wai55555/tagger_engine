@@ -6,6 +6,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- S0 measurement infrastructure: `tagger_engine/measure.py` fixes the definitions
+  (exclusive coordinator states and their JSON keys, histogram shapes, per-stage
+  timing with counts/averages/maxima, three-valued provider identity with mixing
+  detection, resume keys and condition fingerprints, the legacy comparison
+  contract, and the time-budget estimate) and `tagger_engine/bench.py` (`python -m tagger_engine.bench`) measures
+  the engine through the public API (`run` / `compare` / `plan`) with fixture and
+  environment metadata, legacy JSON input/output, resume refusal and a budget
+  gate.
+- Pipeline stats now record `coordinator_<state>_s`, `coordinator_total_s`,
+  `head_blocked_s`, `budget_wait_s`, `queue_depth_max`, `batch_hist`,
+  `shape_hist`, `infer_calls` and `infer_failed_calls`; `infer_prepared` records
+  the stage breakdown and `inference_s` / `postprocess_s` once (the coordinator no
+  longer adds them, removing a double count), including partial times for failed
+  attempts.
+- Provisional S2 pixel budget: a two-stage preparation entry
+  (`OnnxTagger.probe_one` / `OnnxTagger.prepare_probed`), a coordinator-owned
+  memory budget acquired in submission order and released on completion, error,
+  stop and cancel, single-item oversize execution, and a header-probe failure
+  that becomes a `load` error with stringified error text only.
+
+### Changed
+
+- A tagger that has a callable `prepare_one` but is missing the rest of the
+  pipeline interface now raises instead of silently falling back to the serial
+  path (`prepare_one = None` stays an explicit opt-out).
+- Dropped bench conditions are recorded as unmeasured (never silently excluded),
+  and the workspace/editable state and commit are recorded with each payload.
+
 ## [0.2.1] - 2026-12-14
 
 ### Fixed
