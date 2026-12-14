@@ -375,7 +375,8 @@ def test_physical_cores_dedupe_per_package(monkeypatch):
     real_read = Path.read_text
 
     def fake_read(self, *args, **kwargs):
-        if str(self) == "/proc/cpuinfo":
+        # Windows の Path は区切りが違うので正規化して比べる。
+        if str(self).replace("\\", "/") == "/proc/cpuinfo":
             return text
         return real_read(self, *args, **kwargs)
 
