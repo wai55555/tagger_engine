@@ -6,33 +6,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- S0 measurement infrastructure: `tagger_engine/measure.py` fixes the definitions
+  (exclusive coordinator states and their JSON keys, histogram shapes, per-stage
+  timing with counts/averages/maxima, three-valued provider identity with mixing
+  detection, resume keys and condition fingerprints, the legacy comparison
+  contract, and the time-budget estimate) and `tagger_engine/bench.py` (`python -m tagger_engine.bench`) measures
+  the engine through the public API (`run` / `compare` / `plan`) with fixture and
+  environment metadata, legacy JSON input/output, resume refusal and a budget
+  gate.
+- Pipeline stats now record `coordinator_<state>_s`, `coordinator_total_s`,
+  `head_blocked_s`, `budget_wait_s`, `queue_depth_max`, `batch_hist`,
+  `shape_hist`, `infer_calls` and `infer_failed_calls`; `infer_prepared` records
+  the stage breakdown and `inference_s` / `postprocess_s` once (the coordinator no
+  longer adds them, removing a double count), including partial times for failed
+  attempts.
+- Provisional S2 pixel budget: a two-stage preparation entry
+  (`OnnxTagger.probe_one` / `OnnxTagger.prepare_probed`), a coordinator-owned
+  memory budget acquired in submission order and released on completion, error,
+  stop and cancel, single-item oversize execution, and a header-probe failure
+  that becomes a `load` error with stringified error text only.
+
 ### Fixed
 
-- Runtime preparation no longer succeeds silently when only a `.bak` is left
-  behind: a backup whose original cannot be verified is reported, and deferred
-  cleanup that finds a required file missing with an unusable backup keeps the
-  backup (it may be the only copy) and aggregates every degraded reason instead
-  of overwriting it with the last one. The reporting split is: targets inside
-  the base set (required `capi/` files, manifest `capi/` entries, leftover
-  records) report a `.bak` without a usable stamp; outside that base set a
-  stray `.bak` is reported as residue (`runtime_residue_notes()`) without
-  blocking the verified restore, and provider DLLs that were merely copied in
-  are exempt only in that outside-base-set case. `DirectML.dll` is not copied
-  into `capi/`, so a `.bak` next to it is never a restore target and can keep
-  being reported.
-- A restore interrupted by an I/O error now says that the remaining swapped
-  files are left in place and retried on the next launch, with the conditions
-  spelled out: a later launch completes them only when it still reaches the
-  DirectML path, onnxruntime is not loaded yet, and the error was transient
-  (a persistent I/O failure is reported again, never completed).
-- `gpu_runtime_ready()` without a provider accepts a complete kinds-only
-  manifest (one valid kind is enough) instead of reporting "not ready".
-- Aliased per-category caps (string name together with an enum / int slot for
-  the same category) now resolve deterministically to the enum / int value,
-  matching how thresholds already behaved.
-- Restoring a DirectML `SessionOptions` object removes the attributes the engine
-  had to add, so a duck-typed options object is returned to its original shape
-  (real ORT `SessionOptions` always has both fields and is unchanged).
+
+
+
 
 ### Changed
 
@@ -52,6 +52,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   (a later reason overwrites the earlier one). The install example now shows the
   tag-plus-SHA pin the policy asks for.
 
+- A tagger that has a callable `prepare_one` but is missing the rest of the
+  pipeline interface now raises instead of silently falling back to the serial
+  path (`prepare_one = None` stays an explicit opt-out).
+- Dropped bench conditions are recorded as unmeasured (never silently excluded),
+  and the workspace/editable state and commit are recorded with each payload.
+
 ## [0.2.1] - 2026-12-14
 
 ### Fixed
@@ -60,11 +66,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `onnxruntime_pybind11_state.pyd`, `onnxruntime_providers_shared.dll`, and any
   file the manifest declares for `capi/` or that carries a leftover record) from
   their version-stamped backups. All targets are validated first and nothing is
-  replaced when any of them fails validation, so a stale backup cannot change
-  only part of the set. An I/O error during the replacement itself can still
-  leave the remaining files swapped; those are reported and retried on the next
-  launch. Files that were merely copied in (provider DLLs) need no backup,
-  and files that were never copied into `capi/` are not treated as swapped.
+  replaced when any of them has a problem, so a stale backup cannot leave a
+  half-restored set. Files that were merely copied in (provider DLLs) need no
+  backup, and files that were never copied into `capi/` are not treated as
+  swapped, so a second prepare no longer fails.
 - Deferred uninstall cleanup never deletes the core, the Python binding or the
   shared DLL when no usable backup exists; when the file is our swapped copy it
   is kept, the leftover provenance is recorded and a degraded reason is

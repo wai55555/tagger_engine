@@ -1,0 +1,384 @@
+"""エンジン向けベンチ（S0）のテスト。
+
+実モデルは使わず、公開 API をフェイクに差し替えて契約（ペイロード形状・
+比較・再開拒否・条件計画）を固定する。実モデルでの最小実行は別途手順で行う。
+"""
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import tagger_engine
+from tagger_engine import bench, measure
+from tagger_engine.core import Image
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def _pil():
+    assert Image is not None
+    return Image
+
+
+def _write_images(directory: Path, count: int) -> list[Path]:
+    directory.mkdir(parents=True, exist_ok=True)
+    paths = []
+    for index in range(count):
+        path = directory / f"img_{index}.png"
+        _pil().new("RGB", (8, 6)).save(path)
+        paths.append(path)
+    return paths
+
+
+# --- 条件・fixture ----------------------------------------------------------
+def test_parse_pairs_and_collect_images_limits():
+    assert bench.parse_pairs("general=0.3,character=0.5") == {"general": 0.3, "character": 0.5}
+    assert bench.parse_pairs(None) == {}
+    assert bench.parse_pairs("general=10", cast=int) == {"general": 10}
+    try:
+        bench.parse_pairs("oops")
+    except ValueError:
+        pass
+    else:  # pragma: no cover
+        raise AssertionError("expected ValueError")
+
+
+def test_collect_images_treats_limit_as_an_upper_bound(tmp_path):
+    _write_images(tmp_path / "imgs", 5)
+    found = bench.collect_images(tmp_path / "imgs", limit=3)
+    assert len(found) == 3
+    assert all(path.suffix == ".png" for path in found)
+    # limit は上限（下限ではない）: 元画像が少なければ少ないまま。
+    assert len(bench.collect_images(tmp_path / "imgs", limit=99)) == 5
+
+
+# --- 実行（公開 API をフェイクに差し替え） ---------------------------------
+def _fake_run(monkeypatch, *, effective="CPUExecutionProvider"):
+    class _Session:
+        def get_providers(self):
+            return [effective]
+
+    tagger = SimpleNamespace(session=_Session(), effective_provider=effective,
+                             model_path=Path("model.onnx"))
+
+    def fake_build(*args, **kwargs):
+        return SimpleNamespace(kind="ok", tagger=tagger, model_path=Path("model.onnx"))
+
+    def fake_collect(tagger_obj, images, **kwargs):
+        stats = kwargs.get("stats")
+        if stats is not None:
+            stats["infer_calls"] = 1
+        results = [tagger_engine.TagResult(tags=[]) for _ in images]
+        statuses = [tagger_engine.ItemStatus(index=i, path=Path(p), status="written")
+                    for i, p in enumerate(images)]
+        return SimpleNamespace(results=results, statuses=statuses, written=len(images),
+                               errors=0, effective_batch=1, effective_workers=1)
+
+    monkeypatch.setattr(bench.tagger_engine, "build_tagger", fake_build)
+    monkeypatch.setattr(bench.tagger_engine, "collect_tag_results", fake_collect)
+    return tagger
+
+
+def test_run_condition_shape_and_mixing_detection(tmp_path, monkeypatch):
+    images = _write_images(tmp_path / "imgs", 2)
+    _fake_run(monkeypatch)
+    condition = bench.Condition(provider="cpu", batch=1, workers=1, warmup=0, iterations=2)
+    run = bench.run_condition(condition, model_id="m", models_root=tmp_path, images=images)
+    assert run["ok"] is True
+    contract = run["contract"]
+    assert contract["cell"] == "cpu"
+    assert contract["provider_issues"] == []
+    assert contract["self_agreement"] == 1.0
+    assert len(contract["iterations"]) == 2
+    assert sorted(contract["results"]) == [p.name for p in images]
+    assert "stats_schema" in contract
+    payload = bench.build_payload(condition, run, images=images, models_root=tmp_path,
+                                  model_id="m", env_summary=measure.env_summary(run["environment"]),
+                                  order=[condition.key], grouping={condition.key: condition.key})
+    assert payload["schema"] == measure.S0_SCHEMA_VERSION
+    path = tmp_path / "bench.json"
+    bench.save_payload(payload, path)
+    assert bench.load_payload(path)["schema"] == payload["schema"]
+
+
+def test_run_condition_flags_cpu_fallback_as_mixing(tmp_path, monkeypatch):
+    images = _write_images(tmp_path / "imgs", 1)
+    _fake_run(monkeypatch, effective="CPUExecutionProvider")
+
+    class _Mixed(SimpleNamespace):
+        pass
+
+    tagger = SimpleNamespace(session=SimpleNamespace(
+        get_providers=lambda: ["DmlExecutionProvider", "CPUExecutionProvider"]),
+        effective_provider="CPUExecutionProvider", model_path=Path("model.onnx"))
+    monkeypatch.setattr(bench.tagger_engine, "build_tagger",
+                        lambda *a, **k: SimpleNamespace(kind="ok", tagger=tagger,
+                                                        model_path=Path("model.onnx")))
+    condition = bench.Condition(provider="directml", iterations=1)
+    run = bench.run_condition(condition, model_id="m", models_root=tmp_path, images=images)
+    assert run["contract"]["cell"] is None  # 混成はセルに入れない
+    assert any("mixed execution" in issue for issue in run["contract"]["provider_issues"])
+
+
+def test_run_condition_reports_build_failure(tmp_path, monkeypatch):
+    monkeypatch.setattr(bench.tagger_engine, "build_tagger",
+                        lambda *a, **k: SimpleNamespace(kind="missing", reason="no model",
+                                                        tagger=None, model_path=None))
+    run = bench.run_condition(bench.Condition(), model_id="m", models_root=tmp_path,
+                              images=[tmp_path / "x.png"])
+    assert run == {"ok": False, "kind": "missing", "reason": "no model"}
+
+
+def test_run_condition_applies_onnx_threads(tmp_path, monkeypatch):
+    """--onnx-threads はタガー構築と一括 API の両方へ実際に渡る。"""
+    images = _write_images(tmp_path / "imgs", 1)
+    captured: dict = {}
+
+    def fake_build(*args, **kwargs):
+        captured["build"] = kwargs
+        return SimpleNamespace(kind="ok", tagger=SimpleNamespace(
+            session=SimpleNamespace(get_providers=lambda: ["CPUExecutionProvider"]),
+            effective_provider="CPUExecutionProvider", model_path=Path("model.onnx")),
+            model_path=Path("model.onnx"))
+
+    def fake_collect(tagger_obj, paths, **kwargs):
+        captured.setdefault("collect", []).append(kwargs.get("onnx_threads_setting"))
+        results = [tagger_engine.TagResult(tags=[]) for _ in paths]
+        statuses = [tagger_engine.ItemStatus(index=i, path=Path(p), status="written")
+                    for i, p in enumerate(paths)]
+        return SimpleNamespace(results=results, statuses=statuses, written=len(paths),
+                               errors=0, effective_batch=kwargs.get("batch_setting"),
+                               effective_workers=kwargs.get("workers_setting"))
+
+    monkeypatch.setattr(bench.tagger_engine, "build_tagger", fake_build)
+    monkeypatch.setattr(bench.tagger_engine, "collect_tag_results", fake_collect)
+    condition = bench.Condition(provider="cpu", onnx_threads=4, warmup=1, iterations=1)
+    bench.run_condition(condition, model_id="m", models_root=tmp_path, images=images)
+    assert captured["build"]["onnx_threads"] == 4
+    assert set(captured["collect"]) == {4}
+
+    # 条件指紋も値の違いを検出する。
+    assert (measure.condition_fingerprint(
+        batch=1, workers=1, provider="cpu", onnx_threads=4, warmup=1, iterations=1)
+        != measure.condition_fingerprint(
+            batch=1, workers=1, provider="cpu", onnx_threads=8, warmup=1, iterations=1))
+
+
+# --- 比較・再開 -------------------------------------------------------------
+_ENV = {"numpy": "2.5.5", "pillow": "13.0.0", "onnxruntime": "1.23.0"}
+
+
+def _payload(condition_key="cpu-b1-w1", *, agreement: float | None = 1.0,
+             fingerprint="c1", fixture="f1",
+             results=None, warmup=0.5, environment=None):
+    run = {"contract": {"condition_fingerprint": fingerprint, "self_agreement": agreement,
+                        "results": results or {}}}
+    return {
+        "schema": measure.S0_SCHEMA_VERSION,
+        "run": run,
+        "environment": dict(_ENV) if environment is None else environment,
+        "resume_key": {
+            "engine_version": "0.2.1", "commit": "abc",
+            "model_fingerprint": "m", "fixture_fingerprint": fixture,
+            "condition_schema": measure.CONDITION_SCHEMA_VERSION,
+            "env_summary": {"os": "linux", "warmup_s": warmup},
+            "order": [condition_key], "grouping": {condition_key: condition_key},
+        },
+    }
+
+
+def test_resume_check_accepts_identical_and_rejects_changes():
+    stored = _payload()
+    ok, reasons = bench.resume_check(stored, _payload())
+    assert ok is True and reasons == []
+    ok, reasons = bench.resume_check(stored, _payload(fixture="f2"))
+    assert ok is False and any("fixture_fingerprint" in reason for reason in reasons)
+    ok, reasons = bench.resume_check(stored, _payload(fingerprint="c2"))
+    assert ok is False and "condition_fingerprint differs" in reasons
+    # 環境の時間は許容差で比べる（負荷・熱の差を吸収する）。
+    ok, _ = bench.resume_check(stored, _payload(warmup=0.55))
+    assert ok is True
+
+
+def test_compare_reports_agreement_and_gate(tmp_path):
+    legacy = _legacy_payload({"a.png": {"tags": ["x"], "scores": {"x": 0.9}}})
+    current = _payload(agreement=1.0, results={"a.png": {"tags": ["x"], "scores": {"x": 0.9}}})
+    report = bench.compare(legacy, current)
+    assert report["legacy_problems"] == []
+    assert report["comparison"]["agreement"] == 1.0
+    assert report["agreement_gate"]["gate"] == 0.99
+
+    unstable = _payload(agreement=0.8, results={"a.png": {"tags": ["y"], "scores": {}}})
+    report = bench.compare(legacy, unstable)
+    assert report["comparison"]["agreement"] == 0.0
+    assert report["agreement_gate"]["unmeasured"] is True
+
+
+def _legacy_payload(results=None, *, environment=_ENV):
+    return {
+        "schema": measure.LEGACY_SCHEMA_VERSION, "engine_version": "0.2.1", "commit": "abc",
+        "settings_fingerprint": "s", "fixture_fingerprint": "f", "provider": "cpu",
+        "generated_by": "app",
+        "results": results if results is not None else {
+            "a.png": {"tags": ["x"], "scores": {"x": 0.9}, "status": "written"}},
+        "environment": environment,
+    }
+
+
+def test_compare_is_not_ok_when_unmeasured_or_below_gate():
+    current = _payload(agreement=None, results={"a.png": {"tags": ["x"], "scores": {"x": 0.9},
+                                                           "status": "written"}})
+    report = bench.compare(_legacy_payload(), current)
+    assert report["ok"] is False
+    assert any("unmeasured" in reason for reason in report["failures"])
+
+    below = _payload(agreement=1.0, results={"a.png": {"tags": ["y"], "scores": {}}})
+    assert bench.compare(_legacy_payload(), below)["ok"] is False
+
+    # 片側に環境（版）が無いと版照合できず未計測扱い。
+    no_env = _payload(agreement=1.0, results={"a.png": {"tags": ["x"], "scores": {"x": 0.9},
+                                                         "status": "written"}})
+    no_env["environment"] = None
+    assert bench.compare(_legacy_payload(), no_env)["ok"] is False
+    assert any("version" in reason for reason in bench.compare(
+        _legacy_payload(), no_env)["failures"])
+
+    # 対象 0 件も成功にしない。
+    empty = _payload(agreement=1.0, results={})
+    empty["environment"] = {"numpy": "2", "pillow": "10", "onnxruntime": "1.23.0"}
+    assert bench.compare(_legacy_payload(results={}), empty)["ok"] is False
+
+
+def test_results_are_keyed_by_relative_path(tmp_path, monkeypatch):
+    """別サブディレクトリの同名ファイルが後勝ちで消えない。"""
+    (tmp_path / "imgs" / "a").mkdir(parents=True)
+    (tmp_path / "imgs" / "b").mkdir(parents=True)
+    from tagger_engine.core import Image
+
+    assert Image is not None
+    Image.new("RGB", (4, 4)).save(tmp_path / "imgs" / "a" / "same.png")
+    Image.new("RGB", (4, 4)).save(tmp_path / "imgs" / "b" / "same.png")
+    _fake_run(monkeypatch)
+    images = bench.collect_images(tmp_path / "imgs")
+    run = bench.run_condition(bench.Condition(iterations=1), model_id="m",
+                              models_root=tmp_path, images=images,
+                              images_root=tmp_path / "imgs")
+    assert sorted(run["contract"]["results"]) == ["a/same.png", "b/same.png"]
+
+
+def test_plan_and_estimate_cli_paths(tmp_path, capsys):
+    conditions = [
+        {"provider": "cpu", "batch": 1, "workers": 1, "warmup": 1, "iterations": 1},
+        {"provider": "cpu", "batch": 1, "workers": 8, "warmup": 1, "iterations": 1},
+    ]
+    path = tmp_path / "conditions.json"
+    path.write_text(json.dumps(conditions), encoding="utf-8")
+    code = bench.main(["plan", "--conditions", str(path), "--budget-min", "1",
+                       "--fixture-count", "4"])
+    out = json.loads(capsys.readouterr().out)
+    assert out["within_budget"] is True
+    assert code == 0
+    estimate = measure.estimate_run_seconds(
+        [bench.Condition()], fixture_count=4)
+    assert estimate > 0
+
+
+def test_run_cli_minimal_flow(tmp_path, monkeypatch, capsys):
+    images = _write_images(tmp_path / "imgs", 2)
+    _fake_run(monkeypatch)
+    output = tmp_path / "out.json"
+    legacy = tmp_path / "legacy.json"
+    code = bench.main([
+        "run", "--models-root", str(tmp_path), "--model-id", "m",
+        "--images", str(tmp_path / "imgs"), "--limit", "2",
+        "--provider", "cpu", "--batch", "1", "--workers", "1",
+        "--warmup", "0", "--iterations", "1",
+        "--output", str(output), "--write-legacy", str(legacy),
+    ])
+    assert code == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["ok"] is True and summary["files"] == 2
+    payload = json.loads(output.read_text(encoding="utf-8"))
+    assert payload["fixture"]["count"] == 2
+    legacy_payload = json.loads(legacy.read_text(encoding="utf-8"))
+    assert measure.validate_legacy_payload(legacy_payload) == []
+    assert len(images) == 2
+
+
+def test_run_cli_uses_legacy_and_fails_when_comparison_fails(tmp_path, monkeypatch, capsys):
+    _write_images(tmp_path / "imgs", 1)
+    _fake_run(monkeypatch)
+    output = tmp_path / "out.json"
+    legacy = tmp_path / "legacy.json"
+    assert bench.main([
+        "run", "--models-root", str(tmp_path), "--model-id", "m",
+        "--images", str(tmp_path / "imgs"), "--provider", "cpu",
+        "--iterations", "2", "--output", str(output), "--write-legacy", str(legacy),
+    ]) == 0
+    capsys.readouterr()
+    # --legacy を渡すと必ず比較し、一致すれば成功。
+    code = bench.main([
+        "run", "--models-root", str(tmp_path), "--model-id", "m",
+        "--images", str(tmp_path / "imgs"), "--provider", "cpu",
+        "--iterations", "2", "--legacy", str(legacy),
+    ])
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["comparison"] is not None and summary["comparison"]["ok"] is True
+    assert code == 0
+
+    # 一致しない legacy なら比較が失敗し、終了コードも 0 にしない。
+    mismatched = json.loads(legacy.read_text(encoding="utf-8"))
+    mismatched["results"] = {"img_0.png": {"tags": ["other"], "scores": {}}}
+    legacy.write_text(json.dumps(mismatched), encoding="utf-8")
+    code = bench.main([
+        "run", "--models-root", str(tmp_path), "--model-id", "m",
+        "--images", str(tmp_path / "imgs"), "--provider", "cpu",
+        "--iterations", "2", "--legacy", str(legacy),
+    ])
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["ok"] is False
+    assert code == 1
+
+
+def test_payload_records_effective_values_and_stats_per_iteration(tmp_path, monkeypatch):
+    images = _write_images(tmp_path / "imgs", 2)
+    _fake_run(monkeypatch)
+    condition = bench.Condition(batch=1, workers=1, iterations=2)
+    run = bench.run_condition(condition, model_id="m", models_root=tmp_path,
+                              images=images, images_root=tmp_path / "imgs")
+    contract = run["contract"]
+    assert len(contract["stats_per_iteration"]) == 2
+    payload = bench.build_payload(
+        condition, run, images=images, models_root=tmp_path, model_id="m",
+        env_summary=measure.env_summary(run["environment"]),
+        order=["c"], grouping={"c": "c"})
+    assert payload["generated_by"] == "tagger_engine/bench.py"
+    assert payload["effective"]["batch"] == 1
+    assert payload["effective"]["workers"] == 1
+    assert payload["effective"]["cell"] == "cpu"
+    # 実行に使った実効値も run に残る（要求条件との差を後から検証できる）。
+    assert run["effective_batch"] == 1 and run["effective_workers"] == 1
+    # 環境メタデータは実値（空固定でない）。
+    assert isinstance(run["environment"]["session_create_s"], float)
+    assert run["environment"]["providers"] == ["CPUExecutionProvider"]
+
+
+def test_tags_csv_fingerprint_is_measured(tmp_path):
+    model_dir = tmp_path / "models" / "m"
+    model_dir.mkdir(parents=True)
+    (model_dir / "model.onnx").write_bytes(b"onnx")
+    tags = model_dir / "selected_tags.csv"
+    tags.write_text("name,category\nt,0\n", encoding="utf-8")
+    fingerprint = bench._tags_csv_fingerprint(SimpleNamespace(), model_dir / "model.onnx")
+    assert fingerprint != "unavailable"
+    assert fingerprint == measure.file_fingerprint(tags)
+
+
+def test_run_cli_rejects_over_budget(tmp_path, capsys):
+    _write_images(tmp_path / "imgs", 2)
+    code = bench.main([
+        "run", "--models-root", str(tmp_path), "--model-id", "m",
+        "--images", str(tmp_path / "imgs"), "--limit", "2",
+        "--budget-min", "0.01",
+    ])
+    assert code == 2
+    assert "budget" in capsys.readouterr().err

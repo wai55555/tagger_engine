@@ -1,0 +1,1191 @@
+"""S0 計測基盤（エンジン向けベンチの定義と補助）。
+
+このモジュールは公開 API 契約（層A / 層B）の外にある。ベンチ・計測・再開・
+環境記録の「定義」をここに固定し、ベンチ CLI とパイプライン stats の双方から
+使う。数値の意味をここ 1 箇所で決めることで、後段スライスの比較条件が
+ぶれないようにする。
+
+含むもの:
+- コーディネータの排他的状態と時間会計（``CoordinatorClock``）
+- 段別時間の件数・平均・最大（``StageTimer``）
+- stats の JSON 表現（ヒストグラムのキー形式）
+- 環境メタデータ（``collect_environment``）
+- fixture の層別メタデータ（``collect_fixture_metadata``）
+- チェックポイント再開キーと条件指紋の照合（``resume_key`` ほか）
+- provider 三値（cuda / directml / cpu）の分類・混成検出・セル写像
+- 時間予算の見積りと条件計画（§4.5）
+- legacy 比較データ契約（§4.1 legacy 比較データ契約）
+"""
+from __future__ import annotations
+
+import hashlib
+import importlib.metadata
+import json
+import os
+import platform
+import re
+import subprocess
+import sys
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+S0_SCHEMA_VERSION = 1
+
+# --- コーディネータの排他的状態 ---------------------------------------------
+# 時間はこの 8 状態のどれか 1 つに必ず属する。合計が壁時計と一致しない場合は
+# 「未計測」として扱い、部分値を公開しない。
+COORDINATOR_STATES = (
+    "eligibility",  # 適格判定（重複・既存・ASK 対象・ヘッダ確認）
+    "inference",    # 推論（前処理待ちを含むコーディネータ側の推論局面）
+    "write",        # 書込
+    "wait",         # future 完了待ち（ポーリング間隔を含む）
+    "ask",          # ASK の解決待ち（resolver 呼び出し）
+    "other",        # 上記以外（明示的に計上した区間のみ。残差では定義しない）
+    "teardown",     # 終了処理（executor の shutdown 等）
+)
+# inference 状態の内訳（合計には足さない内数）。後処理はコーディネータ側で
+# 推論呼び出しの内側で起きるため、独立状態ではなく内数として記録する。
+COORDINATOR_SUBSET_STATES = (
+    "head_blocked",   # wait の内数
+    "budget_wait",    # wait の内数
+    "postprocess",    # inference の内数（core の postprocess_s）
+)
+
+# イベント → 状態の対応表。ここに無いイベントは other に落とすのではなく
+# 「未計測」にする（残差定義を避けるため）。
+EVENT_STATES: dict[str, str] = {
+    "eligibility_start": "eligibility",
+    "eligibility_end": "eligibility",
+    "infer_start": "inference",
+    "infer_end": "inference",
+    "write_start": "write",
+    "write_end": "write",
+    "wait_start": "wait",
+    "wait_end": "wait",
+    "ask_start": "ask",
+    "ask_end": "ask",
+    "teardown_start": "teardown",
+    "teardown_end": "teardown",
+    "other_start": "other",
+    "other_end": "other",
+}
+
+# other の上限比率。超えたら合計を「未計測」にする（内訳が信用できない）。
+OTHER_MAX_RATIO = 0.10
+# 排他会計の許容残差（秒）。丸め誤差だけを許す。
+RESIDUAL_TOLERANCE_S = 0.005
+# 比率判定を始める最小の合計時間。秒未満の練習・単体テストでは other が支配的に
+# 見えてしまうため、計測として意味を持つ長さ（既定 50ms）以上でだけ比率を見る。
+MIN_TOTAL_FOR_RATIO = 0.05
+
+
+def stats_totals_key(state: str) -> str:
+    """状態 → stats キー（``coordinator_<state>_s``）。
+
+    既存の stats キー（``inference_s`` / ``postprocess_s`` など）と衝突させない
+    ため、コーディネータ状態は必ず ``coordinator_`` 前置きにする。
+    """
+    return f"coordinator_{state}_s"
+
+
+class CoordinatorClock:
+    """コーディネータの排他的状態を積み上げる時計（スタック方式）。
+
+    ループ骨格を ``other`` で包み、その内側で実作業の状態を push/pop する。
+    時間は常にスタック先頭の状態へ計上されるため、合計は壁時計と一致する。
+    ``as_stats()`` は状態別秒・合計・内数（head_blocked / budget_wait）を返し、
+    残差・``other`` 比率が許容を超えたら ``unmeasured`` を立てる。
+    """
+
+    def __init__(self, *, clock: Callable[[], float] = time.perf_counter) -> None:
+        self._clock = clock
+        self.started_at: float | None = None
+        self._stack: list[tuple[str, float]] = []
+        self.totals: dict[str, float] = {state: 0.0 for state in COORDINATOR_STATES}
+        self.head_blocked_s = 0.0
+        self.budget_wait_s = 0.0
+        self.unmeasured_reason: str | None = None
+
+    # -- 基本操作 ---------------------------------------------------------
+    def start(self) -> None:
+        if self.started_at is None:
+            self.started_at = float(self._clock())
+
+    def _pause_top(self) -> None:
+        if not self._stack:
+            return
+        state, since = self._stack[-1]
+        now = float(self._clock())
+        self.totals[state] += now - since
+        self._stack[-1] = (state, now)
+
+    def push(self, state: str) -> None:
+        if state not in COORDINATOR_STATES:
+            raise ValueError(f"unknown coordinator state: {state!r}")
+        self.start()
+        self._pause_top()
+        self._stack.append((state, float(self._clock())))
+
+    def pop(self) -> None:
+        if not self._stack:
+            self.unmeasured_reason = self.unmeasured_reason or "unbalanced_pop"
+            return
+        state, since = self._stack.pop()
+        now = float(self._clock())
+        self.totals[state] += now - since
+        if self._stack:
+            self._stack[-1] = (self._stack[-1][0], now)
+
+    def state(self, name: str):
+        """``with clock.state("wait"):`` の形で使う文脈管理器。"""
+        clock = self
+
+        class _Ctx:
+            def __enter__(self):
+                clock.push(name)
+                return clock
+
+            def __exit__(self, *exc_info):
+                clock.pop()
+                return False
+
+        return _Ctx()
+
+    def record_subset(self, name: str, seconds: float) -> None:
+        """待ち時間の内数を記録する（合計には足さない＝二重計上しない）。"""
+        if seconds <= 0:
+            return
+        if name == "head_blocked":
+            self.head_blocked_s += float(seconds)
+        elif name == "budget_wait":
+            self.budget_wait_s += float(seconds)
+        else:  # pragma: no cover - 呼び出し側の誤り
+            raise ValueError(f"unknown subset timer: {name!r}")
+
+    # -- 集計 -------------------------------------------------------------
+    def wall_s(self) -> float:
+        if self.started_at is None:
+            return 0.0
+        return max(0.0, float(self._clock()) - self.started_at)
+
+    def as_stats(self) -> dict[str, Any]:
+        """stats へ足し込める形（未計測なら数値を出さず理由だけ残す）。"""
+        while self._stack:
+            self.pop()
+        if self.unmeasured_reason is not None:
+            return {"coordinator_unmeasured": True,
+                    "coordinator_unmeasured_reason": self.unmeasured_reason}
+        total = self.wall_s()
+        measured = sum(self.totals.values())
+        residual = max(0.0, total - measured)
+        if residual > RESIDUAL_TOLERANCE_S:
+            # 未計測: 状態別の部分値は公開しない（合計が閉じない内訳を使わせない）。
+            return {"coordinator_unmeasured": True,
+                    "coordinator_unmeasured_reason": "residual"}
+        if total > MIN_TOTAL_FOR_RATIO and (self.totals["other"] + residual) / total > OTHER_MAX_RATIO:
+            return {"coordinator_unmeasured": True,
+                    "coordinator_unmeasured_reason": "other_ratio"}
+        stats: dict[str, Any] = {stats_totals_key(state): round(self.totals[state], 6)
+                                 for state in COORDINATOR_STATES}
+        stats["coordinator_total_s"] = round(total, 6)
+        stats["head_blocked_s"] = round(self.head_blocked_s, 6)
+        stats["budget_wait_s"] = round(self.budget_wait_s, 6)
+        stats["coordinator_other_s"] = round(self.totals["other"], 6)
+        stats["coordinator_unmeasured"] = False
+        return stats
+
+
+class StageTimer:
+    """段別時間の合計・件数・平均・最大。キーは ``<prefix><stage>_s`` 系。"""
+
+    def __init__(self, prefix: str = "") -> None:
+        self.prefix = prefix
+        self.total: dict[str, float] = {}
+        self.count: dict[str, int] = {}
+        self.max: dict[str, float] = {}
+
+    def add(self, stage: str, seconds: float) -> None:
+        value = max(0.0, float(seconds))
+        self.total[stage] = self.total.get(stage, 0.0) + value
+        self.count[stage] = self.count.get(stage, 0) + 1
+        self.max[stage] = max(self.max.get(stage, 0.0), value)
+
+    def as_stats(self) -> dict[str, Any]:
+        stats: dict[str, Any] = {}
+        for stage, total in self.total.items():
+            count = self.count.get(stage, 0)
+            stats[f"{self.prefix}{stage}_s"] = round(total, 6)
+            stats[f"{self.prefix}{stage}_n"] = count
+            if count:
+                stats[f"{self.prefix}{stage}_avg_s"] = round(total / count, 6)
+            stats[f"{self.prefix}{stage}_max_s"] = round(self.max.get(stage, 0.0), 6)
+        return stats
+
+
+# --- stats の JSON 表現（キー形式を固定する） -------------------------------
+BATCH_HIST_KEY = "batch_hist"      # {"ok": {"1": n, ...}, "failed": {"1": n, ...}}
+SHAPE_HIST_KEY = "shape_hist"      # {"real": {"BxHxW": n}, "padded": {"BxHxW": n}}
+QUEUE_DEPTH_MAX_KEY = "queue_depth_max"
+INFER_CALLS_KEY = "infer_calls"    # 失敗試行を含む（定義：試行回数）
+INFER_FAILED_KEY = "infer_failed_calls"
+
+
+def shape_key(shape: Any) -> str:
+    """入力形状 → ``BxHxW...`` の決定的キー（JSON のキーに使う）。"""
+    dims = [int(d) for d in shape]
+    return "x".join(str(d) for d in dims)
+
+
+def bump_hist(hist: dict[str, dict[str, int]], bucket: str, key: str, count: int = 1) -> None:
+    """ヒストグラムへ 1 件足す（bucket は ``ok`` / ``failed`` / ``real`` / ``padded``）。"""
+    bucket_hist = hist.setdefault(bucket, {})
+    bucket_hist[key] = bucket_hist.get(key, 0) + int(count)
+
+
+def empty_hist(buckets: tuple[str, ...]) -> dict[str, dict[str, int]]:
+    return {bucket: {} for bucket in buckets}
+
+
+BATCH_HIST_BUCKETS = ("ok", "failed")
+SHAPE_HIST_BUCKETS = ("real", "padded")
+
+
+def merge_hist(target: dict[str, dict[str, int]], source: dict[str, dict[str, int]]) -> None:
+    """stats のヒストグラムを統合する（JSON 往復後も同じ形に保つ）。"""
+    for bucket, counts in (source or {}).items():
+        for key, value in (counts or {}).items():
+            bump_hist(target, bucket, str(key), int(value))
+
+
+# --- 環境メタデータ ---------------------------------------------------------
+def _cpu_model() -> str:
+    """CPU 型番（取得できなければ ``"unavailable"``）。"""
+    try:
+        if sys.platform.startswith("linux"):
+            text = Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="replace")
+            match = re.search(r"(?m)^model name\s*:\s*(.+)$", text)
+            if match:
+                return match.group(1).strip()
+        if sys.platform == "darwin":
+            return platform.processor() or "unavailable"
+        if sys.platform.startswith("win"):
+            return os.environ.get("PROCESSOR_IDENTIFIER") or platform.processor() or "unavailable"
+    except OSError:
+        pass
+    return "unavailable"
+
+
+def physical_core_count() -> tuple[int | None, str]:
+    """物理コア数と取得手段（§4.1 / U-5 の前提）。
+
+    取得できなければ ``(None, reason)``。論理コア数や affinity 数で代用しない
+    （SMT 無効機・ハイブリッド CPU でずれるため）。affinity は「この
+    プロセスが使える範囲」として別キーに記録し、上限式の分母には使わない。
+    """
+    try:
+        if sys.platform.startswith("linux"):
+            text = Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="replace")
+            cores = {m.group(1) for m in re.finditer(r"(?m)^cpu cores\s*:\s*(\d+)$", text)}
+            pairs = re.findall(
+                r"(?ms)^physical id\s*:\s*(\d+).*?^cpu cores\s*:\s*(\d+)", text)
+            if pairs:
+                # 論理 CPU ブロックごとに同じ組が繰り返されるため、physical id
+                # ごとに 1 回だけ数える（全ブロック合計だと論理コア数倍に膨らむ）。
+                per_package: dict[str, int] = {}
+                for physical_id, count in pairs:
+                    per_package[physical_id] = max(per_package.get(physical_id, 0), int(count))
+                return sum(per_package.values()), "proc_cpuinfo_physical_id_x_cpu_cores"
+            if cores:
+                return sum(int(c) for c in cores), "proc_cpuinfo_cpu_cores"
+        if sys.platform == "darwin":
+            out = subprocess.run(["sysctl", "-n", "hw.physicalcpu"], capture_output=True,
+                                 text=True, timeout=3, check=False)
+            if out.returncode == 0 and out.stdout.strip().isdigit():
+                return int(out.stdout.strip()), "sysctl_hw.physicalcpu"
+        if sys.platform.startswith("win"):
+            out = subprocess.run(
+                ["powershell", "-NoProfile", "-Command",
+                 "(Get-CimInstance Win32_Processor | Measure-Object -Property NumberOfCores -Sum).Sum"],
+                capture_output=True, text=True, timeout=10, check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            if out.returncode == 0 and out.stdout.strip().isdigit():
+                return int(out.stdout.strip()), "cim_win32_processor_numberofcores"
+    except (OSError, ValueError, subprocess.SubprocessError):  # pragma: no cover - 環境依存
+        return None, "unavailable"
+    return None, "unavailable"
+
+
+def affinity_cpu_count() -> int | None:
+    """このプロセスが使える論理 CPU 数（affinity）。記録専用で上限式には使わない。"""
+    try:
+        return len(os.sched_getaffinity(0))  # type: ignore[attr-defined]
+    except (AttributeError, OSError):
+        return None
+
+
+def _gpu_identification() -> dict[str, Any]:
+    """GPU 同定情報（取得できる範囲で。取れなければ unavailable）。"""
+    info: dict[str, Any] = {"name": "unavailable", "driver": "unavailable",
+                            "vram_mb": None, "cuda_components": "unavailable"}
+    try:
+        if sys.platform.startswith("win"):
+            out = subprocess.run(
+                ["powershell", "-NoProfile", "-Command",
+                 ("Get-CimInstance Win32_VideoController | "
+                  "Select-Object -First 1 Name,DriverVersion,AdapterRAM | "
+                  "ConvertTo-Json -Compress")],
+                capture_output=True, text=True, timeout=10, check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            if out.returncode == 0 and out.stdout.strip():
+                data = json.loads(out.stdout)
+                if isinstance(data, dict):
+                    info["name"] = str(data.get("Name") or "unavailable")
+                    info["driver"] = str(data.get("DriverVersion") or "unavailable")
+                    ram = data.get("AdapterRAM")
+                    info["vram_mb"] = ram // (1024 * 1024) if isinstance(ram, int) else None
+    except (OSError, ValueError, subprocess.SubprocessError):  # pragma: no cover - 環境依存
+        pass
+    return info
+
+
+def collect_environment(*, ort_module: Any = None) -> dict[str, Any]:
+    """環境メタデータ（計測区間外の値も含む）。
+
+    ``session_create_s`` / ``warmup_s`` は計測区間外として **別キー** に置き、
+    推論時間へ混ぜない。物理コア数は取得手段つきで返し、取得不能なら
+    ``None`` ＋ ``"unavailable"``（論理コアで代用しない）。
+    """
+    from . import core as _core  # 遅延 import（core → measure の循環を避ける）
+
+    logical = os.cpu_count()
+    physical, physical_source = physical_core_count()
+    numpy_version: str | None = getattr(_core.np, "__version__", None)
+    pillow_version: str | None = None
+    try:
+        pillow_version = importlib.metadata.version("Pillow")
+    except importlib.metadata.PackageNotFoundError:  # pragma: no cover - 依存は必須
+        pillow_version = None
+    ort_version = None
+    ort_providers: list[str] = []
+    try:
+        if ort_module is not None:
+            ort_version = str(getattr(ort_module, "__version__", "") or None)
+            ort_providers = sorted(ort_module.get_available_providers())
+        else:
+            from .providers import _installed_ort_version
+
+            ort_version = _installed_ort_version()
+    except (ImportError, AttributeError, OSError):  # pragma: no cover - 環境依存
+        pass
+    return {
+        "schema": S0_SCHEMA_VERSION,
+        "os": platform.platform(),
+        "machine": platform.machine(),
+        "python": platform.python_version(),
+        "ram_mb": _ram_mb(),
+        "logical_cpu": logical,
+        "physical_cpu": physical,
+        "physical_cpu_source": physical_source,
+        "affinity_cpu": affinity_cpu_count(),
+        "cpu_model": _cpu_model(),
+        "numpy": numpy_version,
+        "pillow": pillow_version,
+        "onnxruntime": ort_version,
+        "providers": ort_providers,
+        "gpu": _gpu_identification(),
+        "session_create_s": None,  # 計測区間外。ベンチが埋める。
+        "warmup_s": None,          # 計測区間外。ベンチが埋める。
+        "measured_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+
+
+def _ram_mb() -> int | None:
+    try:
+        if sys.platform.startswith("linux"):
+            text = Path("/proc/meminfo").read_text(encoding="utf-8", errors="replace")
+            match = re.search(r"(?m)^MemTotal:\s*(\d+) kB", text)
+            if match:
+                return int(match.group(1)) // 1024
+        if sys.platform == "darwin":  # pragma: no cover - macOS
+            out = subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True,
+                                 text=True, timeout=3, check=False)
+            if out.returncode == 0 and out.stdout.strip().isdigit():
+                return int(out.stdout.strip()) // (1024 * 1024)
+    except (OSError, ValueError, subprocess.SubprocessError):  # pragma: no cover
+        return None
+    return None
+
+
+# --- fixture の層別メタデータ -----------------------------------------------
+AUGMENTATION_RATIO_MAX = 0.25
+
+
+def _percentile(values: list[int], fraction: float) -> int | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    index = min(len(ordered) - 1, max(0, round(fraction * (len(ordered) - 1))))
+    return ordered[index]
+
+
+def collect_fixture_metadata(paths: Any, *, augmented: set | None = None) -> dict[str, Any]:
+    """fixture の層別メタデータ（§4.1）。
+
+    ``augmented`` に増強で生成したパスを渡すと、増強前後を分けて記録し、
+    増強比率が ``AUGMENTATION_RATIO_MAX`` を超えたら ``unmeasured`` を立てる
+    （増強分は層別判定から除外するが、全体秒数・段別時間には含まれるため）。
+    """
+    from . import core as _core  # 遅延 import（core → measure の循環を避ける）
+
+    Image = _core.Image
+    if Image is None:  # pragma: no cover - Pillow は必須依存
+        raise RuntimeError("Pillow is required for fixture metadata")
+    # DecompressionBombError は Exception 直系。1 件の読めないファイルとして
+    # 数え、fixture 全体の収集を落とさない。
+    bomb = getattr(Image, "DecompressionBombError", None)
+    caught: tuple[type[BaseException], ...] = (OSError, ValueError)
+    if isinstance(bomb, type) and issubclass(bomb, BaseException):
+        caught = caught + (bomb,)
+
+    augmented = set(augmented or ())
+    formats: dict[str, int] = {}
+    pixels: list[int] = []
+    with_alpha = 0
+    exif_rotated = 0
+    unreadable = 0
+    augmented_count = 0
+    originals_formats: dict[str, int] = {}
+    originals_pixels: list[int] = []
+    for raw in paths:
+        path = Path(raw)
+        is_augmented = path in augmented
+        try:
+            with Image.open(path) as opened:
+                width, height = opened.size
+                image_format = str(opened.format or "unknown").upper()
+                mode = opened.mode
+                orientation = None
+                try:
+                    exif = opened.getexif()
+                    orientation = exif.get(274) if exif is not None else None
+                except (AttributeError, OSError, ValueError):
+                    orientation = None
+            rotated = orientation in (5, 6, 7, 8)
+        except caught:
+            unreadable += 1
+            if is_augmented:
+                augmented_count += 1
+            continue
+        pixels.append(width * height)
+        formats[image_format] = formats.get(image_format, 0) + 1
+        if mode in ("RGBA", "LA", "PA") or (mode == "P" and "transparency" in opened.info):
+            with_alpha += 1
+        if rotated:
+            exif_rotated += 1
+        if is_augmented:
+            augmented_count += 1
+        else:
+            originals_formats[image_format] = originals_formats.get(image_format, 0) + 1
+            originals_pixels.append(width * height)
+    total = len(list(paths))
+    ratio = (augmented_count / total) if total else 0.0
+    metadata = {
+        "schema": S0_SCHEMA_VERSION,
+        "count": total,
+        "unreadable": unreadable,
+        "formats": dict(sorted(formats.items())),
+        "pixels_median": _percentile(pixels, 0.5),
+        "pixels_p90": _percentile(pixels, 0.9),
+        "pixels_max": max(pixels) if pixels else None,
+        "alpha": with_alpha,
+        "exif_rotated": exif_rotated,
+        "augmented": augmented_count,
+        "augmented_ratio": round(ratio, 4),
+        "originals": {
+            "count": max(0, total - augmented_count),
+            "formats": dict(sorted(originals_formats.items())),
+            "pixels_median": _percentile(originals_pixels, 0.5),
+            "pixels_p90": _percentile(originals_pixels, 0.9),
+            "pixels_max": max(originals_pixels) if originals_pixels else None,
+        },
+    }
+    if augmented_count and ratio > AUGMENTATION_RATIO_MAX:
+        metadata["unmeasured"] = True
+        metadata["unmeasured_reason"] = "augmentation_ratio"
+    return metadata
+
+
+# --- チェックポイント（再開キーと条件指紋） ---------------------------------
+CONDITION_SCHEMA_VERSION = 1
+ENV_MATCH_RULE = "exact"
+# 環境要約のうち許容差で比べるキー（負荷・熱の差を吸収するため）。
+ENV_TOLERANCE = {
+    "session_create_s": 0.25,  # 相対差
+    "warmup_s": 0.25,
+}
+
+
+def file_fingerprint(path: str | Path, *, chunk: int = 1 << 20) -> str:
+    """ファイル指紋（サイズ＋先頭/末尾 1MiB の sha256）。"""
+    p = Path(path)
+    digest = hashlib.sha256()
+    try:
+        size = p.stat().st_size
+    except OSError:
+        return "unavailable"
+    digest.update(str(size).encode("utf-8"))
+    try:
+        with p.open("rb") as handle:
+            digest.update(handle.read(chunk))
+            if size > chunk:
+                handle.seek(max(0, size - chunk))
+                digest.update(handle.read(chunk))
+    except OSError:
+        return "unavailable"
+    return digest.hexdigest()[:32]
+
+
+def model_fingerprint(model_path: str | Path) -> str:
+    return file_fingerprint(model_path)
+
+
+def fixture_fingerprint(paths: Any, *, root: str | Path | None = None) -> str:
+    """fixture 指紋（識別名＋内容指紋）。
+
+    名前の連結だけだと内容の差し替えや配置変更を検出できないため、各ファイルの
+    内容指紋（サイズ＋先頭/末尾 1MiB の sha256）も混ぜる。``root`` を渡すと
+    その配下の相対パスを識別名に使う（作業ディレクトリ差で変わらない）。
+    """
+    digest = hashlib.sha256()
+    entries: list[tuple[str, str]] = []
+    for raw in paths:
+        path = Path(raw)
+        name = path.name
+        if root is not None:
+            try:
+                name = path.relative_to(Path(root)).as_posix()
+            except ValueError:
+                name = path.name
+        entries.append((name, file_fingerprint(path)))
+    for name, content in sorted(entries):
+        digest.update(f"{name}\0{content}\n".encode())
+    return digest.hexdigest()[:32]
+
+
+def condition_fingerprint(
+    *,
+    batch: int,
+    workers: int,
+    provider: str,
+    onnx_threads: int,
+    warmup: int,
+    iterations: int,
+    thresholds: Any = None,
+    max_tags: Any = None,
+    model_config_fingerprint: str = "unavailable",
+    tags_csv_fingerprint: str = "unavailable",
+    effective_provider: str = "unavailable",
+    budget_bytes: int | None = None,
+    provisional_limits: Any = None,
+    provider_options: Any = None,
+) -> str:
+    """条件指紋。ここに含まれない条件で分割再開すると値が混ざる。"""
+    payload = {
+        "schema": CONDITION_SCHEMA_VERSION,
+        "batch": int(batch),
+        "workers": int(workers),
+        "provider": _normalize_provider(provider),
+        "onnx_threads": int(onnx_threads),
+        "warmup": int(warmup),
+        "iterations": int(iterations),
+        "thresholds": _stable(threshables(thresholds)),
+        "max_tags": _stable(threshables(max_tags)),
+        "model_config": model_config_fingerprint,
+        "tags_csv": tags_csv_fingerprint,
+        "effective_provider": str(effective_provider),
+        "budget_bytes": budget_bytes,
+        "provisional_limits": _stable(threshables(provisional_limits)),
+        "provider_options": _stable(provider_options),
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()[:32]
+
+
+def threshables(mapping: Any) -> dict[str, Any]:
+    """閾値/上限マップを JSON 化できる形へ（enum / int キーは文字列化）。"""
+    if not mapping:
+        return {}
+    out: dict[str, Any] = {}
+    for key, value in mapping.items():
+        name = getattr(key, "name", None)
+        out[str(name if name is not None else key)] = value
+    return dict(sorted(out.items()))
+
+
+def _stable(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {str(k): _stable(v) for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))}
+    if isinstance(value, (list, tuple)):
+        return [_stable(item) for item in value]
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    return str(value)
+
+
+def resume_key(
+    *,
+    engine_version: str,
+    commit: str,
+    model_fingerprint: str,
+    fixture_fingerprint: str,
+    condition_schema: int = CONDITION_SCHEMA_VERSION,
+    env_summary: dict[str, Any] | None = None,
+    order: Any = None,
+    grouping: Any = None,
+) -> dict[str, Any]:
+    """再開キー（エンジン版・コミット・指紋・条件スキーマ・環境要約・順序）。"""
+    return {
+        "schema": S0_SCHEMA_VERSION,
+        "engine_version": engine_version,
+        "commit": commit,
+        "model_fingerprint": model_fingerprint,
+        "fixture_fingerprint": fixture_fingerprint,
+        "condition_schema": int(condition_schema),
+        "env_summary": _stable(env_summary or {}),
+        "order": _stable(list(order or ())),
+        "grouping": _stable(grouping or {}),
+    }
+
+
+ENV_SUMMARY_KEYS = (
+    "os", "machine", "python", "ram_mb", "logical_cpu", "physical_cpu",
+    "numpy", "pillow", "onnxruntime", "providers",
+)
+
+
+def env_summary(environment: dict[str, Any]) -> dict[str, Any]:
+    """再開キー用の環境要約（計測区間外の時間は許容差で比べる）。"""
+    summary = {key: environment.get(key) for key in ENV_SUMMARY_KEYS}
+    summary["session_create_s"] = environment.get("session_create_s")
+    summary["warmup_s"] = environment.get("warmup_s")
+    return _stable(summary)
+
+
+def _relative_close(a: Any, b: Any, tolerance: float) -> bool:
+    if a is None and b is None:
+        return True
+    if not isinstance(a, (int, float)) or not isinstance(b, (int, float)):
+        return a == b
+    if a == b:
+        return True
+    base = max(abs(float(a)), abs(float(b)), 1e-9)
+    return abs(float(a) - float(b)) / base <= tolerance
+
+
+def checkpoint_mismatches(stored: dict[str, Any], current: dict[str, Any]) -> list[str]:
+    """再開キー／条件指紋の不一致理由（空なら再開可）。"""
+    reasons: list[str] = []
+    for key in ("engine_version", "commit", "model_fingerprint", "fixture_fingerprint",
+                "condition_schema", "order", "grouping"):
+        if stored.get(key) != current.get(key):
+            reasons.append(f"{key} differs")
+    stored_env = stored.get("env_summary") or {}
+    current_env = current.get("env_summary") or {}
+    for key in sorted(str(name) for name in set(stored_env) | set(current_env)):
+        lhs, rhs = stored_env.get(key), current_env.get(key)
+        tolerance = ENV_TOLERANCE.get(key)
+        if tolerance is not None and _relative_close(lhs, rhs, tolerance):
+            continue
+        if lhs != rhs:
+            reasons.append(f"env.{key} differs")
+    for key in ("condition", "condition_fingerprint"):
+        if stored.get(key) != current.get(key):
+            reasons.append(f"{key} differs")
+    return reasons
+
+
+def split_grouping_ok(grouping: Any, order: Any) -> tuple[bool, str]:
+    """分割実行の grouping と順序統制が成立しているか。
+
+    同一条件群（grouping）が分割を跨いで混ざる形、順序入れ替え統制を壊す
+    混ぜ方を禁止する。
+    """
+    grouping = grouping or {}
+    order = list(order or ())
+    seen: dict[str, str] = {}
+    for condition, group in grouping.items():
+        if not isinstance(group, str) or not group:
+            return False, f"grouping for {condition!r} is not a group id"
+        other = seen.setdefault(group, condition)
+        if other != condition and group == other:
+            return False, f"group id reused across conditions: {group!r}"
+    # 順序統制: order は条件の全集合と一致し、重複しない。
+    if len(set(order)) != len(order):
+        return False, "order contains duplicates"
+    if set(order) != set(grouping):
+        return False, "order and grouping cover different conditions"
+    # 分割の境界が group を跨いでいないこと（分割は group 単位）。
+    return True, "ok"
+
+
+# --- provider 三値と混成検出 -----------------------------------------------
+PROVIDER_CLASSES = ("cuda", "directml", "cpu")
+PROVIDER_DISPLAY = {
+    "CUDAExecutionProvider": "cuda",
+    "TensorrtExecutionProvider": "cuda",
+    "TensorRTExecutionProvider": "cuda",
+    "DmlExecutionProvider": "directml",
+    "CPUExecutionProvider": "cpu",
+}
+# 計測値のセル。DirectML は既存セル（cuda / gpu）へ書き戻さない。
+PROVIDER_CELLS = ("cuda", "directml", "cpu")
+
+
+def _normalize_provider(provider: Any) -> str | None:
+    """provider 値を三値へ寄せる（未知・空は ``None``＝未計測。CPU へ寄せない）。"""
+    text = str(provider or "").strip()
+    if text in PROVIDER_CLASSES:
+        return text
+    return PROVIDER_DISPLAY.get(text)
+
+
+def classify_provider_tristate(provider: Any) -> str | None:
+    """provider 値（cuda/directml/cpu も EP 名も受ける）を三値へ寄せる。
+
+    解釈できない値は ``None``（不明）を返す。CPU セルへ勝手に入れない。
+    """
+    return _normalize_provider(provider)
+
+
+def node_assignment(providers_seen: list[str]) -> dict[str, Any]:
+    """セッションの provider 列から「混成実行」を判定できる範囲で要約する。
+
+    現行の ONNX Runtime では EP 別ノード数 API が使えない。``get_providers()`` は
+    ノード割当てではなく EP の列で、CUDA / DirectML の候補列は設計上
+    ``[GPU, CPU]`` になる（CPU はフォールバック先として並ぶだけ）。したがって
+    「CPU が列にある」ことは混成の証拠にしない。混成とみなすのは:
+
+    - 実効 provider（先頭）が CPU なのに GPU クラスも同居している（GPU が
+      効いていないのに GPU セッションとして数えられかねない）、または
+    - 異なる GPU クラスが同居している（CUDA と DirectML の同時列挙）。
+
+    ノード単位の混成（グラフ分割で CPU へ落ちたノード）はこの API では取得
+    できないため、計測区間外のプロファイリング等で別途確認する前提とする。
+    """
+    classes = [classify_provider_tristate(name) for name in providers_seen]
+    known = [name for name in classes if name is not None]
+    gpu = sorted({name for name in known if name in ("cuda", "directml")})
+    effective = known[0] if known else None
+    mixed = bool(gpu) and (effective == "cpu" or len(gpu) > 1)
+    return {
+        "providers": list(providers_seen),
+        "classes": classes,
+        "effective_class": effective,
+        "has_cpu_fallback": "cpu" in known,
+        "gpu_classes": gpu,
+        "unknown_classes": [name for name, cls in zip(providers_seen, classes) if cls is None],
+        "mixed": mixed,
+    }
+
+
+def detect_provider_mixing(expected: str, effective: str, assignment: dict[str, Any]) -> list[str]:
+    """期待 provider と実効 provider の混入を検出する（空なら整合）。
+
+    ``expected`` が ``auto`` など三値に落ちない値のときは「特定の provider を
+    要求していない」とみなし、実効側の混成・不明だけを見る。
+    """
+    issues: list[str] = []
+    exp = classify_provider_tristate(expected)
+    eff = classify_provider_tristate(effective)
+    if eff is None and assignment.get("classes"):
+        issues.append(f"unknown effective provider: {effective!r}")
+    if exp is not None:
+        if exp != eff:
+            issues.append(f"expected {exp} but effective is {eff}")
+        for name in assignment.get("gpu_classes", ()):
+            if name != exp:
+                issues.append(f"unexpected gpu class in session: {name}")
+    if assignment.get("mixed"):
+        issues.append("mixed execution: a gpu class and cpu are both in effect")
+    return issues
+
+
+def provider_cell(provider: str, *, mixed: bool = False) -> str | None:
+    """計測値の書き込み先セル。混成実行・不明 provider は ``None``（未計測）。"""
+    if mixed:
+        return None
+    normalized = classify_provider_tristate(provider)
+    return normalized if normalized in PROVIDER_CELLS else None
+
+
+FROZEN_SELF_AGREEMENT = 0.95
+
+
+def freeze_decision(*, cell: str | None, self_agreement: float | None,
+                    legacy_ratio: float | None, legacy_threshold: float) -> dict[str, Any]:
+    """共有セルへ書き込んでよいかの判定（現行の凍結規則を維持）。
+
+    自己一致率が不安定閾値（既定 0.95）未満、または legacy 比が閾値未満なら
+    「門を下げる」のではなく未計測にする。DirectML は既存セルへ書き戻さない。
+    """
+    if cell is None:
+        return {"write": False, "unmeasured": True, "reason": "mixed or unknown provider"}
+    if self_agreement is not None and self_agreement < FROZEN_SELF_AGREEMENT:
+        return {"write": False, "unmeasured": True,
+                "reason": f"self agreement {self_agreement:.3f} < {FROZEN_SELF_AGREEMENT}"}
+    if legacy_ratio is not None and legacy_ratio < legacy_threshold:
+        return {"write": False, "unmeasured": True,
+                "reason": f"legacy ratio {legacy_ratio:.3f} < {legacy_threshold}"}
+    return {"write": True, "unmeasured": False, "reason": "ok"}
+
+
+# --- 時間予算（§4.5） -------------------------------------------------------
+# 子プロセス起動・セッション生成・ウォームアップの初期係数（実測で置き換える）。
+CHILD_STARTUP_S = 5.0
+SESSION_CREATE_S = 3.0
+WARMUP_PER_ITERATION_S = 0.2  # 1 枚あたりのウォームアップ係数
+# 必須セル（支配段判定に最低限必要な条件集合）。落としたら未計測。
+MANDATORY_CELLS = (
+    ("cpu", 1, 1),
+    ("cpu", 4, 1),
+    ("cpu", 1, 8),
+)
+
+
+def estimate_fixed_seconds(
+    *,
+    fixture_count: int,
+    per_image_s: float = 0.05,
+    legacy_iterations: int = 1,
+    score_compare_s: float = 0.0,
+) -> float:
+    """1 実行あたりの固定費（子プロセス起動・セッション生成・legacy 反復・比較）。
+
+    条件数に依らない部分。条件ごとの評価は :func:`estimate_condition_seconds` を
+    使い、合計を二重計上しない。
+    """
+    fixed = CHILD_STARTUP_S + SESSION_CREATE_S
+    fixed += int(legacy_iterations) * int(fixture_count) * float(per_image_s)
+    fixed += float(score_compare_s)
+    return round(fixed, 3)
+
+
+def estimate_condition_seconds(
+    condition: Any, *,
+    fixture_count: int,
+    per_image_s: float = 0.05,
+    iterations: int = 1,
+) -> float:
+    """1 条件ぶんの周辺費用（ウォームアップ＋反復）。固定費は含めない。"""
+    images = int(fixture_count)
+    workers = int(getattr(condition, "workers", 1) or 1)
+    repetitions = int(getattr(condition, "iterations", iterations) or iterations)
+    warmup = int(getattr(condition, "warmup", 0) or 0)
+    parallel = max(1, workers)
+    cost = (images / parallel) * float(per_image_s) * repetitions
+    # ウォームアップは条件ごとに回るので、条件の周辺費用として数える。
+    cost += float(warmup) * images * float(per_image_s)
+    return round(cost, 3)
+
+
+def estimate_run_seconds(
+    conditions: Any, *,
+    fixture_count: int,
+    per_image_s: float = 0.05,
+    iterations: int = 1,
+    legacy_iterations: int = 1,
+    score_compare_s: float = 0.0,
+) -> float:
+    """1 実行の見積り（固定費＋条件ごとの周辺費用）。固定費は 1 回だけ数える。"""
+    total = estimate_fixed_seconds(
+        fixture_count=fixture_count, per_image_s=per_image_s,
+        legacy_iterations=legacy_iterations, score_compare_s=score_compare_s)
+    for condition in conditions:
+        total += estimate_condition_seconds(
+            condition, fixture_count=fixture_count, per_image_s=per_image_s,
+            iterations=iterations)
+    return round(total, 3)
+
+
+@dataclass
+class ConditionPlan:
+    """条件計画（落とした条件は未計測として記録する）。"""
+    scheduled: list = field(default_factory=list)
+    dropped: list = field(default_factory=list)
+    estimated_s: float = 0.0
+    fixed_s: float = 0.0
+    budget_s: float = 0.0
+    within_budget: bool = True
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "scheduled": [getattr(item, "key", str(item)) for item in self.scheduled],
+            "dropped_unmeasured": [getattr(item, "key", str(item)) for item in self.dropped],
+            "estimated_s": self.estimated_s,
+            "fixed_s": self.fixed_s,
+            "budget_s": self.budget_s,
+            "within_budget": self.within_budget,
+        }
+
+
+def plan_conditions(conditions: Any, *, budget_s: float, mandatory: Any = MANDATORY_CELLS,
+                    estimate: Callable[[Any], float] | None = None,
+                    fixed_s: float = 0.0) -> ConditionPlan:
+    """予算内に収まるよう条件を絞る（削減順序: 反復削減→条件除外）。
+
+    ``estimate`` は **条件 1 件あたりの周辺費用**を返す関数（固定費を含めない）。
+    固定費は ``fixed_s`` として 1 回だけ足す（条件数分の多重計上をしない）。
+    必須セルの下限が予算を超える場合は ``within_budget=False`` とし、どの条件も
+    黙って落とさない（落とした条件は未計測として明示する）。分割実行した
+    総計は予算と比較しない（予算は 1 実行あたり。分割の合計は別記録）。
+    """
+    items = list(conditions)
+    per_condition = estimate or (lambda item: 1.0)
+    fixed_s = float(fixed_s)
+    # 削減順序の 1 段目: 反復を 1 に落とす（条件そのものは落とさない）。
+    total_now = sum(float(per_condition(item)) for item in items)
+    if total_now > budget_s:
+        reduced = [reduce_iterations(item) for item in items]
+        total_reduced = sum(float(per_condition(item)) for item in reduced)
+        if total_reduced < total_now:
+            items = reduced
+    mandatory_keys = {tuple(m) for m in mandatory}
+    mandatory_items = [c for c in items if _condition_key(c) in mandatory_keys]
+    optional_items = [c for c in items if _condition_key(c) not in mandatory_keys]
+    plan = ConditionPlan(budget_s=float(budget_s), fixed_s=round(fixed_s, 3))
+    total = fixed_s
+    for condition in mandatory_items:
+        total += float(per_condition(condition))
+        plan.scheduled.append(condition)
+    plan.estimated_s = round(total, 3)
+    if total > budget_s:
+        # 必須セルだけで予算超過: 何も落とさず未計測として扱う。
+        plan.within_budget = False
+        for condition in optional_items:
+            plan.dropped.append(condition)
+        return plan
+    for condition in optional_items:
+        cost = float(per_condition(condition))
+        if total + cost <= budget_s:
+            total += cost
+            plan.scheduled.append(condition)
+        else:
+            plan.dropped.append(condition)
+    plan.estimated_s = round(total, 3)
+    plan.within_budget = True
+    return plan
+
+
+def reduce_iterations(condition: Any) -> Any:
+    """反復回数だけを 1 に落とした条件を返す（条件の同一性は key で保つ）。"""
+    try:
+        current = int(getattr(condition, "iterations", 1) or 1)
+    except (TypeError, ValueError):
+        return condition
+    if current <= 1:
+        return condition
+    try:
+        from dataclasses import replace
+
+        return replace(condition, iterations=1)
+    except (TypeError, ValueError):  # pragma: no cover - dataclass でない条件
+        return SimpleNamespace(**{**vars(condition), "iterations": 1})
+
+
+def _condition_key(condition: Any) -> tuple:
+    if isinstance(condition, (tuple, list)):
+        return tuple(condition)
+    return (
+        classify_provider_tristate(getattr(condition, "provider", "cpu")),
+        int(getattr(condition, "workers", 1) or 1),
+        int(getattr(condition, "batch", 1) or 1),
+    )
+
+
+# --- legacy 比較データ契約（§4.1） ------------------------------------------
+LEGACY_SCHEMA_VERSION = 1
+LEGACY_REQUIRED_ITEMS = (
+    "schema",            # legacy 結果 JSON のスキーマ版
+    "engine_version",    # 生成時のエンジン版
+    "commit",            # 生成時のコミット
+    "settings_fingerprint",  # アプリ設定の指紋
+    "fixture_fingerprint",   # fixture の指紋
+    "provider",          # cuda / directml / cpu
+    "results",           # ファイル単位の結果（タグ集合・スコア）
+    "generated_by",      # 生成責任（GUI 側）
+)
+
+
+def validate_legacy_payload(payload: Any) -> list[str]:
+    """legacy 結果 JSON の必須項目を検証し、不足・版ずれを返す。"""
+    problems: list[str] = []
+    if not isinstance(payload, dict):
+        return ["legacy payload is not an object"]
+    for key in LEGACY_REQUIRED_ITEMS:
+        if key not in payload:
+            problems.append(f"missing {key}")
+    if payload.get("schema") != LEGACY_SCHEMA_VERSION:
+        problems.append(f"schema {payload.get('schema')!r} != {LEGACY_SCHEMA_VERSION}")
+    if "provider" in payload and classify_provider_tristate(payload.get("provider")) != payload.get("provider"):
+        problems.append(f"provider {payload.get('provider')!r} is not cuda/directml/cpu")
+    if "results" in payload and not isinstance(payload.get("results"), (dict, list)):
+        problems.append("results must be an object or list")
+    return problems
+
+
+def effective_agreement_gate(self_agreement: float | None, *,
+                             cap: float = 0.99, unstable_threshold: float = FROZEN_SELF_AGREEMENT
+                             ) -> dict[str, Any]:
+    """一致率門の実効値。
+
+    自己一致率が不安定閾値未満なら「門を下げる」のではなく未計測。
+    それ以外は ``min(cap, self_agreement)``。
+    """
+    if self_agreement is None:
+        return {"gate": None, "unmeasured": True, "reason": "self agreement unavailable"}
+    if self_agreement < unstable_threshold:
+        return {"gate": None, "unmeasured": True,
+                "reason": f"self agreement {self_agreement:.3f} < {unstable_threshold}"}
+    return {"gate": min(cap, self_agreement), "unmeasured": False, "reason": "ok"}
+
+
+def _scores_equal(left: Any, right: Any, *, tolerance: float = 1e-6) -> bool:
+    """丸めたスコアの一致（両方にあるタグだけを比べる）。"""
+    left = left if isinstance(left, dict) else {}
+    right = right if isinstance(right, dict) else {}
+    for tag, value in left.items():
+        other = right.get(tag)
+        if other is None:
+            return False
+        try:
+            if abs(float(value) - float(other)) > tolerance:
+                return False
+        except (TypeError, ValueError):
+            if value != other:
+                return False
+    for tag in right:
+        if tag not in left:
+            return False
+    return True
+
+
+def compare_legacy(legacy: dict[str, Any], current: dict[str, Any]) -> dict[str, Any]:
+    """legacy 結果と現行結果の比較（ファイル単位の一致率＋差分の内訳）。
+
+    一致の定義: タグ集合が同じ **かつ** 丸めたスコアが同じ（順序は問わない）。
+    スコアだけ違う場合も ``score_diff`` として数える。対象ファイルが 0 件なら
+    ``agreement`` は ``None``（未計測）で、1.0 とみなさない。
+    """
+    legacy_results = legacy.get("results") or {}
+    current_results = current.get("results") or {}
+    if isinstance(legacy_results, list):
+        legacy_results = {item.get("path"): item for item in legacy_results if isinstance(item, dict)}
+    if isinstance(current_results, list):
+        current_results = {item.get("path"): item for item in current_results if isinstance(item, dict)}
+    paths = sorted(str(path) for path in set(legacy_results) | set(current_results) if path)
+    same = 0
+    tag_set_diff = 0
+    score_diff = 0
+    threshold_cross = 0
+    status_diff = 0
+    for path in paths:
+        left = legacy_results.get(path) or {}
+        right = current_results.get(path) or {}
+        left_tags = set(left.get("tags") or ())
+        right_tags = set(right.get("tags") or ())
+        if left_tags == right_tags:
+            if _scores_equal(left.get("scores"), right.get("scores")):
+                same += 1
+            else:
+                score_diff += 1
+        else:
+            tag_set_diff += 1
+            left_scores = left.get("scores") or {}
+            right_scores = right.get("scores") or {}
+            for tag in left_tags ^ right_tags:
+                if tag in left_scores and tag in right_scores:
+                    score_diff += 1
+                else:
+                    threshold_cross += 1
+        if left.get("status") and right.get("status") and left["status"] != right["status"]:
+            status_diff += 1
+    agreement = (same / len(paths)) if paths else None
+    return {
+        "files": len(paths),
+        "agreement": None if agreement is None else round(agreement, 6),
+        "tag_set_diff": tag_set_diff,
+        "score_diff": score_diff,
+        "threshold_cross": threshold_cross,
+        "status_diff": status_diff,
+    }
+
+
+# 版所有: ORT だけでなく NumPy / Pillow も版を揃える。不一致は「門を落とす」の
+# ではなく「未計測」にする（判定を弱めない）。
+VERSION_PINNED_KEYS = ("numpy", "pillow", "onnxruntime")
+
+
+def version_mismatch_policy() -> dict[str, Any]:
+    """版の許容範囲と不一致時の扱い（固定）。"""
+    return {"rule": "exact", "on_mismatch": "unmeasured", "keys": list(VERSION_PINNED_KEYS)}
+
+
+def version_compatibility(legacy_env: Any, current_env: Any) -> list[str]:
+    """legacy と現行の版（NumPy / Pillow / ORT）の不一致理由。空なら整合。"""
+    problems: list[str] = []
+    left = legacy_env if isinstance(legacy_env, dict) else {}
+    right = current_env if isinstance(current_env, dict) else {}
+    left_has = any(left.get(key) for key in VERSION_PINNED_KEYS)
+    right_has = any(right.get(key) for key in VERSION_PINNED_KEYS)
+    if not left_has and not right_has:
+        return ["no version information on either side"]
+    if not left_has:
+        return ["no version information in the legacy payload"]
+    if not right_has:
+        return ["no version information in the current payload"]
+    for key in VERSION_PINNED_KEYS:
+        before, after = left.get(key), right.get(key)
+        if before and after:
+            if before != after:
+                problems.append(f"{key} differs: {before} != {after}")
+        elif before or after:
+            problems.append(f"{key} cannot be verified (missing on one side)")
+    return problems
+
+
+def warmup_symmetry(*, legacy_warmup: int, pipeline_warmup: int,
+                    legacy_order: Any, pipeline_order: Any) -> list[str]:
+    """legacy と pipeline のウォームアップ量・実行順の非対称を検出する。"""
+    problems: list[str] = []
+    if int(legacy_warmup) != int(pipeline_warmup):
+        problems.append(f"warmup differs: legacy={legacy_warmup} pipeline={pipeline_warmup}")
+    if list(legacy_order or ()) != list(pipeline_order or ()):
+        problems.append("execution order differs between legacy and pipeline")
+    return problems
+
+
+# --- stats の形状（JSON 表現の固定） ---------------------------------------
+def stats_schema() -> dict[str, Any]:
+    """ベンチ結果 JSON の stats 形状（テストとベンチで共有する定義）。"""
+    return {
+        "schema": S0_SCHEMA_VERSION,
+        "coordinator": {
+            "keys": [stats_totals_key(state) for state in COORDINATOR_STATES]
+                    + ["coordinator_total_s", "coordinator_other_s",
+                       "head_blocked_s", "budget_wait_s", "coordinator_unmeasured"],
+            "nested": {"head_blocked_s": "coordinator_wait_s の内数",
+                       "budget_wait_s": "coordinator_wait_s の内数",
+                       "coordinator_postprocess_s": "coordinator_inference_s の内数"},
+            "other_max_ratio": OTHER_MAX_RATIO,
+            "residual_tolerance_s": RESIDUAL_TOLERANCE_S,
+        },
+        "stage_prefixes": ("stack_", "session_run_", "activate_", "select_"),
+        "batch_hist": {"buckets": BATCH_HIST_BUCKETS, "key": "バッチサイズ（10進文字列）"},
+        "shape_hist": {"buckets": SHAPE_HIST_BUCKETS, "key": "BxHxW（実在行とダミー詰めを分ける）"},
+        "infer_calls": "試行回数（失敗を含む）",
+        "infer_failed_calls": "うち失敗した試行",
+        "queue_depth_max": "準備済み＋実行中 future の最大深度（投入/完了時にサンプル）",
+    }
