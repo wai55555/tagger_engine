@@ -8,6 +8,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Version ownership and provider identity now fail closed: every pinned version
+  (NumPy / Pillow / ONNX Runtime) must be present on both sides of a legacy
+  comparison, a legacy payload with a null or unknown `provider` is rejected, a
+  missing `scores` block or a differing `status` is no longer counted as a
+  match, and an execution provider the engine does not recognise keeps a
+  session out of every measurement cell.
+- Bench runs no longer write artefacts on failure: payload and legacy JSON are
+  saved only after the success check, which now looks at every iteration (not
+  only the last) and rejects an unstable self-agreement (< 0.95) even without
+  `--legacy`, so a failing run cannot become the next baseline.
+- The fixture fingerprint is taken against the scanned fixture root (reordering
+  same-named files between subdirectories is detected), and files outside the
+  root keep their full path in the results instead of collapsing to a basename.
+- The tag-CSV fingerprint follows the file `build_tagger` actually loads
+  (`model_config.json`'s `tags_csv.file_name`, including custom names), and the
+  model-config fingerprint hashes the config content, so a relocated config is
+  still compared.
+- The time-budget plan applies the fixed cost when deciding whether to reduce
+  iterations, and divides the warm-up estimate by the worker count.
+- The pixel-budget leak check covers both a finished decode whose release was
+  skipped and a release call that never happened, and a stop only releases the
+  budget of futures it actually cancelled (a running decode keeps its
+  reservation until teardown). Wait-window subsets (`head_blocked_s`,
+  `budget_wait_s`) are recorded even when collection raises, and
+  `coordinator_postprocess_s` is the current run's delta so reusing a stats dict
+  cannot mix runs.
+- The pipeline entry check now binds the call signatures exactly as the pipeline
+  calls them (`prepare_one`, `infer_prepared_scores` with one positional
+  argument, `infer_prepared` with `thresholds` / `max_tags` / `stats`
+  keywords), so zero-argument, keyword-only-required, partially-parameterised
+  and signature-less taggers fail loudly instead of silently taking the serial
+  path.
+
+### Fixed
+
 - The engine bench now applies the condition it records: `--onnx-threads` is
   passed to tagger construction and to the batch API (it was only fingerprinted),
   so different thread counts are different measurements.

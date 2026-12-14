@@ -441,9 +441,10 @@ python -m tagger_engine.bench plan --conditions conditions.json --budget-min 30
 Fixed definitions:
 
 - **Agreement**: the bench writes no txt, so a file agrees only when its tag
-  **set** (order-insensitive) and its rounded scores are both identical; a score
-  difference counts as a mismatch, and status differences are counted
-  separately. Zero comparable files mean *unmeasured*, not 1.0. The GUI owns
+  **set** (order-insensitive), its `status` and its rounded scores are all
+  identical; a score difference, a missing `scores` block on either side, or a
+  status difference (`written` vs `error`, ...) counts as a mismatch, not as a
+  match. Zero comparable files mean *unmeasured*, not 1.0. The GUI owns
   legacy result generation (`generated_by` in the payload); the engine bench
   reads it (`--legacy`) and compares it in the same run, failing the run when
   the comparison does not hold. `concurrent` / `score` modes stay on the GUI
@@ -477,9 +478,14 @@ Fixed definitions:
   source says `unavailable`. Session creation and warm-up are separate,
   out-of-interval keys and are **measured** by the bench (`session_create_s`
   around tagger construction, `warmup_s` around the warm-up loop);
-  `environment.providers` holds the session's provider list and the payload also
-  records the model-config and tag-CSV fingerprints, so a tag-CSV change cannot
-  be resumed over.
+  `environment.providers` holds the session's provider list, and the payload
+  records the model-config **content** fingerprint plus the fingerprint of the
+  tag CSV that `build_tagger` actually uses (the file named by
+  `model_config.json`'s `tags_csv.file_name`, falling back to the
+  `selected_tags*.csv` search), so a custom-named tag CSV or a relocated config
+  cannot be resumed over. The fixture fingerprint is taken relative to the
+  scanned fixture root, so swapping same-named files between subdirectories is
+  detected too.
 - **Fixture metadata** records format counts, pixel median / p90 / max, alpha
   and EXIF-rotation counts; augmented fixtures are split out and the run is
   marked unmeasured when the augmentation ratio exceeds 25 %.
@@ -493,10 +499,12 @@ Fixed definitions:
   mixes condition groups cannot be resumed.
 - **Version ownership** covers NumPy, Pillow and ONNX Runtime: the versions must
   match the legacy run exactly, and a mismatch marks the comparison *unmeasured*
-  (the gate is never lowered). If either side carries no version information at
-  all, the comparison is *unverifiable* and therefore also unmeasured — a
-  missing `environment` block is not treated as a match. The bench writes the
-  versions into the legacy JSON it emits for this reason.
+  (the gate is never lowered). Each of the three pins must be present on **both**
+  sides: a key missing from either payload (or both) makes that version
+  unverifiable, which also makes the comparison unmeasured — a missing
+  `environment` block or a partial one is not treated as a match. The bench
+  writes the versions into the legacy JSON it emits for this reason, and a legacy
+  payload whose `provider` is null or unknown is rejected as unmeasured.
 - **Provider runs use separate process environments**: the caller selects the
   extra / venv / runtime components *before* starting the process, so one
   process never switches providers at run time. Conditions of different
@@ -510,8 +518,10 @@ Fixed definitions:
   entry alone is **not** mixing. A run is treated as mixed (no cell) only when
   the effective provider is CPU while a GPU class is also listed, when two
   different GPU classes are listed, or when the tagger's `effective_provider`
-  disagrees with the session's first provider. `--provider auto` is not a
-  provider request, so it is not reported as a mismatch. DirectML results are
+  disagrees with the session's first provider, or when the session lists an
+  execution provider the engine does not know (it is recorded in the issues and
+  keeps the measurement out of every cell). `--provider auto` is not a provider
+  request, so it is not reported as a mismatch. DirectML results are
   stored under their own cell — never written back into the CUDA/GPU cell.
   Freezing a cell keeps the existing rule: unstable self-agreement (< 0.95) or a
   legacy ratio below the threshold means *unmeasured*, not a lowered gate.
@@ -524,9 +534,13 @@ Fixed definitions:
   silently dropping them. The budget applies to **one run** — the total of a
   split execution is recorded separately and is not compared against it.
 - **Run success**: `run` exits non-zero (and `ok` is false) when the provider
-  check reports issues, no cell could be assigned, nothing was written, any item
-  errored, or the `--legacy` comparison does not hold (contract problems,
-  unmeasured agreement, agreement below the gate, or unverifiable versions).
+  check reports issues, no cell could be assigned, any iteration wrote nothing or
+  reported item errors (all iterations are checked, not only the last), the
+  self-agreement is unstable (< 0.95), or the `--legacy` comparison does not hold
+  (contract problems, unmeasured agreement, agreement below the gate, or
+  unverifiable versions). Artefacts are written **only** when the run succeeds:
+  a failed run reports the paths it refused to overwrite, so a failing run can
+  never become the legacy baseline for the next comparison.
   `compare` follows the same rule. A successful `run` also records the effective
   batch / workers so the requested and effective conditions can be compared
   later, plus per-iteration stats.
@@ -551,7 +565,9 @@ configured on the tagger (`tagger.pixel_budget_bytes`) or via
 `load` errors and keep only stringified error text (no exception object or
 traceback is retained). Pillow's own limits still apply before the budget does:
 an image above `Image.MAX_IMAGE_PIXELS` raises `DecompressionBombError` at decode
-time and is reported as a `load` error, not as an oversized budget item. Tests
+time (Pillow only warns between `MAX_IMAGE_PIXELS` and twice that limit, and
+raises `DecompressionBombError` above twice the limit) and is reported as a
+`load` error, not as an oversized budget item. Tests
 for the budget use small synthetic images plus explicit estimates; a header-only
 giant does not reproduce real decode cost, so full-scale budget tests use
 synthetic pixel data with the estimate injected. A tagger that has a callable
