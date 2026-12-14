@@ -97,20 +97,33 @@ print(tagger_engine.tagger_identity(built.tagger))
   Only the DirectML route is affected; CUDA and CPU return exactly the same
   lists as before.
 - `make_session()` walks the DirectML chain one candidate at a time and treats
-  a candidate as **failed** when creating the session raises, or when
-  `session.get_providers()[0]` is not `DmlExecutionProvider`. The second check
-  is mandatory: an invalid provider option does not raise in ONNX Runtime, it
-  silently runs on the CPU, so only the effective provider proves the adapter
-  option was honoured. Each failure is recorded via
-  `last_runtime_fallback_reason()` and the next candidate is tried; if the CPU
+  a candidate as **failed** when creating the session raises **any** exception,
+  or when `session.get_providers()[0]` is not `DmlExecutionProvider`. The second
+  check is mandatory: an invalid provider option does not raise in ONNX Runtime,
+  it silently runs on the CPU, so only the effective provider proves the adapter
+  option was honoured. The next candidate is then tried; if the final CPU
   candidate itself fails, that exception propagates.
-- Every DirectML candidate gets `enable_mem_pattern = False` and
+- `last_runtime_fallback_reason()` is a single slot, not a log. A candidate
+  failure is stored there and overwritten by the next one; the reason recorded
+  when the CPU fallback becomes final keeps the last candidate failure's detail.
+  A successful DirectML session clears the candidate failures, but keeps a
+  route-level reason (`resolve_providers()`' `auto` fallback such as
+  `auto fell back from cuda to directml`), so the reason for taking an unusual
+  route is not lost.
+- Every DirectML attempt gets `enable_mem_pattern = False` and
   `execution_mode = ORT_SEQUENTIAL` (DirectML cannot use memory patterns or
-  parallel execution). A `sess_options` object supplied by the caller is reused
-  and only those two fields are overwritten, so e.g. `intra_op_num_threads`
-  survives; when `sess_options` is `None` a new `SessionOptions` is created for
-  the DirectML attempts. The final CPU fallback session is created with the
-  options the caller passed.
+  parallel execution). A `sess_options` object supplied by the caller is used
+  as-is for the attempts with only those two fields changed, and the caller's
+  values are restored before returning, so the object the caller owns is never
+  left modified; other fields such as `intra_op_num_threads` are untouched
+  throughout. When `sess_options` is `None` a new `SessionOptions` is created
+  for the attempts. The final CPU fallback session is created with the
+  caller's original options.
+- To annotate the return value of `resolve_providers()`, use
+  `list[str | tuple[str, dict]]` (or the `tagger_engine.providers.ProviderSpec`
+  alias for the element type; the alias is a convenience and is not itself part
+  of the guaranteed surface). Read a name with
+  `entry[0] if isinstance(entry, tuple) else entry`.
 - The engine does **not** guarantee which physical adapter is used, nor that an
   adapter name is reported anywhere: the candidate options are hints, and
   `tagger_identity()`'s `providers` entry lists provider **names only** (no

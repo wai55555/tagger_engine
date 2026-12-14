@@ -48,7 +48,9 @@ class _FakeOrt:
         return list(self._available)
 
     def InferenceSession(self, model_path, sess_options=None, providers=None):
-        self.session_providers = list(providers or [])
+        requested = list(providers or [])
+        # 候補は (名前, option) タプルでも来る。実 ORT と同じく名前だけを数える。
+        self.session_providers = [p[0] if isinstance(p, tuple) else p for p in requested]
         if "DmlExecutionProvider" in self.session_providers and "FAIL_DML" in self._available:
             raise RuntimeError("dml session exploded")
         outer = self
@@ -111,9 +113,11 @@ class _FakeAdapterOrt:
         ORT_SEQUENTIAL = "ORT_SEQUENTIAL"
         ORT_PARALLEL = "ORT_PARALLEL"
 
-    def __init__(self, plan):
+    def __init__(self, plan, error=None):
         self.plan = list(plan)
         self.calls = []
+        self.options_seen = []
+        self.error = error or RuntimeError("adapter session exploded")
 
     def get_available_providers(self):
         return ["DmlExecutionProvider", "CPUExecutionProvider"]
@@ -121,9 +125,14 @@ class _FakeAdapterOrt:
     def InferenceSession(self, model_path, sess_options=None, providers=None):
         requested = list(providers or [])
         self.calls.append((requested, sess_options))
+        self.options_seen.append(None if sess_options is None else (
+            sess_options.enable_mem_pattern,
+            sess_options.execution_mode,
+            sess_options.intra_op_num_threads,
+        ))
         step = self.plan[min(len(self.calls) - 1, len(self.plan) - 1)]
         if step == "raise":
-            raise RuntimeError("adapter session exploded")
+            raise self.error
 
         class _Sess:
             def get_providers(self):
@@ -196,15 +205,74 @@ def test_directml_final_cpu_failure_propagates():
         prov.make_session(Path("x.onnx"), prefer="directml", ort_module=_FakeOrtCpuFails([]))
 
 
-def test_directml_session_options_are_hardened_and_preserve_others():
+def test_directml_session_options_are_hardened_only_while_trying():
+    """補正は DirectML 試行中だけで、呼び出し側のオブジェクトは元の値に戻る。"""
     options = _FakeSessionOptions()
     ort = _FakeAdapterOrt(["dml"])
     prov.make_session(Path("x.onnx"), sess_options=options, prefer="directml", ort_module=ort)
-    assert ort.calls[0][1] is options
-    assert options.enable_mem_pattern is False
-    assert options.execution_mode == _FakeAdapterOrt.ExecutionMode.ORT_SEQUENTIAL
-    # DirectML 以外の項目は触らない。
+    # 試行時は補正済み（他項目は保持）。
+    assert ort.options_seen[0] == (
+        False, _FakeAdapterOrt.ExecutionMode.ORT_SEQUENTIAL, 4)
+    # 戻った後は呼び出し側の値が元のまま。
+    assert options.enable_mem_pattern is True
+    assert options.execution_mode == "ORT_PARALLEL"
     assert options.intra_op_num_threads == 4
+
+
+def test_directml_cpu_fallback_uses_original_session_options():
+    """両候補が失敗したときの CPU 生成は呼び出し側の元の値で行い、書き換えない。"""
+    options = _FakeSessionOptions()
+    ort = _FakeAdapterOrt(["cpu", "cpu"])
+    session = prov.make_session(
+        Path("x.onnx"), sess_options=options, prefer="directml", ort_module=ort)
+    assert session.get_providers() == ["CPUExecutionProvider"]
+    assert len(ort.calls) == 3
+    # 2 候補は補正済み、最終 CPU は元の値。
+    assert ort.options_seen[:2] == [
+        (False, _FakeAdapterOrt.ExecutionMode.ORT_SEQUENTIAL, 4)] * 2
+    assert ort.options_seen[2] == (True, "ORT_PARALLEL", 4)
+    assert options.enable_mem_pattern is True
+    assert options.execution_mode == "ORT_PARALLEL"
+    assert options.intra_op_num_threads == 4
+
+
+def test_directml_cpu_fallback_after_exceptions_uses_original_session_options():
+    options = _FakeSessionOptions()
+    ort = _FakeAdapterOrt(["raise", "raise", "cpu"])
+    session = prov.make_session(
+        Path("x.onnx"), sess_options=options, prefer="directml", ort_module=ort)
+    assert session.get_providers() == ["CPUExecutionProvider"]
+    assert ort.options_seen[2] == (True, "ORT_PARALLEL", 4)
+    assert options.enable_mem_pattern is True
+    assert options.execution_mode == "ORT_PARALLEL"
+
+
+def test_auto_route_fallback_reason_survives_directml_success(monkeypatch):
+    """cuda から directml へ落ちた経路理由は、候補成功で消さない。"""
+    monkeypatch.setattr(prov, "gpu_runtime_ready", lambda *a, **k: True)
+    monkeypatch.setattr(prov, "has_nvidia_gpu", lambda: True)
+    monkeypatch.setattr(prov, "enumerate_gpu_vendor_ids", lambda: [0x10DE])
+    ort = _FakeAdapterOrt(["dml"])
+    session = prov.make_session(Path("x.onnx"), prefer="auto", ort_module=ort)
+    assert session.get_providers()[0] == "DmlExecutionProvider"
+    reason = prov.last_runtime_fallback_reason()
+    assert reason and "auto fell back from cuda to directml" in reason
+
+
+def test_directml_candidate_raising_unexpected_error_moves_on():
+    """RuntimeError 以外（ここでは KeyError）でも次候補へ進む。"""
+    ort = _FakeAdapterOrt(["raise", "dml"], error=KeyError("unexpected"))
+    session = prov.make_session(Path("x.onnx"), prefer="directml", ort_module=ort)
+    assert session.get_providers()[0] == "DmlExecutionProvider"
+    assert len(ort.calls) == 2
+
+
+def test_directml_final_reason_includes_last_failure():
+    ort = _FakeAdapterOrt(["raise", "raise", "cpu"], error=RuntimeError("adapter exploded"))
+    prov.make_session(Path("x.onnx"), prefer="directml", ort_module=ort)
+    reason = prov.last_runtime_fallback_reason()
+    assert reason and "no DirectML adapter is in effect" in reason
+    assert "last failure" in reason and "adapter exploded" in reason
 
 
 def test_directml_creates_session_options_when_none():
