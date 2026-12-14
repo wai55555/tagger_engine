@@ -206,13 +206,37 @@ def test_all_matches_the_declared_name_set():
     assert sorted(UNGUARANTEED_BUT_IMPORTABLE & set(tagger_engine.__all__)) == []
 
 
+def _resolve_dotted(chain: str) -> bool:
+    """``tagger_engine.a.b`` を先頭から順に解決する（属性 or サブモジュール）。"""
+    import importlib
+
+    parts = chain.split(".")
+    if parts[0] != "tagger_engine":
+        return False
+    current: typing.Any = tagger_engine
+    for part in parts[1:]:
+        if hasattr(current, part):
+            current = getattr(current, part)
+            continue
+        module_name = f"{getattr(current, '__name__', 'tagger_engine')}.{part}"
+        try:
+            current = importlib.import_module(module_name)
+        except ImportError:
+            return False
+    return True
+
+
 def test_readme_dotted_references_resolve():
-    """README の `tagger_engine.<name>` 形式の参照が実在する（照合の射程外を作らない）。"""
+    """README の `tagger_engine.a.b`（鎖全体・コードブロック含む）が解決できる。"""
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    dotted = set(re.findall(r"`tagger_engine\.([A-Za-z_][A-Za-z0-9_]*)", readme))
-    assert dotted, "no dotted references found"
-    missing = sorted(name for name in dotted if not hasattr(tagger_engine, name))
-    assert missing == [], f"README references missing attributes: {missing}"
+    # バッククォート内の鎖だけを見る（URL 中の ``tagger_engine.git`` は除く）。
+    chains = set()
+    for span in re.findall(r"`([^`\n]+)`", readme):
+        for match in re.finditer(r"tagger_engine(?:\.[A-Za-z_][A-Za-z0-9_]*)+", span):
+            chains.add(match.group(0))
+    assert chains, "no dotted references found"
+    unresolved = sorted(chain for chain in chains if not _resolve_dotted(chain))
+    assert unresolved == [], f"README references unresolvable chains: {unresolved}"
 
 
 def test_layer_a_names_are_declared_and_importable():
@@ -311,7 +335,10 @@ def test_build_result_kind_vocabulary_matches_code():
         assert kind in docstring, kind
     # 生成される kind は閉じていること（新しい語彙が増えたら宣言も更新する）。
     produced = set(re.findall(r'kind="([a-z_]+)"', source))
-    assert '"ok"' in source, "build_tagger never produces kind=ok"
+    # "ok" は reason 無しの分岐で生成される（部分文字列一致では通さない）。
+    assert re.search(r'kind="unsupported"\s+if\s+reason\s+else\s+"ok"', source), (
+        "build_tagger no longer produces kind='ok' for a supported model"
+    )
     produced.add("ok")
     assert produced == set(kinds), f"build_tagger produces unexpected kinds: {sorted(produced)}"
     fields = {field.name: field for field in dataclasses.fields(tagger_engine.BuildResult)}
@@ -334,10 +361,17 @@ def test_metadata_matches_pyproject():
         'gpu = ["onnxruntime-gpu==1.23.0"]',
         'directml = ["onnxruntime-directml==1.23.0"]',
     }
-    ort_lines = [line.strip() for line in text.splitlines() if "onnxruntime" in line]
+    ort_lines = [line.strip() for line in text.splitlines()
+                 if "onnxruntime" in line and not line.strip().startswith("#")]
+    # 重複を許さない（同じピンが 2 行あっても集合比較は通るため件数で固定する）。
+    assert len(ort_lines) == len(expected_pins), f"unexpected/duplicate onnxruntime lines: {ort_lines}"
     assert {line for line in ort_lines if line in expected_pins} == expected_pins
     for line in ort_lines:
-        assert line in expected_pins or line.startswith("#"), f"unexpected onnxruntime line: {line}"
+        assert line in expected_pins, f"unexpected onnxruntime line: {line}"
+    # ピンは [project.optional-dependencies] 節にあること（大文字・別節を弾く）。
+    extras_section = text.split("[project.optional-dependencies]", 1)[1].split("\n[", 1)[0]
+    for pin in expected_pins:
+        assert pin in extras_section, f"{pin!r} is not in [project.optional-dependencies]"
 
 
 def test_declared_constants_keep_their_values():
@@ -361,28 +395,49 @@ def test_identity_keys_are_declared():
 
 
 def test_identity_values_match_the_same_named_public_values():
-    """キー名が同じ公開値（版・実効値）と一致する（別名キーの取り違えを防ぐ）。"""
-    class _IdentityTagger:
-        def __init__(self):
-            self.model_id = "m1"
-            self.effective_provider = "CPUExecutionProvider"
-            self.session_providers = ["CPUExecutionProvider"]
-            self.input_batch_dim = 4
-            self.unsupported_reason = None
-            self.tags: list = []
-            self.inference_config = None
-            self.model_path = None
+    """14 キーすべての値が、同名の公開値・入力から決まる（別名キーの取り違えを防ぐ）。"""
+    import hashlib
 
-    tagger = _IdentityTagger()
-    identity = tagger_engine.tagger_identity(tagger)
-    assert identity["engine_version"] == tagger_engine.engine_version()
-    assert identity["ort_version"] == tagger_engine.ort_version()
-    assert identity["preprocess_version"] == tagger_engine.preprocess_version()
-    assert identity["model_id"] == tagger.model_id
-    assert identity["effective_provider"] == tagger.effective_provider
-    assert identity["providers"] == tagger.session_providers
-    assert identity["input_batch_dim"] == tagger.input_batch_dim
-    assert identity["weights_fingerprint"] == identity["weights_partial_fingerprint"]
+    model_path = ROOT / "tests" / "__identity_model.bin"
+    payload = b"identity-payload" * 7
+    model_path.write_bytes(payload)
+    try:
+        class _IdentityTagger:
+            def __init__(self):
+                self.model_id = "m1"
+                self.effective_provider = "CPUExecutionProvider"
+                self.session_providers = ["CPUExecutionProvider"]
+                self.input_batch_dim = 4
+                self.unsupported_reason = "unsupported shape"
+                self.tags = [tagger_engine.TagMeta(name="t0", category=0),
+                             tagger_engine.TagMeta(name="t1", category=1)]
+                self.inference_config = tagger_engine.InferenceConfig(input_size=8)
+                self.model_path = model_path
+
+        tagger = _IdentityTagger()
+        identity = tagger_engine.tagger_identity(tagger)
+        assert identity["engine_version"] == tagger_engine.engine_version()
+        assert identity["ort_version"] == tagger_engine.ort_version()
+        assert identity["preprocess_version"] == tagger_engine.preprocess_version()
+        assert identity["model_id"] == tagger.model_id
+        assert identity["effective_provider"] == tagger.effective_provider
+        assert identity["providers"] == tagger.session_providers
+        assert identity["input_batch_dim"] == tagger.input_batch_dim
+        assert identity["unsupported_reason"] == tagger.unsupported_reason
+        assert identity["tag_count"] == 2
+        assert identity["input_size"] == 8
+        assert identity["preprocess"]["input_size"] == 8
+        assert identity["preprocess"]["layout"] == tagger.inference_config.layout
+        # 指紋は同じ入力で安定し、別入力で変わる。
+        again = tagger_engine.tagger_identity(_IdentityTagger())
+        assert again["tags_fingerprint"] == identity["tags_fingerprint"] != ""
+        assert identity["weights_fingerprint"] == identity["weights_partial_fingerprint"]
+        expected = hashlib.sha256(str(len(payload)).encode() + payload).hexdigest()[:16]
+        assert identity["weights_partial_fingerprint"] == expected
+        tagger.tags = [tagger_engine.TagMeta(name="t0", category=0)]
+        assert tagger_engine.tagger_identity(tagger)["tags_fingerprint"] != identity["tags_fingerprint"]
+    finally:
+        model_path.unlink(missing_ok=True)
 
 
 def test_entry_point_signatures_are_frozen():

@@ -350,6 +350,34 @@ def test_duplicate_alias_keys_pick_the_enum_value_for_limits_and_thresholds():
         assert tagger._threshold_vector(_policy(thresholds))[0] == 0.5, thresholds
 
 
+def test_public_threshold_helper_prefers_enum_keys_like_inference():
+    """公開ヘルパ経由でも別名キーは enum / int 優先（推論側と同じ採用値）。"""
+    from tagger_engine import thresholds_limits_for_tagger
+    from tagger_engine.core import OnnxTagger, TagMeta
+
+    ui_cfg = {"categories": ["general"]}
+    for thresholds, limits in (
+        ({"general": 0.2, TagCategory.GENERAL: 0.5},
+         {"general": 2, TagCategory.GENERAL: 9}),
+        ({TagCategory.GENERAL: 0.5, "general": 0.2},
+         {TagCategory.GENERAL: 9, "general": 2}),
+    ):
+        resolved_thresholds, resolved_limits = thresholds_limits_for_tagger(
+            ui_cfg, _policy(thresholds), _policy(limits))
+        assert resolved_thresholds[TagCategory.GENERAL] == 0.5
+        assert resolved_limits[TagCategory.GENERAL] == 9
+
+    # 推論側（_threshold_vector / _limit_vector）と同じ採用値であること。
+    tagger = object.__new__(OnnxTagger)
+    tagger.tags = [TagMeta(name="t0", category=TagCategory.GENERAL)]
+    tagger._build_tag_arrays()
+    resolved_thresholds, resolved_limits = thresholds_limits_for_tagger(
+        ui_cfg, _policy({"general": 0.2, TagCategory.GENERAL: 0.5}),
+        _policy({"general": 2, TagCategory.GENERAL: 9}))
+    assert tagger._threshold_vector(resolved_thresholds)[int(TagCategory.GENERAL)] == 0.5
+    assert tagger._limit_vector(resolved_limits)[int(TagCategory.GENERAL)] == 9.0
+
+
 def test_version_and_effective_values_are_retrievable():
     assert tagger_engine.__version__ == "0.2.1"
     assert tagger_engine.engine_version() == "0.2.1"
