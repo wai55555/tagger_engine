@@ -8,8 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
-- DirectML sessions now ask for a high-performance adapter first and fall back
-  per candidate: `("DmlExecutionProvider", {"performance_preference":
+- DirectML sessions ask for a high-performance adapter first and fall back per
+  candidate: `("DmlExecutionProvider", {"performance_preference":
   "high_performance"})`, then `("DmlExecutionProvider", {"device_id": 0})`, then
   the CPU session. A candidate counts as failed when creating the session raises
   or when `session.get_providers()[0]` is not `DmlExecutionProvider`, because an
@@ -21,6 +21,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `last_runtime_fallback_reason()` keeps a route-level `auto` fallback reason
   when a DirectML candidate later succeeds, and the final CPU reason carries the
   last candidate failure's detail.
+- `README.md` declares the public API contract: the guaranteed layer A names,
+  the distribution-integration layer B names, the explicitly unguaranteed
+  surface (including the `__all__` names kept "unguaranteed but importable"
+  until the next breaking release), the behaviour contracts (no import side
+  effects, per-hook exception handling, cancellation/threading semantics,
+  multiprocess usage), the provider responsibilities, and the versioning and
+  compatibility policy.
+- `tests/test_public_api_contract.py` pins that declaration: the `__all__` name
+  set, importability of every guaranteed name, `__version__` against
+  `pyproject.toml`, and the per-section README name lists.
+- `tagger_engine/__init__.py`'s module docstring now uses the same layer A /
+  layer B / unguaranteed structure as the README.
+
+### Changed
+
+- The README usage example matches the real API: `BuildResult`'s fields, the
+  `ok` / `missing` / `unknown_model` / `unsupported` / `error` vocabulary, the
+  required `PipelineHooks` arguments, and `run_tagging`'s arguments.
 
 ### Breaking
 
@@ -32,11 +50,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   (annotate as `list[str | tuple[str, dict]]`, or use the
   `tagger_engine.providers.ProviderSpec` element alias). Nothing else in the
   list — CUDA and CPU routes — changed shape.
-
-### Notes
-
-- No version number change; the DirectML adapter order stays best effort and no
-  adapter name is guaranteed.
 
 ## [0.1.0] - 2026-12-13
 
