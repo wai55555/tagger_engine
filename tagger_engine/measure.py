@@ -1002,6 +1002,28 @@ def compare_legacy(legacy: dict[str, Any], current: dict[str, Any]) -> dict[str,
     }
 
 
+# 版所有: ORT だけでなく NumPy / Pillow も版を揃える。不一致は「門を落とす」の
+# ではなく「未計測」にする（判定を弱めない）。
+VERSION_PINNED_KEYS = ("numpy", "pillow", "onnxruntime")
+
+
+def version_mismatch_policy() -> dict[str, Any]:
+    """版の許容範囲と不一致時の扱い（固定）。"""
+    return {"rule": "exact", "on_mismatch": "unmeasured", "keys": list(VERSION_PINNED_KEYS)}
+
+
+def version_compatibility(legacy_env: Any, current_env: Any) -> list[str]:
+    """legacy と現行の版（NumPy / Pillow / ORT）の不一致理由。空なら整合。"""
+    problems: list[str] = []
+    left = legacy_env if isinstance(legacy_env, dict) else {}
+    right = current_env if isinstance(current_env, dict) else {}
+    for key in VERSION_PINNED_KEYS:
+        before, after = left.get(key), right.get(key)
+        if before and after and before != after:
+            problems.append(f"{key} differs: {before} != {after}")
+    return problems
+
+
 def warmup_symmetry(*, legacy_warmup: int, pipeline_warmup: int,
                     legacy_order: Any, pipeline_order: Any) -> list[str]:
     """legacy と pipeline のウォームアップ量・実行順の非対称を検出する。"""

@@ -331,7 +331,14 @@ def compare(legacy: dict[str, Any], current: dict[str, Any]) -> dict[str, Any]:
     contract = (current.get("run") or {}).get("contract") or {}
     self_agreement = current.get("self_agreement", contract.get("self_agreement"))
     gate = measure.effective_agreement_gate(self_agreement)
-    return {"legacy_problems": problems, "comparison": results, "agreement_gate": gate}
+    version_problems = measure.version_compatibility(
+        legacy.get("environment"), current.get("environment"))
+    if version_problems:
+        # 版所有（NumPy / Pillow / ORT）の不一致は未計測。門は下げない。
+        gate = {"gate": None, "unmeasured": True,
+                "reason": "version mismatch: " + "; ".join(version_problems)}
+    return {"legacy_problems": problems, "comparison": results,
+            "version_problems": version_problems, "agreement_gate": gate}
 
 
 # --- CLI --------------------------------------------------------------------

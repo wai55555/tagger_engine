@@ -335,6 +335,18 @@ def test_plan_reduces_iterations_before_dropping_conditions():
     assert tighter.as_dict()["dropped_unmeasured"] == ["cpu-b1-w2"]
 
 
+def test_version_ownership_policy_marks_mismatch_unmeasured():
+    policy = measure.version_mismatch_policy()
+    assert policy["rule"] == "exact" and policy["on_mismatch"] == "unmeasured"
+    assert measure.version_compatibility({"numpy": "2.0", "pillow": "10"},
+                                         {"numpy": "2.0", "pillow": "10"}) == []
+    problems = measure.version_compatibility({"numpy": "2.0", "pillow": "10", "onnxruntime": "1.23.0"},
+                                             {"numpy": "2.1", "pillow": "10", "onnxruntime": "1.24.0"})
+    assert any("numpy" in problem for problem in problems)
+    assert any("onnxruntime" in problem for problem in problems)
+    assert not any("pillow" in problem for problem in problems)
+
+
 # --- legacy 比較契約 --------------------------------------------------------
 def test_legacy_payload_validation():
     good = {
