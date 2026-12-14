@@ -77,15 +77,23 @@ result = tagger_engine.run_tagging(
 print(result.written, result.total)
 ```
 
-`thresholds={}` and `max_tags={}` do **not** mean "the model defaults". They
-mean "no per-category value at all", and the code then uses:
-- threshold `0.0` for every category (a `GENERAL` entry would be the fallback
-  for the unlisted categories; with an empty mapping nothing is listed), so
-  every tag whose score is above the `1e-4` floor is kept;
-- no per-category limit, so the output is capped only by
-  `DEFAULT_TAG_OUTPUT_CAP` (100 tags per image). A non-empty `max_tags` also
-  sets the totals: the image-wide cap becomes the sum of the recognised
-  per-category caps (categories without a cap stay unlimited inside it).
+Passing `thresholds={}` / `max_tags={}` — or passing nothing at all, `None`,
+which is treated the same — does **not** mean "the model defaults". It means
+"no per-category value", and the code then uses:
+- threshold `0.0` for every category, so every tag whose score is at or above
+  the `1e-4` floor is kept (`1e-4` itself is kept; the floor only rejects
+  lower scores). A `GENERAL` entry becomes the fallback for categories without
+  their own entry, so a partial map that lists no `GENERAL` leaves those
+  categories at `0.0`;
+- no per-category limit, so the image-wide cap is `DEFAULT_TAG_OUTPUT_CAP`
+  (100 tags). A non-empty `max_tags` also sets the totals: the image-wide cap
+  becomes the **sum of the recognised per-category caps** (categories without
+  a cap stay unlimited inside that total). A cap is recognised when its key
+  resolves to a category slot — the exact lowercase category name (`"general"`,
+  `"character"`, …), a `TagCategory` member, or an in-range integer slot.
+  Unknown names, mixed case and out-of-range slots are ignored; if **no** key
+  is recognised the image-wide cap stays `DEFAULT_TAG_OUTPUT_CAP` (it does not
+  collapse to `0`).
 
 `model_default_threshold()` / `model_default_limit()` are not consulted on this
 path — they belong to the model-config helpers. To get the model's own values,
@@ -264,14 +272,23 @@ CHANGELOG entry.
   call, so the last reported value is the last processed item and the run can
   end below `total`.
 - On stop (pipeline path) items that were already inferred are still finalized
-  and written out, so completed results are not lost. The items the stop cannot
-  reach are reported as `cancelled` with reason `stopped`, with two conditions:
+  and written out, so completed results are not lost. Exceptions:
+  - an item already classified as `error` / `corrupt` keeps that status — the
+    sweep never turns a recorded error into `cancelled`;
+  - an `mode="ask"` item whose `resolve_ask_fn` is set, whose output appeared
+    during inference and where the stop is seen at the write-time re-check, is
+    `cancelled` (the re-check stops before asking);
+  - a `mode="skip"` (or resolver-less `mode="ask"`) item whose output appeared
+    during inference is `skipped_existing`, not written.
+- The items the stop cannot reach are reported as `cancelled` with reason
+  `stopped`, with two conditions:
   - duplicates are classified first and keep `skipped_duplicate` (counted as
     `skipped`) in any mode;
   - an already-existing output keeps `skipped_existing` only in `mode="skip"`,
     or in `mode="ask"` when `resolve_ask_fn` is not set. In every other mode —
     including the default `overwrite` — it is `cancelled` like the rest,
-    because the existence check is not applied after the stop.
+    because the sweep applies the existence check only for those two cases;
+    `overwrite`, `append` and `ask` with a resolver do not consult it.
 - On stop (serial path) every remaining item — including duplicates and
   already-existing outputs — is reported as `cancelled` with reason `stopped`
   and counted in `errors`/`failed`; the duplicate/existing distinction is not

@@ -28,12 +28,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Changed
 
 - The README usage example and its note now state exactly what empty
-  `thresholds` / `max_tags` mean: per-category threshold `0.0` with the `1e-4`
-  score floor, the `DEFAULT_TAG_OUTPUT_CAP` total, and the rule that
-  per-category caps sum into the image-wide cap.
-- The stop contract now scopes `skipped_existing`: an already-existing output
-  keeps it only in `mode="skip"` or resolver-less `mode="ask"`, and is
-  `cancelled` in every other mode; duplicates keep `skipped_duplicate`.
+  `thresholds` / `max_tags` (or omitting them) mean: per-category threshold
+  `0.0` with the `1e-4` score floor, the `DEFAULT_TAG_OUTPUT_CAP` total, and
+  the rule that per-category caps sum into the image-wide cap. A cap counts
+  only when its key resolves to a category slot (exact lowercase category name,
+  `TagCategory` member, or in-range integer slot); if none is recognised the
+  image-wide cap stays `DEFAULT_TAG_OUTPUT_CAP` instead of collapsing.
+- The stop contract now scopes `skipped_existing` on the pipeline path: an
+  already-existing output keeps it only in `mode="skip"` or resolver-less
+  `mode="ask"`, and is `cancelled` in every other mode; duplicates keep
+  `skipped_duplicate` in any mode. The serial fallback classifies every
+  remaining item — duplicates and existing outputs included — as `cancelled`.
 
 ## [0.2.0] - 2026-12-14
 
