@@ -244,9 +244,11 @@ CHANGELOG entry.
   pipeline interface, and a serial `infer_batch` fallback otherwise. Both
   paths honour the contract; where they differ it is stated explicitly below.
 - A tagger whose `unsupported_reason` is set runs the pipeline path in
-  eligibility-only mode: no inference happens, batch/worker are forced to 1/1,
-  `stats["final_cap"]` is 0, and every eligible item is reported as `error`
-  carrying that reason.
+  eligibility-only mode: no inference happens, the worker count is forced to 1,
+  the batch size is forced to 1 unless the model declares a fixed batch
+  dimension (that dimension is used), `stats["final_cap"]` is set to 0 only when
+  a stats dict was passed, and every eligible item is reported as `error` with
+  `reason` **empty** (the unsupported reason is not copied into the item).
 - Hook exceptions are not uniform — the contract depends on the hook and, for
   a few hooks, on which path and which phase is running:
   - `write_fn`: an ordinary exception (or an unknown return kind) becomes that
@@ -261,14 +263,16 @@ CHANGELOG entry.
   - `relative_path_for`: pipeline path — **fatal**; serial path — that item's
     `error` and the run continues.
   - `output_path_for`, `ask_target_fn`: **fatal** on both paths.
-  - `exists_fn`, `resolve_ask_fn`: **fatal** during eligibility, during the
-    ASK flush (`exists_fn` is re-checked, then `resolve_ask_fn` is called) and
-    during the stop sweep (`exists_fn` is consulted for `mode="skip"` and
-    resolver-less `mode="ask"`). The single exception is the write-time
-    re-check: on the pipeline path an ordinary exception there is caught by the
-    write step and becomes that item's `error` (or, for `exists_fn` in the
-    sweep, a fatal error *after* the stop). The serial path has no such
-    wrapper, so its write-time re-check is fatal.
+  - `exists_fn`: **fatal** during eligibility and during the ASK flush (it is
+    re-checked there). In the stop sweep it is consulted only on the pipeline
+    path and only for `mode="skip"` / resolver-less `mode="ask"`; an exception
+    there is fatal *after* the stop. The single exception is the pipeline's
+    write-time re-check: an ordinary exception there is caught by the write
+    step and becomes that item's `error`.
+  - `resolve_ask_fn`: **fatal** at the ASK flush (never called during
+    eligibility, the stop sweep or the write-time re-check). The serial path
+    calls it in its own eligibility phase, where an exception is fatal, and its
+    write-time re-check has no wrapper either.
   - `progress_cb`, `log_fn`, `localize`, `stop_checker`: propagate on both
     paths — they are never caught. `log_fn` and `localize` are only used by the
     pipeline path: the serial fallback logs through the module logger and never
@@ -297,7 +301,8 @@ CHANGELOG entry.
   the serial path when `(index + 1) % step == 0 or index == total - 1`. On the
   pipeline path a stop still ends with a `total`/`total` callback; on the
   serial path the stop breaks out before the closing progress call, so the last
-  reported value is the last processed item and the run can end below `total`.
+  reported value is the last **throttled checkpoint** before the stop (it can be
+  well below the number of processed items) and the run can end below `total`.
 - On stop (pipeline path) items that were already inferred are still finalized
   and written out, so completed results are not lost. Exceptions:
   - an item already classified as `error` / `corrupt` keeps that status — the
@@ -321,7 +326,9 @@ CHANGELOG entry.
   and counted in `errors`/`failed`; the duplicate/existing distinction is not
   made once the stop is seen.
 - `PipelineHooks.mode` is one of `overwrite` (default), `append`, `skip`,
-  `ask`. `ItemStatus.status` is one of `written`, `unchanged`, `corrupt`,
+  `ask`; the pipeline path rejects nothing explicitly — an unknown value simply
+  matches none of the branches, and the serial fallback does not validate it
+  either (it behaves like `overwrite`). `ItemStatus.status` is one of `written`, `unchanged`, `corrupt`,
   `error`, `skipped_existing`, `skipped_duplicate`, `cancelled`; `reason` is a
   human-readable string and is never machine-parsed. `PipelineResult.errors`
   counts every item with `status` `error` / `corrupt` / `cancelled`.
@@ -373,8 +380,13 @@ CHANGELOG entry.
 - `resolve_providers()` has a preparation side effect: when it is called with
   the default ONNX Runtime module and onnxruntime is not yet loaded, it calls
   `prepare_runtime(base_dir, device=prefer)` before deciding, so the core swap
-  happens before the first import. An explicit module / an already loaded
-  onnxruntime skips that call.
+  happens before the first import. The side effect is skipped when an explicit
+  module is passed, when onnxruntime is already loaded, and when the value
+  resolves to `cpu` (`cpu` returns before the preparation call). `make_session`
+  is a different entry point: it calls `prepare_runtime(base_dir, device=prefer)`
+  itself *before* resolving providers, so `make_session(prefer="cpu")` still
+  runs the preparation (the core restore path) while `resolve_providers("cpu")`
+  does not.
 - `resolve_providers()` clears the reason slot on entry, so an early CPU
   return (`device="cpu"`, or `auto` with onnxruntime missing) reports no
   reason instead of a stale one; an explicit `cuda` / `directml` request with
@@ -392,6 +404,16 @@ CHANGELOG entry.
   `ImportError` when onnxruntime is unavailable, and a CPU session creation
   failure propagates to the caller. Only the CPU fallback *after* a failed GPU
   attempt is swallowed.
+- Runtime restore scope (what `prepare_runtime` reports and what it ignores).
+  Restore targets are the required `capi/` files, files the manifest declares
+  for `capi/`, and files with a leftover record. For those targets: someone
+  else's file (not provably ours) is left alone and is *silent*, and a `.bak`
+  without a usable version stamp is reported. Outside that base set, a stray
+  `.bak` is reported as residue (`runtime_residue_notes()`) but does not block
+  the verified restores, and provider DLLs that were merely copied in are
+  exempt from the residue check only in that outside-base-set case. A
+  `DirectML.dll` that is never copied into `capi/` is not a restore target, so
+  a `.bak` next to it can keep being reported until it is removed by hand.
 - Distribution logistics (DLL mirroring, manifest repair, core swapping) are
   done by the engine through injected paths; downloading and producing the
   distribution artifacts is the application's job. Swapping must happen before
@@ -419,7 +441,10 @@ CHANGELOG entry.
   caller's original options, and no other field is touched at any point.
 - `last_runtime_fallback_reason()` is a single slot, not a log: candidate
   failures overwrite each other, a successful DirectML session clears them, and
-  the final CPU reason carries the last candidate failure's detail. A
+  the final CPU reason carries the last candidate failure's detail. On the
+  CUDA/CPU path the session-failure reason is likewise overwritten by the later
+  "requested ... but the active provider is ..." reason, so only the last one
+  remains. A
   route-level reason produced by `auto` (for example
   `auto fell back from cuda to directml`) is preserved even when a later
   candidate succeeds.

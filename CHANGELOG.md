@@ -9,13 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Fixed
 
 - Runtime preparation no longer succeeds silently when only a `.bak` is left
-  behind: a backup whose original cannot be verified is reported as a problem,
-  and deferred cleanup that finds the file missing with an unusable backup keeps
-  the degraded reason instead of dropping the backup quietly. A backup that is
-  added only because a file was copied in (provider DLLs) is still ignored, and
-  files that were never copied into `capi/` are still not treated as swapped.
+  behind: a backup whose original cannot be verified is reported, and deferred
+  cleanup that finds a required file missing with an unusable backup keeps the
+  backup (it may be the only copy) and aggregates every degraded reason instead
+  of overwriting it with the last one. The reporting split is: targets inside
+  the base set (required `capi/` files, manifest `capi/` entries, leftover
+  records) report a `.bak` without a usable stamp; outside that base set a
+  stray `.bak` is reported as residue (`runtime_residue_notes()`) without
+  blocking the verified restore, and provider DLLs that were merely copied in
+  are exempt only in that outside-base-set case. `DirectML.dll` is not copied
+  into `capi/`, so a `.bak` next to it is never a restore target and can keep
+  being reported.
 - A restore interrupted by an I/O error now says that the remaining swapped
-  files are left for the next launch (which completes them).
+  files are left in place and retried on the next launch, with the conditions
+  spelled out: a later launch completes them only when it still reaches the
+  DirectML path, onnxruntime is not loaded yet, and the error was transient
+  (a persistent I/O failure is reported again, never completed).
 - `gpu_runtime_ready()` without a provider accepts a complete kinds-only
   manifest (one valid kind is enough) instead of reporting "not ready".
 - Aliased per-category caps (string name together with an enum / int slot for
@@ -35,8 +44,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   (eligibility, ASK flush, stop sweep), the progress throttling rule on both
   paths, `log_fn` / `localize` not being used by the serial path, the fatal
   scope (cleanup-time and construction-time failures), the unsupported-tagger
-  pipeline mode, and the `mode` / `status` vocabularies. The install example
-  now shows the tag-plus-SHA pin the policy asks for.
+  pipeline mode (fixed-dimension batch, empty `ItemStatus.reason`, `final_cap`
+  only with stats), the `mode` / `status` vocabularies (including that neither
+  path rejects an unknown `mode`), the write-time re-check phase, the
+  account-then-exception accounting of `write_fn`, `on_accounted` propagating
+  any `BaseException`, the `errors` counting rule, and the single reason slot
+  (a later reason overwrites the earlier one). The install example now shows the
+  tag-plus-SHA pin the policy asks for.
 
 ## [0.2.1] - 2026-12-14
 
@@ -50,9 +64,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   only part of the set. An I/O error during the replacement itself can still
   leave the remaining files swapped; those are reported and retried on the next
   launch. Files that were merely copied in (provider DLLs) need no backup,
-  files that were never copied into `capi/` are not treated as swapped, and a
-  leftover `.bak` whose original cannot be restored is reported instead of
-  being ignored.
+  and files that were never copied into `capi/` are not treated as swapped.
 - Deferred uninstall cleanup never deletes the core, the Python binding or the
   shared DLL when no usable backup exists; when the file is our swapped copy it
   is kept, the leftover provenance is recorded and a degraded reason is
