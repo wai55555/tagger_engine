@@ -51,6 +51,18 @@ def test_engine_imports_without_pyside6(tmp_path):
     assert "0.2.1" in proc.stdout
 
 
+def test_engine_import_does_not_load_onnxruntime(tmp_path):
+    """差し替えは import 前が必須なので、import で onnxruntime を読み込まない。"""
+    proc = _run_fresh_python(
+        "import sys\n"
+        "import tagger_engine\n"
+        "print('onnxruntime' in sys.modules)\n",
+        cwd=tmp_path,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip().endswith("False")
+
+
 def test_engine_import_has_no_file_side_effects(tmp_path):
     before = set()
     proc = _run_fresh_python(
