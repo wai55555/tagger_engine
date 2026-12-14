@@ -1609,12 +1609,14 @@ def thresholds_limits_for_tagger(ui_cfg: dict, user_thresholds=None, user_limits
     閾値1.1・上限0で遮断する（渡さないと一般閾値へ落ちて無言で漏れるため）。
     """
     def _get(mapping, name, cat):
+        # 推論側（``_threshold_vector`` / ``_limit_vector``）と同じ規則:
+        # 別名キーが両方あるときは enum / int スロットを優先する。
         if not mapping:
             return None
-        if name in mapping:
-            return mapping[name]
         if cat in mapping:
             return mapping[cat]
+        if name in mapping:
+            return mapping[name]
         return None
 
     thresholds: dict[TagCategory, float] = {cat: 1.1 for cat in TagCategory}

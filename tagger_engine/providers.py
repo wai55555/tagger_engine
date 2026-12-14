@@ -53,6 +53,11 @@ _ort_cache = None
 _ort_load_attempted = False
 # 欠けると onnxruntime を import できなくなる capi ファイル。使える .bak が
 # 無いまま消してはいけない（後始末の保留を含む）。
+# manifest の ``kinds`` で受け付ける種別（未知の名前を完成扱いにしない）。
+_KNOWN_KINDS = ("cuda", "directml")
+# 復元対象の候補列挙で見つけた「我々の差し替えとは証明できない痕跡」の記録。
+_runtime_residue: list[str] = []
+
 _REQUIRED_CAPI_FILES = frozenset({
     "onnxruntime.dll",
     "onnxruntime_pybind11_state.pyd",
@@ -410,14 +415,48 @@ def _is_safe_filename(name: Any) -> bool:
             and "/" not in name and "\\" not in name and ":" not in name)
 
 
+def _declared_kinds(data: dict) -> list[str]:
+    """manifest が宣言している既知の種別（top-level kind を先頭に）。
+
+    ``kinds`` 形式のみの manifest（top-level ``files`` の鏡写しが無い形）でも
+    種別を失わないようにする。未知の名前は無視する。
+    """
+    declared: list[str] = []
+    top = data.get("kind")
+    if isinstance(top, str) and top in _KNOWN_KINDS:
+        declared.append(top)
+    kinds_data = data.get("kinds")
+    kinds: dict = kinds_data if isinstance(kinds_data, dict) else {}
+    for name in kinds:
+        if name in _KNOWN_KINDS and name not in declared:
+            declared.append(name)
+    return declared
+
+
 def _manifest_kind(base_dir: Path | None = None) -> str:
-    """gpu_runtime/manifest.json の kind（無ければ旧形式として cuda）。"""
+    """gpu_runtime/manifest.json の種別（無ければ旧形式として cuda）。
+
+    ``kinds`` 形式のみの manifest でも宣言種別を返し、ready 判定と同じ種別を
+    prepare / preload に伝える。複数種別があるときは「完成している種別」を
+    優先し、どれも完成していなければ宣言順の先頭を返す（呼び出し側が未整備と
+    判定できるようにする）。
+    """
     try:
         data = json.loads((gpu_runtime_dir(base_dir) / _MANIFEST_NAME).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return "cuda"
-    kind = data.get("kind") if isinstance(data, dict) else None
-    return kind if kind in ("cuda", "directml") else "cuda"
+    if not isinstance(data, dict):
+        return "cuda"
+    declared = _declared_kinds(data)
+    if not declared:
+        return "cuda"
+    root = gpu_runtime_dir(base_dir)
+    kinds = data.get("kinds") if isinstance(data.get("kinds"), dict) else {}
+    for name in declared:
+        entry = kinds.get(name) if isinstance(kinds, dict) else None
+        if _ready_files_for_kind(root, data, entry, name, _ORT_DEFAULT) is not None:
+            return name
+    return declared[0]
 
 
 def _kind_for_provider(provider_name: str | None) -> str | None:
@@ -576,9 +615,9 @@ def _read_ready_files(base_dir: Path | None = None, *, ort_module: Any = _ORT_DE
 
     kinds_data = data.get("kinds") if isinstance(data.get("kinds"), dict) else None
     if kinds_data:
-        # kind 未指定（公開の ready 判定など）は、完成している種別があれば ready。
-        # 指定時はその種別だけを見る。
-        candidates = [kind] if kind is not None else list(kinds_data)
+        # kind 未指定（公開の ready 判定など）は、完成している**既知の**種別が
+        # あれば ready。未知の名前（typo・将来種別）を完成種別として数えない。
+        candidates = [kind] if kind is not None else [k for k in kinds_data if k in _KNOWN_KINDS]
         for cand in candidates:
             ready = _ready_files_for_kind(root, data, kinds_data.get(cand), cand, ort_module)
             if ready is not None:
@@ -742,36 +781,55 @@ def _new_session_options(ort_mod: Any) -> Any:
     return factory()
 
 
+def _option_original(options: Any, name: str) -> Any:
+    """補正前の値を取る（インスタンス辞書があれば「元からあったか」まで区別）。
+
+    インスタンス辞書を持つオブジェクトでは、クラス属性だけ／未定義の項目に
+    ``_OPTION_UNSET`` を返す（復元時に「追加したインスタンス属性を消す」印）。
+    """
+    namespace = getattr(options, "__dict__", None)
+    if namespace is None:  # pragma: no cover - 実 ORT の SessionOptions
+        return getattr(options, name, _OPTION_UNSET)
+    return namespace.get(name, _OPTION_UNSET)
+
+
 def _apply_directml_option_overrides(ort_mod: Any, options: Any) -> list[tuple[str, Any]]:
     """``enable_mem_pattern`` と ``execution_mode`` を補正し、復元用の元値を返す。
 
     DirectML は mem pattern と並列実行を併用できないため、この2項目だけを試行中
     だけ上書きする（``intra_op_num_threads`` 等の他項目は保持）。
+
+    途中で代入が失敗しても（setter が例外を投げる等）呼び出し側のオブジェクトを
+    半端な状態で残さない: 適用済みの項目を戻してから例外を送出する。
     """
-    saved: list[tuple[str, Any]] = [
-        ("enable_mem_pattern", getattr(options, "enable_mem_pattern", _OPTION_UNSET))]
-    options.enable_mem_pattern = False
-    sequential = getattr(getattr(ort_mod, "ExecutionMode", None), "ORT_SEQUENTIAL", None)
-    if sequential is not None:
-        saved.append(("execution_mode", getattr(options, "execution_mode", _OPTION_UNSET)))
-        options.execution_mode = sequential
+    saved: list[tuple[str, Any]] = []
+    try:
+        saved.append(("enable_mem_pattern", _option_original(options, "enable_mem_pattern")))
+        options.enable_mem_pattern = False
+        sequential = getattr(getattr(ort_mod, "ExecutionMode", None), "ORT_SEQUENTIAL", None)
+        if sequential is not None:
+            saved.append(("execution_mode", _option_original(options, "execution_mode")))
+            options.execution_mode = sequential
+    except BaseException:
+        _restore_option_overrides(options, saved)
+        raise
     return saved
 
 
 def _restore_option_overrides(options: Any, saved: list[tuple[str, Any]]) -> None:
-    """補正した項目を元へ戻す（元に無かった属性は削除する）。
+    """補正した項目を元へ戻す。
 
-    実 ORT の ``SessionOptions`` はこの 2 項目を必ず持つため ``delattr`` 経路には
-    入らない。属性を持たない duck-typed なオブジェクトでも呼び出し側の状態を
-    元通りに保つための分岐。
+    ``_OPTION_UNSET`` は「元から無かった（またはクラス属性だけだった）」印なので、
+    こちらで追加したインスタンス属性を削除して元の見え方へ戻す。実 ORT の
+    ``SessionOptions`` はインスタンス辞書を持たず、この 2 項目を必ず持つため
+    すべて ``getattr`` 値の書き戻しになる（挙動不変）。
     """
     for name, value in saved:
         if value is _OPTION_UNSET:
-            if hasattr(options, name):
-                try:
-                    delattr(options, name)
-                except AttributeError:
-                    pass
+            try:
+                delattr(options, name)
+            except AttributeError:  # pragma: no cover - 競合時のみ
+                pass
             continue
         setattr(options, name, value)
 
@@ -1111,7 +1169,7 @@ def _finish_pending_uninstall(base_dir: Path | None) -> bool:
     names = [n for n in (data.get("files") or []) if _is_safe_filename(n)]
     capi_names = [n for n in (data.get("capi") or []) if _is_safe_filename(n)]
     ok = True
-    degraded_reason: str | None = None
+    degraded_reasons: list[str] = []
     capi = capi_dir(_ORT_DEFAULT)
     for name in capi_names:
         if capi is None:
@@ -1129,13 +1187,19 @@ def _finish_pending_uninstall(base_dir: Path | None) -> bool:
                 _drop_backup(backup)  # stampだけ残るので消す（backup本体は移動済み）
                 continue
             if not dst.is_file() and backup.is_file():
-                # 復元できない .bak しか残っていない: dst 欠落のまま黙って成功にしない。
-                _drop_backup(backup)
-                degraded_reason = (
+                # 復元できない .bak しか残っていない。追加されただけの provider DLL は
+                # 原本を持たないので掃除だけ行い、必須ファイルの .bak は**唯一の
+                # コピーかもしれない**ため消さずに残して問題として記録する
+                # （次回起動でも `_restore_original_core` が .bak を根拠に報告する）。
+                if _is_added_capi_component(name):
+                    _drop_backup(backup)
+                    continue
+                reason = (
                     f"pending uninstall finished but {name} is missing and its backup "
-                    "cannot be restored (stale or unstamped); reinstall onnxruntime "
-                    "to repair")
-                log_dbg(f"prepare_runtime: {degraded_reason}")
+                    "cannot be restored (stale or unstamped); the backup is kept and "
+                    "onnxruntime must be reinstalled to repair")
+                degraded_reasons.append(reason)
+                log_dbg(f"prepare_runtime: {reason}")
                 continue
             if name in _REQUIRED_CAPI_FILES and (backup.is_file() or ours):
                 # コアDLL・Pythonバインディング・共有DLL: 使える .bak が無い状態で
@@ -1145,11 +1209,12 @@ def _finish_pending_uninstall(base_dir: Path | None) -> bool:
                 _drop_backup(backup)
                 if ours:
                     _record_leftover_core(dst)
-                    degraded_reason = (
+                    reason = (
                         f"pending uninstall finished but the swapped {name} was left in "
                         "place because no usable backup exists; reinstall "
                         "onnxruntime to repair")
-                    log_dbg(f"prepare_runtime: {degraded_reason}")
+                    degraded_reasons.append(reason)
+                    log_dbg(f"prepare_runtime: {reason}")
                 else:
                     log_dbg(f"prepare_runtime: pending uninstall: discarding stale "
                             f"backup for {name} (current file is not our copy)")
@@ -1177,8 +1242,9 @@ def _finish_pending_uninstall(base_dir: Path | None) -> bool:
     if not ok:
         _set_prepare_failure("pending uninstall cleanup failed; will retry on next launch")
         return False
-    if degraded_reason:
-        _set_prepare_failure(degraded_reason)
+    if degraded_reasons:
+        # 複数件あっても最後の 1 件で上書きしない（全部を 1 つの理由に残す）。
+        _set_prepare_failure("; ".join(degraded_reasons))
         return False
     return True
 
@@ -1264,11 +1330,13 @@ def _restore_original_core(base_dir: Path | None) -> str | None:
     一致しない場合。manifest ごと消えている場合は名前の手掛かりが必須集合と
     積み残し記録だけになるため、その他のファイルは対象外になる。
     """
+    global _runtime_residue
     capi = capi_dir(_ORT_DEFAULT)
     if capi is None:
         return "cannot locate onnxruntime capi/ to restore the original core"
     root = gpu_runtime_dir(base_dir)
     problems: list[str] = []
+    residue: list[str] = []
     plans: list[tuple[Path, Path]] = []
     names, base_names = _restore_target_names(base_dir, capi)
     for name in sorted(names):
@@ -1297,10 +1365,11 @@ def _restore_original_core(base_dir: Path | None) -> str | None:
         if dst_exists and not ours:
             if name in base_names:
                 continue  # 他者のファイル（再インストール済みの原本など）。触らない。
-            # 基準集合外なのに .bak だけが残っている＝差し替えの痕跡。沈黙しない。
-            problems.append(
+            # 基準集合外なのに .bak だけが残っている＝差し替えの痕跡。無言にはしない
+            # が、**検証済みの復元を止め続けない**（痕跡は別枠で報告する）。
+            residue.append(
                 f"a backup for {name} exists but the current file is not verifiably "
-                "our copy; leaving it in place (reinstall onnxruntime to repair)")
+                "our copy; it is left in place")
             continue
         if _ort_loaded():
             problems.append("directml core restore deferred: onnxruntime already loaded")
@@ -1312,6 +1381,10 @@ def _restore_original_core(base_dir: Path | None) -> str | None:
             continue
         plans.append((dst, backup))
     if problems:
+        # 検証で止まった: 復元 plan は実行しない（混成セットを作らない）。
+        _runtime_residue = list(residue)
+        for note in residue:
+            log_dbg(f"prepare_runtime: {note}")
         return "; ".join(problems)
     for dst, backup in plans:
         try:
@@ -1319,11 +1392,29 @@ def _restore_original_core(base_dir: Path | None) -> str | None:
             _drop_backup(backup)
             _drop_leftover_record(dst)
         except OSError as exc:
+            # 置換途中の失敗。残りは次回起動で再試行できるが、DirectML の ready
+            # 経路・ロード済み・恒常的な I/O 失敗では完了しないこともある。
+            _runtime_residue = list(residue)
             return (f"could not restore {dst.name} ({exc!r}); the remaining swapped "
-                    "files are left in place and retried on the next launch")
+                    "files are left in place and retried on the next launch "
+                    "(a later launch completes them only when the run still reaches "
+                    "the DirectML path, onnxruntime is not loaded yet, and the I/O "
+                    "error was transient)")
+    _runtime_residue = list(residue)
+    for note in residue:
+        log_dbg(f"prepare_runtime: {note}")
     if plans:
         log_dbg("prepare_runtime: restored the original onnxruntime files from backup")
     return None
+
+
+def runtime_residue_notes() -> list[str]:
+    """直近の復元で見つかった「我々の差し替えと証明できない .bak の痕跡」。
+
+    復元そのものは検証済みの対象だけで行うため、この痕跡は失敗扱いにしない
+    （残骸 1 件で復元全体を恒常的に止めない）。表示・診断用。
+    """
+    return list(_runtime_residue)
 
 
 def prepare_runtime(base_dir: Path | None = None, *, device: str | None = None) -> bool:
