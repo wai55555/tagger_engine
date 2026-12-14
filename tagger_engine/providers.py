@@ -617,7 +617,10 @@ def _read_ready_files(base_dir: Path | None = None, *, ort_module: Any = _ORT_DE
     if kinds_data:
         # kind 未指定（公開の ready 判定など）は、完成している**既知の**種別が
         # あれば ready。未知の名前（typo・将来種別）を完成種別として数えない。
-        candidates = [kind] if kind is not None else [k for k in kinds_data if k in _KNOWN_KINDS]
+        # 未指定は「manifest の宣言順」で見る（top-level kind を先頭に、次に kinds の
+        # 挿入順）。種別判定 ``_manifest_kind`` と同じ順序にして、ready が選んだ
+        # 種別と prepare/preload が使う種別を食い違わせない。
+        candidates = [kind] if kind is not None else _declared_kinds(data)
         for cand in candidates:
             ready = _ready_files_for_kind(root, data, kinds_data.get(cand), cand, ort_module)
             if ready is not None:
@@ -789,6 +792,11 @@ def _option_original(options: Any, name: str) -> Any:
     """
     namespace = getattr(options, "__dict__", None)
     if namespace is None:  # pragma: no cover - 実 ORT の SessionOptions
+        return getattr(options, name, _OPTION_UNSET)
+    descriptor = getattr(type(options), name, None)
+    if descriptor is not None and hasattr(descriptor, "__set__"):
+        # property 等の記述子は値を外に保持する。インスタンス辞書を見ると
+        # 「元から無い」と誤判定して戻せなくなるため、getattr の値で戻す。
         return getattr(options, name, _OPTION_UNSET)
     return namespace.get(name, _OPTION_UNSET)
 
@@ -1355,8 +1363,16 @@ def _restore_original_core(base_dir: Path | None) -> str | None:
             continue
         if not dst_exists and not backup_exists:
             continue
-        if name not in base_names and _is_added_capi_component(name):
-            # 追加されただけの provider DLL。import を壊さないので問題化しない。
+        if name not in base_names:
+            # 基準集合外（manifest に capi 宣言が無く、積み残し記録も無い名前）。
+            # 追加されただけの provider DLL は import を壊さないので問題化しない。
+            if _is_added_capi_component(name):
+                continue
+            # それ以外は「差し替えの痕跡かもしれない残骸」として記録だけ残し、
+            # dst の有無・スタンプの有無に依らず復元も阻害もしない。
+            detail = "backup present" if backup_exists else "no backup"
+            residue.append(
+                f"{name} is outside the restore set ({detail}); left in place")
             continue
         ours = bool(dst_exists and (_same_file(dst, root / name)
                                     or _is_known_component_copy(root, dst, name)
@@ -1368,13 +1384,9 @@ def _restore_original_core(base_dir: Path | None) -> str | None:
                     "exists to restore the original from; reinstall onnxruntime to repair")
             continue
         if dst_exists and not ours:
-            if name in base_names:
-                continue  # 他者のファイル（再インストール済みの原本など）。触らない。
-            # 基準集合外なのに .bak だけが残っている＝差し替えの痕跡。無言にはしない
-            # が、**検証済みの復元を止め続けない**（痕跡は別枠で報告する）。
-            residue.append(
-                f"a backup for {name} exists but the current file is not verifiably "
-                "our copy; it is left in place")
+            # 他者のファイル（再インストール済みの原本など）。触らない。
+            # なお、無スタンプの .bak が横にあってもこの経路は無言（他人の原本を
+            # 旧 .bak で置き換えないことを優先する）。
             continue
         if _ort_loaded():
             problems.append("directml core restore deferred: onnxruntime already loaded")
@@ -1397,14 +1409,15 @@ def _restore_original_core(base_dir: Path | None) -> str | None:
             _drop_backup(backup)
             _drop_leftover_record(dst)
         except OSError as exc:
-            # 置換途中の失敗。残りは次回起動で再試行できるが、DirectML の ready
-            # 経路・ロード済み・恒常的な I/O 失敗では完了しないこともある。
+            # 置換途中の失敗。復元が走るのは cpu / cuda / 未整備の経路で、DirectML が
+            # ready の起動や ORT ロード済みでは再試行されない。恒常的な I/O 失敗も
+            # 完了しないため、条件を明記する。
             _runtime_residue = list(residue)
             return (f"could not restore {dst.name} ({exc!r}); the remaining swapped "
-                    "files are left in place and retried on the next launch "
-                    "(a later launch completes them only when the run still reaches "
-                    "the DirectML path, onnxruntime is not loaded yet, and the I/O "
-                    "error was transient)")
+                    "files are left in place and retried on a later launch that "
+                    "reaches the restore path (device=cpu, cuda, or an unready kind) "
+                    "with onnxruntime not yet loaded; a DirectML-ready launch does "
+                    "not run it, and a persistent I/O failure is reported again")
     _runtime_residue = list(residue)
     for note in residue:
         log_dbg(f"prepare_runtime: {note}")
@@ -1433,7 +1446,10 @@ def prepare_runtime(base_dir: Path | None = None, *, device: str | None = None) 
     返し、理由を ``prepare_failure_reason()`` に残す（成功扱いにしない）。
     版ロックは import 前でも ``_read_ready_files`` がインストール版と照合する。
     """
-    global _directml_core_prepared, _prepared_device, _prepared_kind
+    global _directml_core_prepared, _prepared_device, _prepared_kind, _runtime_residue
+    # 痕跡の記録は 1 回の prepare の結果なので、復元を通らない経路でも古い記録を
+    # 残さないよう、呼び出しごとに作り直す。
+    _runtime_residue = []
     if device is not None:
         _prepared_device = _normalize_device(device)
     effective_device = device if device is not None else _prepared_device
