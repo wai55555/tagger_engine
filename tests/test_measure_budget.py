@@ -90,7 +90,12 @@ def test_coordinator_marks_other_ratio_as_unmeasured():
 def test_coordinator_event_table_and_schema_are_fixed():
     for event, state in measure.EVENT_STATES.items():
         assert state in measure.COORDINATOR_STATES, event
+    # 後処理は独立状態ではなく inference の内数（コーディネータ側で推論呼び出しの
+    # 内側で起きるため）。
+    assert "postprocess" not in measure.COORDINATOR_STATES
+    assert "postprocess" in measure.COORDINATOR_SUBSET_STATES
     schema = measure.stats_schema()
+    assert "coordinator_postprocess_s" in schema["coordinator"]["nested"]
     for key in ("coordinator_eligibility_s", "coordinator_inference_s",
                 "coordinator_write_s", "coordinator_wait_s", "coordinator_ask_s",
                 "coordinator_teardown_s", "head_blocked_s", "budget_wait_s",
@@ -264,21 +269,36 @@ def test_split_grouping_rules():
 def test_provider_tristate_classification_and_cells():
     assert measure.classify_provider_tristate("DmlExecutionProvider") == "directml"
     assert measure.classify_provider_tristate("cuda") == "cuda"
-    assert measure.classify_provider_tristate(None) == "cpu"
+    assert measure.classify_provider_tristate("CPUExecutionProvider") == "cpu"
+    # 不明な値は CPU へ寄せない（未計測）。
+    assert measure.classify_provider_tristate(None) is None
+    assert measure.classify_provider_tristate("weird") is None
     assert measure.provider_cell("directml") == "directml"
     assert measure.provider_cell("directml", mixed=True) is None
-    assert measure.provider_cell("weird") in measure.PROVIDER_CELLS
+    assert measure.provider_cell("weird") is None
 
 
 def test_provider_mixing_detection_rejects_cpu_nodes_in_gpu_cell():
-    assignment = measure.node_assignment(["DmlExecutionProvider", "CPUExecutionProvider"])
-    assert assignment["mixed"] is True
-    issues = measure.detect_provider_mixing("directml", "DmlExecutionProvider", assignment)
-    assert any("cpu fallback" in issue for issue in issues)
-    clean = measure.node_assignment(["DmlExecutionProvider"])
-    assert measure.detect_provider_mixing("directml", "DmlExecutionProvider", clean) == []
-    mismatch = measure.detect_provider_mixing("cuda", "CPUExecutionProvider", clean)
+    # 正常な GPU セッションは [GPU, CPU] の候補列になる（CPU はフォールバック先）。
+    # 「CPU が列にある」だけでは混成としない。
+    normal = measure.node_assignment(["DmlExecutionProvider", "CPUExecutionProvider"])
+    assert normal["mixed"] is False
+    assert measure.detect_provider_mixing("directml", "DmlExecutionProvider", normal) == []
+    # 実効 provider が CPU なのに GPU クラスが同居している場合は混成扱い。
+    degraded = measure.node_assignment(["CPUExecutionProvider", "DmlExecutionProvider"])
+    assert degraded["mixed"] is True
+    issues = measure.detect_provider_mixing("directml", "CPUExecutionProvider", degraded)
+    assert any("mixed execution" in issue for issue in issues)
+    # 異なる GPU クラスの同居も混成。
+    two_gpu = measure.node_assignment(["CUDAExecutionProvider", "DmlExecutionProvider"])
+    assert two_gpu["mixed"] is True
+    # 複数 GPU 種別を要求していない場合の混成検出。
+    issues = measure.detect_provider_mixing("cuda", "CUDAExecutionProvider", two_gpu)
+    assert any("unexpected gpu class" in issue for issue in issues)
+    mismatch = measure.detect_provider_mixing("cuda", "CPUExecutionProvider", normal)
     assert any("expected cuda" in issue for issue in mismatch)
+    # auto は特定 provider を要求していない（誤報しない）。
+    assert measure.detect_provider_mixing("auto", "CUDAExecutionProvider", normal) == []
 
 
 def test_directml_result_never_goes_into_the_cuda_cell():
@@ -345,6 +365,75 @@ def test_version_ownership_policy_marks_mismatch_unmeasured():
     assert any("numpy" in problem for problem in problems)
     assert any("onnxruntime" in problem for problem in problems)
     assert not any("pillow" in problem for problem in problems)
+
+
+def test_physical_cores_dedupe_per_package(monkeypatch):
+    """Linux の物理コア数は physical id ごとに 1 回だけ数える（論理 CPU 倍しない）。"""
+    block = ("processor\t: {n}\nphysical id\t: {pkg}\ncpu cores\t: 4\n\n")
+    text = "".join(block.format(n=i, pkg=0 if i < 8 else 1) for i in range(16))
+
+    real_read = Path.read_text
+
+    def fake_read(self, *args, **kwargs):
+        if str(self) == "/proc/cpuinfo":
+            return text
+        return real_read(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", fake_read)
+    monkeypatch.setattr(measure.sys, "platform", type("P", (), {"startswith": lambda self, p: p == "linux"})())
+    count, source = measure.physical_core_count()
+    assert count == 8  # 2 ソケット × 4 コア
+    assert source == "proc_cpuinfo_physical_id_x_cpu_cores"
+
+
+def test_fixture_fingerprint_detects_content_changes(tmp_path):
+    from tagger_engine.core import Image
+
+    assert Image is not None
+    first = tmp_path / "a.png"
+    Image.new("RGB", (4, 4), (1, 1, 1)).save(first)
+    before = measure.fixture_fingerprint([first], root=tmp_path)
+    assert before != measure.fixture_fingerprint([tmp_path / "b.png"], root=tmp_path)
+    Image.new("RGB", (4, 4), (2, 2, 2)).save(first)  # 同名・同サイズで内容だけ違う
+    after = measure.fixture_fingerprint([first], root=tmp_path)
+    assert after != before
+
+
+def test_compare_legacy_counts_score_and_status_differences():
+    legacy = {"results": {"a.jpg": {"tags": ["x"], "scores": {"x": 0.9}, "status": "written"}}}
+    same = {"results": {"a.jpg": {"tags": ["x"], "scores": {"x": 0.9}, "status": "written"}}}
+    assert measure.compare_legacy(legacy, same)["agreement"] == 1.0
+    # タグ集合が同じでもスコアが違えば不一致。
+    score_changed = {"results": {"a.jpg": {"tags": ["x"], "scores": {"x": 0.5},
+                                           "status": "written"}}}
+    diff = measure.compare_legacy(legacy, score_changed)
+    assert diff["agreement"] == 0.0 and diff["score_diff"] == 1
+    # 状態の差も数える。
+    status_changed = {"results": {"a.jpg": {"tags": ["x"], "scores": {"x": 0.9},
+                                            "status": "error"}}}
+    assert measure.compare_legacy(legacy, status_changed)["status_diff"] == 1
+    # 対象 0 件は未計測（1.0 にしない）。
+    assert measure.compare_legacy({}, {})["agreement"] is None
+
+
+def test_estimate_and_plan_count_fixed_cost_once():
+    from tagger_engine.bench import Condition
+
+    conditions = [Condition(), Condition(workers=4), Condition(workers=8)]
+    fixed = measure.estimate_fixed_seconds(fixture_count=10)
+    total = measure.estimate_run_seconds(conditions, fixture_count=10)
+    per_condition = sum(measure.estimate_condition_seconds(c, fixture_count=10)
+                        for c in conditions)
+    assert total == approx(fixed + per_condition)
+    plan = measure.plan_conditions(
+        conditions, budget_s=total + 1, fixed_s=fixed,
+        estimate=lambda c: measure.estimate_condition_seconds(c, fixture_count=10))
+    assert plan.fixed_s == approx(fixed)
+    assert plan.estimated_s == approx(total)
+    # ウォームアップは条件の周辺費用に入る（0 回と 2 回で差が出る）。
+    assert measure.estimate_condition_seconds(
+        Condition(warmup=2), fixture_count=10) > measure.estimate_condition_seconds(
+        Condition(warmup=0), fixture_count=10)
 
 
 # --- legacy 比較契約 --------------------------------------------------------
@@ -447,6 +536,24 @@ def test_infer_prepared_records_failure_partial_times_without_double_count():
         float(stats.get("stack_s", 0.0)) + float(stats.get("session_run_s", 0.0)), abs=1e-6)
 
 
+def test_infer_prepared_records_the_failing_stage_time():
+    """session.run が時間を食ってから失敗しても、その段の時間が残る。"""
+    import time as _time
+
+    class _SlowFailSession:
+        def run(self, output_names, input_feed):
+            _time.sleep(0.005)
+            raise RuntimeError("session exploded")
+
+    tagger = _bare_tagger()
+    tagger.session = _SlowFailSession()
+    stats: dict = {}
+    _raises(RuntimeError, lambda: tagger.infer_prepared(_prepared(), stats=stats))
+    assert stats["session_run_s"] >= 0.004
+    assert stats["inference_s"] >= 0.004
+    assert stats["infer_failed_calls"] == 1
+
+
 def test_infer_prepared_counts_padded_rows_separately():
     tagger = _bare_tagger(fixed_dim=4)
     stats: dict = {}
@@ -545,6 +652,18 @@ def test_pipeline_stats_include_coordinator_and_depth(tmp_path):
     assert stats["inference_s"] == approx(0.002)
 
 
+def test_coordinator_subset_timers_stay_within_the_wait_and_inference_states(tmp_path):
+    paths = _paths(tmp_path, ["a_0.png", "b_1.png"])
+    stats: dict = {}
+    run_tagging(_PipelineTagger(), paths, thresholds={}, max_tags={},
+                batch_setting=1, workers_setting=1, hooks=_hooks(), stats=stats)
+    assert stats["head_blocked_s"] <= stats["coordinator_wait_s"] + 1e-6
+    assert stats["budget_wait_s"] <= stats["coordinator_wait_s"] + 1e-6
+    # 後処理は独立状態ではなく inference の内数として出る。
+    assert "coordinator_postprocess_s" in stats
+    assert stats["coordinator_postprocess_s"] <= stats["coordinator_inference_s"] + 1e-6
+
+
 def test_two_stage_budget_is_used_and_fully_released(tmp_path):
     paths = _paths(tmp_path, ["a_0.png", "b_1.png"])
     tagger = _BudgetTagger(estimate=4000, pixel_budget_bytes=8000)
@@ -574,7 +693,8 @@ def test_header_probe_failure_becomes_a_load_error_item(tmp_path):
     tagger = _BudgetTagger(probe_error="OSError: broken header")
     result = run_tagging(tagger, paths, thresholds={}, max_tags={},
                          batch_setting=1, workers_setting=1, hooks=_hooks(), stats={})
-    assert [item.status for item in result.items] == ["error"]
+    # ヘッダ失敗は load エラー → 最終状態は corrupt（経路で分かれない）。
+    assert [item.status for item in result.items] == ["corrupt"]
     assert result.errors == 1
     assert tagger.prepared_from_probe == []  # デコードまで進まない
 
@@ -599,6 +719,26 @@ def test_oversize_head_blocks_small_followers_then_all_complete(tmp_path):
     assert stats["pixel_budget_oversize"] >= 1
     assert stats["pixel_budget_leaked_bytes"] == 0
     assert stats["pixel_budget_acquired"] >= 3
+
+
+def test_budget_leak_is_detected_when_a_release_path_is_missing(tmp_path, monkeypatch):
+    """安全解放の前に測るため、解放し忘れた取得分は leaked として出る。"""
+    paths = _paths(tmp_path, ["a_0.png"])
+    tagger = _BudgetTagger(estimate=1000, pixel_budget_bytes=10_000)
+    original = budget_mod.MemoryBudget.release
+
+    def skipping_release(self, nbytes):
+        # 1 回目の解放だけ落とす（pipeline 側の解除は変えずに漏れを注入）。
+        if not getattr(self, "_skipped_once", False):
+            self._skipped_once = True
+            return
+        return original(self, nbytes)
+
+    monkeypatch.setattr(budget_mod.MemoryBudget, "release", skipping_release)
+    stats: dict = {}
+    run_tagging(tagger, paths, thresholds={}, max_tags={},
+                batch_setting=1, workers_setting=1, hooks=_hooks(), stats=stats)
+    assert stats["pixel_budget_leaked_bytes"] >= 1000
 
 
 def test_stop_releases_budget_without_leak(tmp_path):
@@ -640,6 +780,40 @@ def test_partial_pipeline_interface_is_not_silently_serialized(tmp_path):
     )
     result = run_tagging(serial, [real], thresholds={}, max_tags={}, hooks=_hooks())
     assert result.written == 1
+
+
+def test_probe_and_fixture_metadata_treat_decompression_bomb_as_load_error(tmp_path):
+    """Pillow の DecompressionBombError も 1 件の load エラー（全体を落とさない）。"""
+    from tagger_engine.core import Image
+
+    assert Image is not None
+    path = tmp_path / "bomb.png"
+    Image.new("RGB", (64, 64)).save(path)
+    original = Image.MAX_IMAGE_PIXELS
+    try:
+        Image.MAX_IMAGE_PIXELS = 64  # 64x64=4096 画素が上限超えになる
+        header = budget_mod.probe_image(path)
+        assert header.error_kind == "load"
+        assert "DecompressionBombError" in (header.error or "")
+        metadata = measure.collect_fixture_metadata([path])
+        assert metadata["unreadable"] == 1
+        assert metadata["count"] == 1
+    finally:
+        Image.MAX_IMAGE_PIXELS = original
+
+
+def test_partial_pipeline_signature_is_rejected_explicitly(tmp_path):
+    """stats を受けない infer_prepared など、シグネチャだけ不完全なら明示失敗。"""
+
+    class _BadSignature(_PipelineTagger):
+        def infer_prepared(self, items, thresholds=None, max_tags=None):
+            return [tagger_engine.TagResult(tags=[]) for _ in items]
+
+    paths = _paths(tmp_path, ["a_0.png"])
+    error = _raises(TypeError, lambda: run_tagging(
+        _BadSignature(), paths, thresholds={}, max_tags={}, hooks=_hooks()))
+    assert "refusing to fall back" in str(error)
+    assert "stats" in str(error)
 
 
 # --- バジェット単体 ---------------------------------------------------------
