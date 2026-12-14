@@ -440,19 +440,25 @@ python -m tagger_engine.bench plan --conditions conditions.json --budget-min 30
 
 Fixed definitions:
 
-- **Agreement**: the bench writes no txt, so agreement is defined on the
-  serialized `TagResult` (per-file tag set plus rounded scores). The GUI owns
+- **Agreement**: the bench writes no txt, so a file agrees only when its tag
+  **set** (order-insensitive) and its rounded scores are both identical; a score
+  difference counts as a mismatch, and status differences are counted
+  separately. Zero comparable files mean *unmeasured*, not 1.0. The GUI owns
   legacy result generation (`generated_by` in the payload); the engine bench
-  only reads it (`--legacy`) and can emit the same schema for comparison.
-  `concurrent` / `score` modes stay on the GUI side, and DirectML conditions are
-  excluded from `concurrent` comparisons.
-- **Coordinator time** is exclusive: `coordinator_<state>_s` for
-  eligibility / inference / postprocess / write / wait / ask / other / teardown,
-  plus `coordinator_total_s`. `head_blocked_s` and `budget_wait_s` are *subsets*
-  of the wait time (recorded once, never added to the total). If a run is
-  dominated by `other` (> 10 %) or the states do not close to the wall clock,
-  the run is reported as unmeasured (`coordinator_unmeasured`) instead of
-  publishing partial values.
+  reads it (`--legacy`) and compares it in the same run, failing the run when
+  the comparison does not hold. `concurrent` / `score` modes stay on the GUI
+  side, and DirectML conditions are excluded from `concurrent` comparisons.
+- **Coordinator time** is exclusive: `coordinator_<state>_s` for eligibility /
+  inference / write / wait / ask / other / teardown, plus `coordinator_total_s`.
+  Post-processing happens inside the inference call on the coordinator, so it is
+  not a separate state: `coordinator_postprocess_s` is recorded as a **subset of
+  `coordinator_inference_s`** (from the core's `postprocess_s`).
+  `head_blocked_s` and `budget_wait_s` are subsets of the wait time, measured
+  over the wait window itself (never before it, never including inference or
+  writes), and they are never added to the total. If a run is dominated by
+  `other` (> 10 %) or the states do not close to the wall clock, the run is
+  reported as unmeasured (`coordinator_unmeasured`) instead of publishing
+  partial values.
 - **Histograms**: `batch_hist` = `{"ok": {"4": n}, "failed": {...}}` and
   `shape_hist` = `{"real": {"Bx3xHxW": n}, "padded": {...}}` (padded rows are
   counted separately from real rows). `infer_calls` counts attempts including
@@ -461,13 +467,19 @@ Fixed definitions:
   (`stack_*`, `session_run_*`, `activate_*`, `select_*` with `_s` / `_n` /
   `_avg_s` / `_max_s`). `inference_s` = stack + session.run and
   `postprocess_s` = activate + select; the coordinator does not add them again
-  (no double counting).
+  (no double counting). Each stage is timed with `try/finally`, so the time a
+  stage spent before failing is kept too (a slow `session.run` that raises still
+  shows up in `session_run_s`).
 - **Environment metadata** records OS / Python / NumPy / Pillow / ORT / logical
   CPUs / affinity / RAM / GPU identification, plus `physical_cpu` with the
   method that produced it. Physical cores are never derived from half the
   logical CPUs: when the OS API is unavailable the value is `null` and the
   source says `unavailable`. Session creation and warm-up are separate,
-  out-of-interval keys.
+  out-of-interval keys and are **measured** by the bench (`session_create_s`
+  around tagger construction, `warmup_s` around the warm-up loop);
+  `environment.providers` holds the session's provider list and the payload also
+  records the model-config and tag-CSV fingerprints, so a tag-CSV change cannot
+  be resumed over.
 - **Fixture metadata** records format counts, pixel median / p90 / max, alpha
   and EXIF-rotation counts; augmented fixtures are split out and the run is
   marked unmeasured when the augmentation ratio exceeds 25 %.
@@ -481,26 +493,43 @@ Fixed definitions:
   mixes condition groups cannot be resumed.
 - **Version ownership** covers NumPy, Pillow and ONNX Runtime: the versions must
   match the legacy run exactly, and a mismatch marks the comparison *unmeasured*
-  (the gate is never lowered). Each payload records all three.
+  (the gate is never lowered). If either side carries no version information at
+  all, the comparison is *unverifiable* and therefore also unmeasured — a
+  missing `environment` block is not treated as a match. The bench writes the
+  versions into the legacy JSON it emits for this reason.
 - **Provider runs use separate process environments**: the caller selects the
   extra / venv / runtime components *before* starting the process, so one
   process never switches providers at run time. Conditions of different
   providers therefore run in separate processes with their own legacy result
   (`grouping` keeps them apart, so a split cannot mix them), and the legacy
   baseline is re-taken per provider environment.
-- **Provider identity is three-valued** (`cuda` / `directml` / `cpu`). A session
-  that mixes a GPU provider with CPU nodes (`node_assignment`) is not written
-  into any cell, and DirectML results are stored under their own cell — they are
-  never written back into the CUDA/GPU cell. Freezing a cell keeps the existing
-  rule: unstable self-agreement (< 0.95) or a legacy ratio below the threshold
-  means *unmeasured*, not a lowered gate.
-- **Time budget**: the estimate includes child startup, session creation,
-  warm-up, iterations and the legacy pass. The reduction order is fixed:
-  iterations first (each condition drops to 1), then optional conditions are
-  dropped. Dropped conditions are recorded as unmeasured; if the mandatory cells
+- **Provider identity is three-valued** (`cuda` / `directml` / `cpu`); a value
+  that cannot be interpreted is *unknown* and gets no cell (it is never counted
+  as CPU). `session.get_providers()` is the EP list, not a node assignment, and
+  the CUDA / DirectML candidate chains legitimately read `[GPU, CPU]`, so a CPU
+  entry alone is **not** mixing. A run is treated as mixed (no cell) only when
+  the effective provider is CPU while a GPU class is also listed, when two
+  different GPU classes are listed, or when the tagger's `effective_provider`
+  disagrees with the session's first provider. `--provider auto` is not a
+  provider request, so it is not reported as a mismatch. DirectML results are
+  stored under their own cell — never written back into the CUDA/GPU cell.
+  Freezing a cell keeps the existing rule: unstable self-agreement (< 0.95) or a
+  legacy ratio below the threshold means *unmeasured*, not a lowered gate.
+- **Time budget**: the estimate counts the fixed cost (child startup, session
+  creation, legacy pass, score comparison) **once per run** and adds a marginal
+  cost per condition (iterations included, warm-up per condition). The reduction
+  order is fixed: iterations first (each condition drops to 1), then optional
+  conditions are dropped. Dropped conditions are recorded as unmeasured; if the mandatory cells
   alone exceed the budget the plan reports `within_budget: false` instead of
   silently dropping them. The budget applies to **one run** — the total of a
   split execution is recorded separately and is not compared against it.
+- **Run success**: `run` exits non-zero (and `ok` is false) when the provider
+  check reports issues, no cell could be assigned, nothing was written, any item
+  errored, or the `--legacy` comparison does not hold (contract problems,
+  unmeasured agreement, agreement below the gate, or unverifiable versions).
+  `compare` follows the same rule. A successful `run` also records the effective
+  batch / workers so the requested and effective conditions can be compared
+  later, plus per-iteration stats.
 - **Install provenance**: the payload records the commit, whether the working
   tree is dirty and whether the install is editable, so M1/M2 runs can be tied
   to fixed tags. Peak memory is read from `VmHWM` where available and the

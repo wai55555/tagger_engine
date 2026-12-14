@@ -6,6 +6,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- The engine bench now applies the condition it records: `--onnx-threads` is
+  passed to tagger construction and to the batch API (it was only fingerprinted),
+  so different thread counts are different measurements.
+- Provider identity is three-valued and unknown values get no cell instead of
+  being counted as CPU. A normal `[GPU, CPU]` episode chain is no longer treated
+  as mixed execution (that hid every GPU measurement), while an effective CPU
+  with a GPU listed, two GPU classes, or a disagreement between the tagger's
+  effective provider and the session's first provider still are. `--provider
+  auto` no longer reports a false mismatch.
+- Header probing and fixture metadata treat Pillow's `DecompressionBombError`
+  as a single `load` error (it is not an `OSError`), so one oversized image does
+  not abort the batch; header failures are classified as `corrupt` like other
+  load errors.
+- The coordinator subset timers are measured over the wait window (`head_blocked`
+  is no longer recorded before the wait starts, `budget_wait` stays inside the
+  wait), post-processing is reported as a subset of the inference state instead
+  of a state that is always zero, partial-flush inference is counted as
+  inference, and a stage that fails keeps the time it spent.
+- Pixel-budget leaks are measured before the teardown safety release, so a
+  missing release path shows up as `pixel_budget_leaked_bytes` instead of always
+  reading 0.
+- The pipeline entry check validates the signatures too (`infer_prepared` must
+  accept `stats`), so a partially compatible tagger fails loudly instead of
+  silently taking the serial path.
+- Legacy comparison fails closed: score differences are counted even when the
+  tag set matches, status differences are recorded, zero comparable files means
+  unmeasured, a missing environment block makes the versions unverifiable, and
+  `compare` / `run --legacy` exit non-zero unless the contract holds and the
+  agreement meets the gate. `run --legacy` now actually performs the comparison.
+- Fixture fingerprints include file content (so a replaced file or a moved
+  fixture is detected), results are keyed by relative path (same-named files in
+  different directories no longer overwrite each other), and Linux physical cores
+  are counted per package instead of per logical CPU block.
+- The bench records the real `session_create_s`, the session provider list and
+  the tag-CSV fingerprint, counts the fixed time-budget cost once per run, and
+  records the effective batch / workers plus per-iteration stats in the payload.
+  `generated_by` now names the module that actually writes the payload.
+
 ### Added
 
 - S0 measurement infrastructure: `tagger_engine/measure.py` fixes the definitions
