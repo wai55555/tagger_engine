@@ -1043,8 +1043,14 @@ class _TaggingPipeline:
                     force = idx in self.answered_single
                     if self._stopped() and not force:
                         raise _PipelineStop()
+                    # 再投入（ASK 回答済み等）も同じ門を通す: ヘッダ確認と
+                    # バジェット取得を飛ばして投入しない。
+                    gate = self._prepare_gate(idx)
+                    if gate == "budget_wait":
+                        break
                     self.pending_submit.popleft()
-                    self._submit(idx)
+                    if gate == "ok":
+                        self._submit(idx)
                     continue
                 if self.ask_pending is not None:
                     break

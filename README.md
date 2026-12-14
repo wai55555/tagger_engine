@@ -486,9 +486,12 @@ Fixed definitions:
   rule: unstable self-agreement (< 0.95) or a legacy ratio below the threshold
   means *unmeasured*, not a lowered gate.
 - **Time budget**: the estimate includes child startup, session creation,
-  warm-up, iterations and the legacy pass. Dropped conditions are recorded as
-  unmeasured; if the mandatory cells alone exceed the budget the plan reports
-  `within_budget: false` instead of silently dropping them.
+  warm-up, iterations and the legacy pass. The reduction order is fixed:
+  iterations first (each condition drops to 1), then optional conditions are
+  dropped. Dropped conditions are recorded as unmeasured; if the mandatory cells
+  alone exceed the budget the plan reports `within_budget: false` instead of
+  silently dropping them. The budget applies to **one run** — the total of a
+  split execution is recorded separately and is not compared against it.
 - **Install provenance**: the payload records the commit, whether the working
   tree is dirty and whether the install is editable, so M1/M2 runs can be tied
   to fixed tags. Peak memory is read from `VmHWM` where available and the
@@ -499,8 +502,12 @@ Pixel budget (S2, provisional): the engine now has a two-stage entry
 dimensions/format/mode/EXIF and closes the handle (no FD is held); the decode
 step re-opens the file and verifies size + mtime before using it. The
 coordinator owns the budget and acquires it in submission order before a decode
-is submitted, releasing it when the decode finishes (including error, stop and
-cancel paths). A single item larger than the whole budget runs alone. The cap is
+is submitted (both the first submission and re-submissions such as ASK-answered
+items pass the same gate), releasing it when the decode finishes (including
+error, stop and cancel paths). Order is strict FIFO: small followers may not
+overtake a large head, so a large head blocks the queue until it releases (the
+ASK look-ahead window is unchanged by the budget). A single item larger than the
+whole budget runs alone. The cap is
 configured on the tagger (`tagger.pixel_budget_bytes`) or via
 `TAGGER_ENGINE_PIXEL_BUDGET_MB`; the default is 1 GiB. Header failures become
 `load` errors and keep only stringified error text (no exception object or
@@ -509,9 +516,16 @@ an image above `Image.MAX_IMAGE_PIXELS` raises `DecompressionBombError` at decod
 time and is reported as a `load` error, not as an oversized budget item. Tests
 for the budget use small synthetic images plus explicit estimates; a header-only
 giant does not reproduce real decode cost, so full-scale budget tests use
-synthetic pixel data with the estimate injected. A tagger that has a callable `prepare_one` but lacks the
-rest of the pipeline interface is rejected instead of being silently serialized
-(`prepare_one = None` remains an explicit opt-out).
+synthetic pixel data with the estimate injected. A tagger that has a callable
+`prepare_one` but lacks the rest of the pipeline interface is rejected instead of
+being silently serialized (`prepare_one = None` remains an explicit opt-out).
+
+Where the budget does **not** apply: the serial fallback (`infer_batch` for
+taggers without the pipeline interface) and single-image inference
+(`tag_image_file`) do not take the coordinator-owned budget, because neither
+goes through the batched submission path; they keep their previous memory
+behaviour. The gated path is the batched pipeline (`run_tagging` /
+`collect_tag_results`) with a two-stage tagger.
 
 ## License
 
