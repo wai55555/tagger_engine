@@ -6,6 +6,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Runtime preparation now restores every replaced `capi/` file (core,
+  `onnxruntime_pybind11_state.pyd`, `onnxruntime_providers_shared.dll`) from
+  its version-stamped backup, accumulates per-file problems instead of stopping
+  at the first one, and treats provider DLLs that were merely added as
+  "no backup needed" so a second prepare no longer fails.
+- Deferred uninstall cleanup never deletes the core or the Python binding when
+  no usable backup exists; it keeps them, records the leftover provenance and
+  reports a degraded reason.
+- A DirectML `gpu_runtime/` manifest is only ready when
+  `onnxruntime.dll`, `onnxruntime_pybind11_state.pyd`,
+  `onnxruntime_providers_shared.dll` and `DirectML.dll` are all declared and
+  present.
+- `resolve_providers()` clears the fallback reason on entry, so `device="cpu"`
+  and an `auto` call without onnxruntime no longer report a stale reason.
+
 ### Changed
 
 - The README usage example and its note now state exactly what empty

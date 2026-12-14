@@ -51,6 +51,12 @@ def log_dbg(message, *args, **kwargs) -> None:
 # 初めて必要になったときに遅延ロードする（失敗は覚えて再試行しない）。
 _ort_cache = None
 _ort_load_attempted = False
+# 欠けると onnxruntime を import できなくなる capi ファイル。使える .bak が
+# 無いまま消してはいけない（後始末の保留を含む）。
+_REQUIRED_CAPI_FILES = frozenset({
+    "onnxruntime.dll",
+    "onnxruntime_pybind11_state.pyd",
+})
 
 
 def _load_ort():
@@ -478,6 +484,20 @@ def _core_entry_ok(root: Path, entry: dict) -> bool:
         return False
 
 
+def _has_required_kind_files(files: list[dict], kind: str | None) -> bool:
+    """kind の必須 capi ファイルが manifest に揃っているか。
+
+    DirectML はコア差し替えで onnxruntime.dll を入れ替えるため、Python
+    バインディング（.pyd）と共有 DLL が無いと import できない。欠けた
+    manifest は「未整備」として扱い、差し替えを始めない。
+    """
+    if kind != "directml":
+        return True
+    names = {entry.get("name") for entry in files}
+    return {"onnxruntime.dll", "onnxruntime_pybind11_state.pyd",
+            "onnxruntime_providers_shared.dll", "DirectML.dll"} <= names
+
+
 def _read_ready_files(base_dir: Path | None = None, *, ort_module: Any = _ORT_DEFAULT,
                       kind: str | None = None) -> list[dict] | None:
     """gpu_runtime/ が「使える状態」か検証し、揃っているなら files のリストを返す。
@@ -543,7 +563,7 @@ def _read_ready_files(base_dir: Path | None = None, *, ort_module: Any = _ORT_DE
             if isinstance(_sha, str) and _sha:
                 _norm["sha256"] = _sha
             normalized.append(_norm)
-        return normalized
+        return normalized if _has_required_kind_files(normalized, kind) else None
     files = data.get("files")
     if isinstance(files, list) and files:
         manifest_kind = data.get("kind") or "cuda"
@@ -574,7 +594,7 @@ def _read_ready_files(base_dir: Path | None = None, *, ort_module: Any = _ORT_DE
             if isinstance(_sha, str) and _sha:
                 _norm["sha256"] = _sha
             normalized.append(_norm)
-        return normalized
+        return normalized if _has_required_kind_files(normalized, kind) else None
 
     if kind is not None and kind != "cuda":
         return None
@@ -827,6 +847,8 @@ def resolve_providers(
     （高性能アダプタ → device_id 0 → CPU）を返し、``make_session`` が順に試す。
     CUDA / CPU 経路は provider 名の列のまま。
     """
+    # 直前の呼び出しの理由を持ち越さない（cpu・候補なしの早期 CPU でも残らない）。
+    _clear_fallback_reason()
     device = _normalize_device(prefer)
     if device == "cpu":
         return list(CPU_ONLY)
@@ -1067,10 +1089,11 @@ def _finish_pending_uninstall(base_dir: Path | None) -> bool:
                 _drop_backup(backup)  # stampだけ残るので消す（backup本体は移動済み）
                 continue
             ours = _same_file(dst, root / name) or _is_known_component_copy(root, dst, name)
-            if name == "onnxruntime.dll" and (backup.is_file() or ours):
-                # コアDLL: 使える .bak が無い状態で消すと復元先が無く import 不能になる。
-                # 我々の差し替えコアなら残置して後始末だけ完了させ（degraded）、
-                # 他者のファイルなら古い .bak 残骸だけ捨てる。
+            if name in _REQUIRED_CAPI_FILES and (backup.is_file() or ours):
+                # コアDLLとPythonバインディング: 使える .bak が無い状態で消すと
+                # 復元先が無く import 不能になる。我々の差し替えファイルなら残置して
+                # 後始末だけ完了させ（degraded）、他者のファイルなら古い .bak
+                # 残骸だけ捨てる。
                 _drop_backup(backup)
                 if ours:
                     _record_leftover_core(dst)
@@ -1112,48 +1135,83 @@ def _finish_pending_uninstall(base_dir: Path | None) -> bool:
     return True
 
 
-def _restore_original_core(base_dir: Path | None) -> str | None:
-    """DirectMLコアが capi/ に残っていれば原本（.bak）へ戻す。失敗理由か None。
+def _is_added_capi_component(name: str) -> bool:
+    """capi/ へ追加されただけのファイル（戻す原本が無い）か。
 
-    「我々の差し替えコアが残っている」判定は、root側コピーとの一致か
-    manifest登録shaとの一致で行う。判定対象なら、.bak が無い／古い／
-    dstが欠けている／dstが旧コピーに入れ替わっている場合も無言で成功にせず、
-    理由を返す（呼び出し側が記録してGUIに出す）。判定外（他者のコア・
-    通常の原本）には触らず None を返す。
+    provider DLL は gpu_runtime/ から capi/ へ複製される追加物で、インストール
+    済み onnxruntime のファイルを置き換えたものではない。コア／共有 DLL／
+    バインディングだけが「戻すべき原本」を持つ。
+    """
+    lower = name.lower()
+    return (lower.startswith("onnxruntime_providers_")
+            and lower != "onnxruntime_providers_shared.dll")
+
+
+def _restore_original_core(base_dir: Path | None) -> str | None:
+    """差し替えた capi ファイルを、版スタンプ付き .bak から全て戻す。
+
+    対象は gpu_runtime/ にある DLL/PYD と、差し替えで作られた capi/*.bak。
+    追加されただけのファイル（CUDA の provider DLL 等）は原本を持たないため、
+    差し替えたコア・共有 DLL・バインディングの復元を妨げない。問題は集約して
+    返す（1ファイルの失敗で残りが差し替えられたままにならないようにする）。
     """
     capi = capi_dir(_ORT_DEFAULT)
     if capi is None:
         return "cannot locate onnxruntime capi/ to restore the original core"
     root = gpu_runtime_dir(base_dir)
-    dst = capi / "onnxruntime.dll"
-    backup = dst.with_name(dst.name + ".bak")
-    try:
-        dst_exists = dst.is_file()
-        backup_exists = backup.is_file()
-    except OSError as exc:
-        return f"cannot inspect the onnxruntime core files ({exc!r})"
-    ours = bool(dst_exists and (_same_file(dst, root / "onnxruntime.dll")
-                                or _is_known_component_copy(root, dst, "onnxruntime.dll")
-                                or _is_leftover_core_copy(dst)))
-    if not backup_exists:
-        if ours:
-            return ("a swapped onnxruntime core is in place but no backup exists to "
-                    "restore the original from; reinstall onnxruntime to repair")
-        return None
-    if dst_exists and not ours:
-        return None  # 誰か別のコア（再インストール済みの原本など）。触らない。
-    if _ort_loaded():
-        return "directml core restore deferred: onnxruntime already loaded"
-    if not _backup_usable(backup):
-        return ("directml core backup is stale or unstamped; "
-                "leaving the current core as-is (reinstall onnxruntime to repair)")
-    try:
-        os.replace(backup, dst)
-        _drop_backup(backup)
-        _drop_leftover_record(dst)
-    except OSError as exc:
-        return f"could not restore the original onnxruntime core ({exc!r})"
-    log_dbg("prepare_runtime: restored the original onnxruntime core from backup")
+    names: set[str] = set()
+    for path in root.glob("*"):
+        if path.suffix.lower() in (".dll", ".pyd"):
+            names.add(path.name)
+    names.add("onnxruntime.dll")
+    if not _ort_loaded():
+        try:
+            names.update(p.name[:-4] for p in capi.glob("*.bak"))
+        except OSError:
+            pass
+    problems: list[str] = []
+    restored = False
+    for name in sorted(names):
+        dst = capi / name
+        backup = dst.with_name(dst.name + ".bak")
+        try:
+            dst_exists = dst.is_file()
+            backup_exists = backup.is_file()
+        except OSError as exc:
+            problems.append(f"cannot inspect {name} ({exc!r})")
+            continue
+        if not dst_exists and not backup_exists:
+            continue
+        ours = bool(dst_exists and (_same_file(dst, root / name)
+                                    or _is_known_component_copy(root, dst, name)
+                                    or _is_leftover_core_copy(dst)))
+        if not backup_exists:
+            if ours and not _is_added_capi_component(name):
+                problems.append(
+                    f"a swapped onnxruntime file {name} is in place but no backup "
+                    "exists to restore the original from; reinstall onnxruntime to repair")
+            continue
+        if dst_exists and not ours:
+            continue
+        if _ort_loaded():
+            problems.append("directml core restore deferred: onnxruntime already loaded")
+            break
+        if not _backup_usable(backup):
+            problems.append(
+                f"backup for {name} is stale or unstamped; leaving it in place "
+                "(reinstall onnxruntime to repair)")
+            continue
+        try:
+            os.replace(backup, dst)
+            _drop_backup(backup)
+            _drop_leftover_record(dst)
+            restored = True
+        except OSError as exc:
+            problems.append(f"could not restore {name} ({exc!r})")
+    if problems:
+        return "; ".join(problems)
+    if restored:
+        log_dbg("prepare_runtime: restored the original onnxruntime files from backup")
     return None
 
 

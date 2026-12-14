@@ -312,17 +312,15 @@ CHANGELOG entry.
   everything else — including a failed enumeration or an empty list — selects
   DirectML. The detected route is tried first, then the other GPU route, then
   CPU. If no route is eligible, neither the probe nor the enumeration runs and
-  CPU is returned; that path neither records nor clears a reason, so
-  `last_runtime_fallback_reason()` keeps whatever value it had (usually `None`
-  in a fresh process).
+  CPU is returned; the slot was already cleared on entry, so
+  `last_runtime_fallback_reason()` reports no reason for that path.
 - An explicit `cuda` / `directml` request is tried without the readiness gate
   when the provider is offered; when it is not offered, a reason is recorded
   and CPU is returned.
-- Two early CPU exits do not touch the reason slot at all: `device="cpu"`
-  returns CPU immediately, and `auto` with onnxruntime missing returns CPU
-  after recording a reason only for an explicit `cuda` / `directml` request.
-  In both cases `last_runtime_fallback_reason()` keeps its previous value
-  (usually `None`).
+- `resolve_providers()` clears the reason slot on entry, so an early CPU
+  return (`device="cpu"`, or `auto` with onnxruntime missing) reports no
+  reason instead of a stale one; an explicit `cuda` / `directml` request with
+  onnxruntime missing records why it fell back.
 - Fallback stops at the session. `make_session` retries on CPU when the session
   creation fails, but it does **not** try the other GPU route: `auto`'s
   "other GPU route" choice happens in `resolve_providers` before the session
