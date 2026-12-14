@@ -3,7 +3,6 @@ import json
 import os
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -323,6 +322,31 @@ def test_directml_option_override_failure_is_rolled_back():
     assert options.intra_op_num_threads == 4
 
 
+def test_directml_restores_property_backed_duck_attributes():
+    """property が値を保持する duck でも、補正した値を元へ戻す。"""
+
+    class _PropertyDuck:
+        def __init__(self):
+            self.enable_mem_pattern = True
+            self._mode = "ORT_PARALLEL"
+            self.intra_op_num_threads = 4
+
+        @property
+        def execution_mode(self):
+            return self._mode
+
+        @execution_mode.setter
+        def execution_mode(self, value):
+            self._mode = value
+
+    options = _PropertyDuck()
+    ort = _FakeAdapterOrt(["dml"])
+    prov.make_session(Path("x.onnx"), sess_options=options, prefer="directml", ort_module=ort)
+    assert options.execution_mode == "ORT_PARALLEL"
+    assert options.enable_mem_pattern is True
+    assert options.intra_op_num_threads == 4
+
+
 def test_directml_restores_class_level_duck_attributes():
     """クラス属性としてだけ存在する duck でも、追加したインスタンス属性を残さない。"""
 
@@ -435,20 +459,24 @@ def test_gpu_runtime_ready_ignores_unknown_kinds(tmp_path, monkeypatch):
     _kinds_only_manifest(root, ["bogus"])
     assert prov.gpu_runtime_ready(tmp_path) is False
     # 未知 kind が完成していても、既知種別が揃えば ready（辞書順に依らない）。
-    for order in (["bogus", "directml"], ["directml", "bogus"]):
-        root = Path(tempfile.mkdtemp()) / "gpu_runtime"
+    for index, order in enumerate((["bogus", "directml"], ["directml", "bogus"])):
+        base = tmp_path / f"order{index}"
+        base.mkdir()
+        root = base / "gpu_runtime"
         root.mkdir()
         _kinds_only_manifest(root, order)
-        assert prov.gpu_runtime_ready(root.parent) is True, order
+        assert prov.gpu_runtime_ready(base) is True, order
     # 既知種別が不完全なら、未知 kind が完成していても ready でない。
-    root = Path(tempfile.mkdtemp()) / "gpu_runtime"
+    base = tmp_path / "broken"
+    base.mkdir()
+    root = base / "gpu_runtime"
     root.mkdir()
     _kinds_only_manifest(root, ["bogus"], complete=True)
     payload = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
     payload["kinds"]["directml"] = {"ort_version": "1.23.0",
                                     "files": [{"name": "onnxruntime.dll", "location": "capi"}]}
     (root / "manifest.json").write_text(json.dumps(payload), encoding="utf-8")
-    assert prov.gpu_runtime_ready(root.parent) is False
+    assert prov.gpu_runtime_ready(base) is False
 
 
 def test_kinds_only_directml_manifest_routes_prepare_and_preload_to_directml(tmp_path, monkeypatch):
@@ -1080,6 +1108,34 @@ def test_restore_validates_every_target_before_replacing_any(tmp_path, monkeypat
     assert (capi / "onnxruntime.dll").read_bytes() == b"dml-core"
 
 
+def test_replace_failure_reaches_the_public_prepare_reason(tmp_path, monkeypatch):
+    """置換途中の失敗が prepare_runtime → prepare_failure_reason の条件文に載る。"""
+    _two_kind_manifest(tmp_path)
+    capi = _fake_capi_env(tmp_path, monkeypatch)
+    # root コピーと一致させて「我々の差し替え」と証明できる状態にする。
+    (capi / "onnxruntime.dll").write_bytes(b"dml-core")
+    (capi / "onnxruntime_pybind11_state.pyd").write_bytes(b"dml-pyd")
+    for name in ("onnxruntime.dll", "onnxruntime_pybind11_state.pyd"):
+        (capi / f"{name}.bak").write_bytes(b"orig")
+        (capi / f"{name}.bak.version").write_text("1.23.0", encoding="utf-8")
+    original_replace = prov.os.replace
+    calls = {"n": 0}
+
+    def flaky_replace(src, dst):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise OSError("simulated replace failure")
+        return original_replace(src, dst)
+
+    monkeypatch.setattr(prov.os, "replace", flaky_replace)
+    assert prov.prepare_runtime(tmp_path, device="cpu") is False
+    reason = prov.prepare_failure_reason() or ""
+    assert "restore path" in reason and "persistent I/O failure" in reason
+    # 1 件目は戻り、失敗した分は .bak ごと残る（次回の復元経路で再試行できる）。
+    assert (capi / "onnxruntime.dll").read_bytes() == b"orig"
+    assert (capi / "onnxruntime_pybind11_state.pyd.bak").read_bytes() == b"orig"
+
+
 def test_restore_sees_leftover_records_outside_the_required_set(tmp_path, monkeypatch):
     """manifest も root コピーも消えた後でも、積み残し記録は復元対象として見える。
 
@@ -1099,6 +1155,99 @@ def test_restore_sees_leftover_records_outside_the_required_set(tmp_path, monkey
     assert prov.prepare_runtime(tmp_path, device="cpu") is False
     assert "cudnn64_9.dll" in (prov.prepare_failure_reason() or "")
     assert "no backup" in (prov.prepare_failure_reason() or "")
+
+
+def _two_complete_kinds(base: Path, top: str, order: list[str]) -> Path:
+    """両種別が完成した kinds manifest（top-level kind と kinds 順を別々に指定）。"""
+    root = base / "gpu_runtime"
+    root.mkdir(parents=True, exist_ok=True)
+    for name in ("onnxruntime.dll", "onnxruntime_pybind11_state.pyd",
+                 "onnxruntime_providers_shared.dll", "DirectML.dll",
+                 "onnxruntime_providers_cuda.dll"):
+        (root / name).write_bytes(b"dml-core" if name == "onnxruntime.dll" else b"x")
+    dml_files = [{"name": "onnxruntime.dll", "location": "capi"},
+                 {"name": "onnxruntime_pybind11_state.pyd", "location": "capi"},
+                 {"name": "onnxruntime_providers_shared.dll", "location": "capi"},
+                 {"name": "DirectML.dll", "location": "gpu_runtime"}]
+    cuda_files = [{"name": "onnxruntime_providers_cuda.dll", "location": "capi"}]
+    entries = {"directml": {"ort_version": "1.23.0", "files": dml_files},
+               "cuda": {"ort_version": "1.23.0", "files": cuda_files}}
+    payload = {"schema": 1, "kind": top,
+               "kinds": {name: entries[name] for name in order}}
+    (root / "manifest.json").write_text(json.dumps(payload), encoding="utf-8")
+    return root
+
+
+def test_ready_and_manifest_kind_agree_when_kinds_order_disagrees_with_top(tmp_path, monkeypatch):
+    """両種別完成＋top-level kind と kinds 順が不一致でも、採用種別が食い違わない。"""
+    monkeypatch.setattr(prov, "_installed_ort_version", lambda *a, **k: "1.23.0")
+    for top, order in (("cuda", ["directml", "cuda"]), ("directml", ["cuda", "directml"])):
+        base = tmp_path / f"{top}-{order[0]}"
+        base.mkdir()
+        _two_complete_kinds(base, top, order)
+        ready = prov._read_ready_files(base)
+        assert ready is not None
+        assert prov._manifest_kind(base) == top
+        chosen = {entry["name"] for entry in ready}
+        if top == "directml":
+            assert "DirectML.dll" in chosen  # DirectML 経路のファイル群
+        else:
+            assert "DirectML.dll" not in chosen  # CUDA 経路のファイル群
+
+
+def test_preload_uses_the_same_kind_as_the_ready_decision(tmp_path, monkeypatch):
+    """top=cuda・kinds 先頭 directml でも、preload は CUDA（ミラー後に CUDA preload）。"""
+    monkeypatch.setattr(prov, "_installed_ort_version", lambda *a, **k: "1.23.0")
+    base = tmp_path / "case"
+    base.mkdir()
+    _two_complete_kinds(base, "cuda", ["directml", "cuda"])
+    capi = _fake_capi_env(base, monkeypatch)
+    calls: list[dict] = []
+
+    class _FakeOrt:
+        __version__ = "1.23.0"
+
+        def preload_dlls(self, **kwargs):
+            calls.append(dict(kwargs))
+
+    assert prov.preload_gpu_dlls(base, ort_module=_FakeOrt()) is True
+    assert calls and calls[0].get("cuda") is True
+    # DirectML のコアには差し替わっていない（CUDA 経路を選んだ）。
+    assert (capi / "onnxruntime.dll").read_bytes() == b"orig-core"
+
+
+def test_residue_with_a_missing_target_does_not_block_verified_restores(tmp_path, monkeypatch):
+    """基準集合外の .bak は dst 欠落・無スタンプでも復元を止めない（痕跡だけ残す）。"""
+    _two_kind_manifest(tmp_path)
+    capi = _fake_capi_env(tmp_path, monkeypatch)
+    (capi / "onnxruntime.dll").write_bytes(b"dml-core")
+    (capi / "onnxruntime.dll.bak").write_bytes(b"orig-core")
+    (capi / "onnxruntime.dll.bak.version").write_text("1.23.0", encoding="utf-8")
+    # 無関係ファイルの .bak だけが残っている（dst 無し・スタンプ無し）。
+    (capi / "foo.dll.bak").write_bytes(b"unknown")
+
+    assert prov.prepare_runtime(tmp_path, device="cpu") is True
+    assert prov.prepare_failure_reason() is None
+    assert (capi / "onnxruntime.dll").read_bytes() == b"orig-core"  # 検証済み復元は実行
+    assert (capi / "foo.dll.bak").is_file()  # 残骸は消さない
+    notes = prov.runtime_residue_notes()
+    assert any("foo.dll" in note for note in notes)
+
+
+def test_residue_notes_are_refreshed_per_prepare_call(tmp_path, monkeypatch):
+    """復元を通らない起動（DirectML ready）では古い痕跡を残さない。"""
+    monkeypatch.setattr(prov, "_installed_ort_version", lambda *a, **k: "1.23.0")
+    capi = _fake_capi_env(tmp_path, monkeypatch)
+    (capi / "foo.dll.bak").write_bytes(b"unknown")
+    prov.prepare_runtime(tmp_path, device="cpu")
+    assert prov.runtime_residue_notes()  # 1 回目は痕跡がある
+
+    base = tmp_path / "second"
+    base.mkdir()
+    _two_complete_kinds(base, "directml", ["directml"])
+    _fake_capi_env(base, monkeypatch)
+    assert prov.prepare_runtime(base, device="directml") is True
+    assert prov.runtime_residue_notes() == []  # 今回の prepare では痕跡なし
 
 
 def test_restore_reports_residue_backups_without_blocking_verified_restores(tmp_path, monkeypatch):
@@ -1176,7 +1325,7 @@ def test_restore_reports_and_retries_after_a_replace_failure(tmp_path, monkeypat
     reason = prov._restore_original_core(tmp_path)
     monkeypatch.setattr(prov.os, "replace", original_replace)
     assert reason is not None
-    assert "retried on the next launch" in reason
+    assert "retried on a later launch that reaches the restore path" in reason
 
     # 1件目は戻り、失敗した分は .bak ごと残っている（次回で完了できる）。
     assert (capi / "onnxruntime.dll").read_bytes() == b"orig-core"
