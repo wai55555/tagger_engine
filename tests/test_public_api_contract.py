@@ -113,7 +113,7 @@ UNGUARANTEED_BUT_IMPORTABLE = frozenset({
     "resampling_filter",
 })
 
-EXPECTED_ALL = LAYER_A | LAYER_B | UNGUARANTEED_BUT_IMPORTABLE
+EXPECTED_ALL = LAYER_A | LAYER_B
 
 # tagger_identity() が返す dict のキー集合（README の層A で宣言）。
 IDENTITY_KEYS = frozenset({
@@ -201,7 +201,9 @@ def _tagger_member_exists(name: str) -> bool:
 def test_all_matches_the_declared_name_set():
     assert set(tagger_engine.__all__) == EXPECTED_ALL
     # 重複が混じると集合比較が通ってしまうため、並びの長さでも固定する。
-    assert len(tagger_engine.__all__) == len(EXPECTED_ALL) == 54
+    assert len(tagger_engine.__all__) == len(EXPECTED_ALL) == 47
+    # 保証外名は __all__ に入らない（0.2.0 の整理）。
+    assert sorted(UNGUARANTEED_BUT_IMPORTABLE & set(tagger_engine.__all__)) == []
 
 
 def test_layer_a_names_are_declared_and_importable():
@@ -231,16 +233,33 @@ def test_layer_b_names_are_declared_and_importable():
     assert missing_provider == [], f"layer B names missing from tagger_engine.providers: {missing_provider}"
 
 
-def test_unguaranteed_names_are_declared_and_importable():
+def test_unguaranteed_names_are_declared_and_not_exported():
     body = _section(_contract_sections(), _NOT_GUARANTEED_PREFIX)
     tokens = _code_spans(body)
     assert sorted(tokens - NON_API_TOKENS["not_guaranteed"]) == sorted(
         UNGUARANTEED_BUT_IMPORTABLE), "the not-guaranteed section and the declared set disagree"
-    missing_in_code = sorted(n for n in UNGUARANTEED_BUT_IMPORTABLE if not hasattr(tagger_engine, n))
-    assert missing_in_code == [], f"unguaranteed names no longer importable: {missing_in_code}"
-    # 「54 names」は数字を固定して照合する（"154 names" は一致しない）。
+    # 0.2.0: __all__ から外し、パッケージ直下への再輸出もしない。
+    in_all = sorted(n for n in UNGUARANTEED_BUT_IMPORTABLE if n in tagger_engine.__all__)
+    assert in_all == [], f"unguaranteed names are still in __all__: {in_all}"
+    still_exported = sorted(n for n in UNGUARANTEED_BUT_IMPORTABLE if hasattr(tagger_engine, n))
+    assert still_exported == [], f"unguaranteed names are still re-exported: {still_exported}"
+    # 定義元のサブモジュールからは取得できる（保証外のまま）。
+    assert hasattr(provider_module, "classify_provider")
+    from tagger_engine import core as core_module
+    from tagger_engine import registry as registry_module
+    for module, name in (
+        (core_module, "DEFAULT_TAG_OUTPUT_CAP"),
+        (core_module, "flatten_alpha_to_rgb"),
+        (core_module, "make_cpu_session_options"),
+        (core_module, "normalize_hidden_onnx_value"),
+        (core_module, "resampling_filter"),
+        (registry_module, "DEFAULT_CHARACTER_THRESHOLD"),
+        (registry_module, "pixai_fallback_entry"),
+    ):
+        assert hasattr(module, name), f"{module.__name__}.{name} disappeared"
+    # 名簿に書いた all の件数は数字ごと固定する（"147 names" などは一致しない）。
     found = re.findall(r"\b(\d+) names\b", body)
-    assert found == ["54"], f"the __all__ size statement is missing or wrong: {found}"
+    assert found == ["47"], f"the __all__ size statement is missing or wrong: {found}"
 
 
 def test_layer_sections_are_disjoint():
@@ -317,7 +336,8 @@ def test_declared_constants_keep_their_values():
         "TensorRTExecutionProvider",
         "TensorrtExecutionProvider",
     })
-    assert tagger_engine.DEFAULT_TAG_OUTPUT_CAP == 100
+    from tagger_engine.core import DEFAULT_TAG_OUTPUT_CAP as _cap
+    assert _cap == 100
     assert tagger_engine.classify_provider("DmlExecutionProvider") == "gpu"
     assert tagger_engine.classify_provider("CPUExecutionProvider") == "cpu"
 

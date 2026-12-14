@@ -6,6 +6,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-14
+
 ### Added
 
 - DirectML sessions ask for a high-performance adapter first and fall back per
@@ -65,6 +67,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `list[str | tuple[str, dict]]` (or use the
   `tagger_engine.providers.ProviderSpec` element alias). Nothing else in the
   list — CUDA and CPU routes — changed shape.
+- Seven names that were never part of the declared surface are no longer in
+  `__all__` and are no longer re-exported at the package root:
+  `DEFAULT_CHARACTER_THRESHOLD`, `DEFAULT_TAG_OUTPUT_CAP`,
+  `flatten_alpha_to_rgb`, `make_cpu_session_options`,
+  `normalize_hidden_onnx_value`, `pixai_fallback_entry`,
+  `resampling_filter`. `__all__` now lists the 47 layer A / layer B names only.
+  Migration: import them from the submodule that defines them
+  (`tagger_engine.core` for all but the first and `pixai_fallback_entry`,
+  which live in `tagger_engine.registry`). They remain unguaranteed — the
+  submodules may change — so prefer the public tags/thresholds helpers.
 
 ## [0.1.0] - 2026-12-13
 
@@ -100,3 +112,5 @@ Qt-free package.
   for provenance and the exact source commit.
 
 [0.1.0]: https://github.com/wai55555/tagger_engine/releases/tag/v0.1.0
+[0.2.0]: https://github.com/wai55555/tagger_engine/releases/tag/v0.2.0
+[Unreleased]: https://github.com/wai55555/tagger_engine/compare/v0.2.0...HEAD

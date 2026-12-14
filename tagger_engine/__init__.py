@@ -51,12 +51,12 @@ Qt 非依存。公開面は README の「Public API contract」節で宣言し�
 保証外:
 - 上記以外の名前、``tagger_engine.text_io`` 全体、層B に挙げた
   ``tagger_engine.providers`` 以外のサブモジュール直接参照、アンダースコア名。
-- ``__all__`` に残っているが上記 2 層に無い名前は「保証外だが import 可」:
+- 0.2.0 で次の名前を ``__all__`` から外し、パッケージ直下への再輸出も
+  やめた（定義元のサブモジュールからは直接 import できるが保証外）:
   ``DEFAULT_CHARACTER_THRESHOLD`` / ``DEFAULT_TAG_OUTPUT_CAP`` /
   ``flatten_alpha_to_rgb`` / ``make_cpu_session_options`` /
   ``normalize_hidden_onnx_value`` / ``pixai_fallback_entry`` /
-  ``resampling_filter``。``__all__`` からの削除は次の破壊的変更（0.2.0）に
-  相乗りさせる（現行 54 名）。
+  ``resampling_filter``。``__all__`` は層A・層Bの 2 層のみ。
 """
 
 from __future__ import annotations
@@ -67,7 +67,6 @@ from typing import Any
 
 from . import core as _core
 from .core import (
-    DEFAULT_TAG_OUTPUT_CAP,
     InferenceConfig,
     OnnxTagger,
     PreparedItem,
@@ -81,13 +80,9 @@ from .core import (
     build_inference_config,
     discover_labels_csv,
     filter_tags_by_solo_rule,
-    flatten_alpha_to_rgb,
     load_selected_tags,
-    make_cpu_session_options,
     model_default_limit,
     model_default_threshold,
-    normalize_hidden_onnx_value,
-    resampling_filter,
     resolve_batch_workers,
     seed_thresholds_limits,
     thresholds_limits_for_tagger,
@@ -116,15 +111,13 @@ from .providers import (
     set_log_fn as providers_set_log_fn,
 )
 from .registry import (
-    DEFAULT_CHARACTER_THRESHOLD,
     ModelEntry,
     discover_models,
     get_model_entry,
-    pixai_fallback_entry,
     primary_onnx_file_name,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 # 前処理（読込・EXIF・合成・resize・正規化）の意味論の版。テンソルの
 # 並びや補間・背景色の扱いを変えたら上げる（分離キーの材料として公開する）。
@@ -147,8 +140,6 @@ def ort_version() -> str:
 
 
 __all__ = [
-    "DEFAULT_CHARACTER_THRESHOLD",
-    "DEFAULT_TAG_OUTPUT_CAP",
     "GPU_PROVIDER_NAMES",
     "PREPROCESS_VERSION",
     "BuildResult",
@@ -176,23 +167,18 @@ __all__ = [
     "discover_models",
     "engine_version",
     "filter_tags_by_solo_rule",
-    "flatten_alpha_to_rgb",
     "get_model_entry",
     "last_runtime_fallback_reason",
     "load_selected_tags",
-    "make_cpu_session_options",
     "make_session",
     "model_default_limit",
     "model_default_threshold",
-    "normalize_hidden_onnx_value",
     "ort_version",
-    "pixai_fallback_entry",
     "preload_gpu_dlls",
     "prepare_failure_reason",
     "prepare_runtime",
     "preprocess_version",
     "primary_onnx_file_name",
-    "resampling_filter",
     "resolve_batch_workers",
     "resolve_providers",
     "run_tagging",
