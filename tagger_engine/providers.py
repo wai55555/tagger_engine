@@ -95,7 +95,27 @@ def classify_provider(provider_name: str) -> str:
     """実効 provider 名を自動値用の分類（"gpu" / "cpu"）へ寄せる。"""
     return "gpu" if provider_name in GPU_PROVIDER_NAMES else "cpu"
 CUDA_THEN_CPU: list[str] = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+# 旧・DirectML 経路の名前だけの並び。現在の DirectML 経路はアダプタ候補を含む
+# 列（``_directml_provider_chain()``）を返すためエンジン内部では使わない。
+# 既存の利用側が import している可能性があるため互換目的で残している。
 DML_THEN_CPU: list[str] = ["DmlExecutionProvider", "CPUExecutionProvider"]
+
+# DirectML はアダプタを provider option でしか選べず、指定が無いと OS 既定の
+# アダプタが使われる。高性能アダプタ優先 → device_id 0 → CPU の順に作り直す
+# ための候補列。option が不正でも ORT は例外にせず黙って CPU へ落ちるため、
+# 生成後は必ず実効 provider を確認する（``_make_directml_session``）。
+DML_ADAPTER_CANDIDATES: tuple[tuple[str, dict[str, Any]], ...] = (
+    ("DmlExecutionProvider", {"performance_preference": "high_performance"}),
+    ("DmlExecutionProvider", {"device_id": 0}),
+)
+
+# ``resolve_providers`` の戻り要素: provider 名、または名前＋provider option。
+ProviderSpec = str | tuple[str, dict[str, Any]]
+
+
+def _directml_provider_chain() -> list[ProviderSpec]:
+    """DirectML 経路の候補列（高性能アダプタ → 既定アダプタ → CPU）。"""
+    return [*((name, dict(options)) for name, options in DML_ADAPTER_CANDIDATES), *CPU_ONLY]
 
 _VALID_DEVICES = ("auto", "cpu", "cuda", "directml")
 
@@ -637,12 +657,159 @@ def _record_fallback(reason: str) -> None:
     log_dbg(f"resolve_providers: {reason}")
 
 
+def _clear_fallback_reason() -> None:
+    _set_fallback_reason(None)
+
+
+def _set_fallback_reason(reason: str | None) -> None:
+    """理由をログなしで置き換える（経路レベルの理由を戻すときに使う）。"""
+    global _last_fallback_reason
+    _last_fallback_reason = reason
+
+
+def _provider_name(spec: ProviderSpec) -> str:
+    """候補要素（名前、または名前＋option）から provider 名を取り出す。"""
+    return spec[0] if isinstance(spec, tuple) else spec
+
+
+def _is_directml_chain(providers: list[ProviderSpec]) -> bool:
+    """DirectML 経路の候補列か（先頭候補が DmlExecutionProvider か）。"""
+    return bool(providers) and _provider_name(providers[0]) == "DmlExecutionProvider"
+
+
+def _active_providers(session: Any) -> list[str]:
+    """生成済みセッションの実効 provider 名（取れなければ空）。"""
+    try:
+        return list(session.get_providers())
+    except Exception:  # pragma: no cover - defensive
+        return []
+
+
+_OPTION_UNSET = object()
+
+
+def _new_session_options(ort_mod: Any) -> Any:
+    """DirectML 候補専用の SessionOptions を作る（作れない偽モジュールでは None）。"""
+    factory = getattr(ort_mod, "SessionOptions", None)
+    if factory is None:  # pragma: no cover - 実ORTは必ず持つ
+        return None
+    return factory()
+
+
+def _apply_directml_option_overrides(ort_mod: Any, options: Any) -> list[tuple[str, Any]]:
+    """``enable_mem_pattern`` と ``execution_mode`` を補正し、復元用の元値を返す。
+
+    DirectML は mem pattern と並列実行を併用できないため、この2項目だけを試行中
+    だけ上書きする（``intra_op_num_threads`` 等の他項目は保持）。
+    """
+    saved: list[tuple[str, Any]] = [
+        ("enable_mem_pattern", getattr(options, "enable_mem_pattern", _OPTION_UNSET))]
+    options.enable_mem_pattern = False
+    sequential = getattr(getattr(ort_mod, "ExecutionMode", None), "ORT_SEQUENTIAL", None)
+    if sequential is not None:
+        saved.append(("execution_mode", getattr(options, "execution_mode", _OPTION_UNSET)))
+        options.execution_mode = sequential
+    return saved
+
+
+def _restore_option_overrides(options: Any, saved: list[tuple[str, Any]]) -> None:
+    for name, value in saved:
+        if value is not _OPTION_UNSET:
+            setattr(options, name, value)
+
+
+def _try_create_session(
+    ort_mod: Any, model_str: str, sess_options: Any, providers: list[ProviderSpec],
+) -> tuple[Any, BaseException | None]:
+    """InferenceSession を作り、失敗したらその例外を返す（送出しない）。"""
+    try:
+        return ort_mod.InferenceSession(
+            model_str, sess_options=sess_options, providers=providers), None
+    except Exception as exc:  # noqa: BLE001 - 失敗は呼び出し側が理由として扱う
+        return None, exc
+
+
+def _try_directml_candidates(
+    ort_mod: Any,
+    model_str: str,
+    providers: list[ProviderSpec],
+    sess_options: Any,
+    label: str,
+) -> Any:
+    """DirectML 候補を順に試し、実効 provider を確認できたセッションを返す。
+
+    例外だけでなく「生成はできたが実効 provider が CPU」も失敗として扱う
+    （provider option が不正でも ORT は例外にしない）。全候補が駄目なら None。
+    SessionOptions の補正は試行中だけ有効で、戻る前に元の値へ復元する
+    （呼び出し側のオブジェクトを書き換えない）。
+    """
+    created = sess_options is None
+    options_obj = _new_session_options(ort_mod) if created else sess_options
+    saved: list[tuple[str, Any]] = []
+    if options_obj is not None:
+        saved = _apply_directml_option_overrides(ort_mod, options_obj)
+    try:
+        for candidate in providers:
+            if _provider_name(candidate) != "DmlExecutionProvider":
+                continue
+            options = dict(candidate[1]) if isinstance(candidate, tuple) else {}
+            session, exc = _try_create_session(
+                ort_mod, model_str, options_obj, [candidate])
+            if session is None:
+                _record_fallback(
+                    f"{label}: DirectML adapter {options} failed ({exc!r}); "
+                    "retrying with the next candidate")
+                continue
+            active = _active_providers(session)
+            if active and active[0] == "DmlExecutionProvider":
+                log_dbg(f"{label}: active execution provider = {active[0]} (adapter {options})")
+                return session
+            _record_fallback(
+                f"{label}: DirectML adapter {options} requested but the active provider is "
+                f"{active[0] if active else 'unknown'}; retrying with the next candidate")
+        return None
+    finally:
+        if options_obj is not None and not created:
+            _restore_option_overrides(options_obj, saved)
+
+
+def _make_directml_session(
+    ort_mod: Any,
+    model_str: str,
+    providers: list[ProviderSpec],
+    sess_options: Any,
+    label: str,
+    route_reason: str | None = None,
+):
+    """DirectML 候補を順に試し、駄目なら CPU セッションで作り直して返す。
+
+    経路レベルの理由（``resolve_providers`` が付けた cuda→directml 等）は
+    候補の成功で消さず、そのまま残す。最終 CPU の生成失敗は例外を伝播させる。
+    """
+    session = _try_directml_candidates(ort_mod, model_str, providers, sess_options, label)
+    if session is not None:
+        # 候補失敗の理由だけを捨て、経路レベルの理由は残す。
+        _set_fallback_reason(route_reason)
+        return session
+
+    # 最終候補: 呼び出し側が渡した元の SessionOptions で CPU セッションを作る。
+    session = ort_mod.InferenceSession(model_str, sess_options=sess_options, providers=list(CPU_ONLY))
+    active = _active_providers(session)
+    log_dbg(f"{label}: active execution provider = {active[0] if active else 'unknown'}")
+    last_failure = _last_fallback_reason
+    detail = f"; last failure: {last_failure}" if last_failure else ""
+    _record_fallback(
+        f"{label}: no DirectML adapter is in effect (active provider is "
+        f"{active[0] if active else 'unknown'}); using CPU{detail}")
+    return session
+
+
 def resolve_providers(
     prefer: str,
     *,
     ort_module: Any = _ORT_DEFAULT,
     base_dir: Path | None = None,
-) -> list[str]:
+) -> list[ProviderSpec]:
     """config.ini [Behavior] onnx_device の値から InferenceSession の providers を決める。
 
     prefer: "auto" | "cpu" | "cuda" | "directml"（空文字・不正値・None は "auto" 扱い）。
@@ -652,8 +819,12 @@ def resolve_providers(
                 GPU系を試す。候補が無ければ列挙自体を行わず CPU。
       - "cuda" / "directml": 明示指定。EPがあれば素直に試す（readyゲート無し）。
                 使えなければ CPU に落ち、理由を記録する。
+
+    戻り値: provider 名の列、または名前＋provider option のタプルの列
+    （``list[str | tuple[str, dict]]``）。DirectML 経路だけは候補列
+    （高性能アダプタ → device_id 0 → CPU）を返し、``make_session`` が順に試す。
+    CUDA / CPU 経路は provider 名の列のまま。
     """
-    global _last_fallback_reason
     device = _normalize_device(prefer)
     if device == "cpu":
         return list(CPU_ONLY)
@@ -681,9 +852,9 @@ def resolve_providers(
 
     if device != "auto":
         if _ep(device) in available:
-            _last_fallback_reason = None
+            _clear_fallback_reason()
             log_dbg(f"resolve_providers: onnx_device={device!r} -> route={device}")
-            return list(DML_THEN_CPU) if device == "directml" else list(CUDA_THEN_CPU)
+            return _directml_provider_chain() if device == "directml" else list(CUDA_THEN_CPU)
         _record_fallback(
             f"onnx_device={device} requested but falling back to CPU "
             f"({_ep(device)} not offered by this onnxruntime build)")
@@ -701,8 +872,8 @@ def resolve_providers(
             if cand != route:
                 _record_fallback(f"auto fell back from {route} to {cand}")
             else:
-                _last_fallback_reason = None
-            return list(DML_THEN_CPU) if cand == "directml" else list(CUDA_THEN_CPU)
+                _clear_fallback_reason()
+            return _directml_provider_chain() if cand == "directml" else list(CUDA_THEN_CPU)
     return list(CPU_ONLY)
 
 
@@ -731,18 +902,24 @@ def make_session(
 
     providers = resolve_providers(prefer, ort_module=ort_mod, base_dir=base_dir)
     model_str = str(model_path)
-    try:
+    route_reason = _last_fallback_reason
+    if _is_directml_chain(providers):
+        # DirectML はアダプタ指定が静かに CPU へ落ちるため、候補ごとに実効
+        # provider を確認しながら作り直す（_make_directml_session）。
+        return _make_directml_session(
+            ort_mod, model_str, providers, sess_options, label, route_reason)
+    if providers == list(CPU_ONLY):
+        # CPU 専用の要求は従来どおり素の生成（失敗はそのまま伝播する）。
         session = ort_mod.InferenceSession(model_str, sess_options=sess_options, providers=providers)
-    except Exception as exc:
-        if providers == list(CPU_ONLY):
-            raise
-        _record_fallback(f"{label}: session creation with {providers} failed ({exc!r}); retrying on CPU")
-        session = ort_mod.InferenceSession(model_str, sess_options=sess_options, providers=list(CPU_ONLY))
+    else:
+        session, exc = _try_create_session(ort_mod, model_str, sess_options, providers)
+        if session is None:
+            _record_fallback(
+                f"{label}: session creation with {providers} failed ({exc!r}); retrying on CPU")
+            session = ort_mod.InferenceSession(
+                model_str, sess_options=sess_options, providers=list(CPU_ONLY))
 
-    try:
-        active = list(session.get_providers())
-    except Exception:  # pragma: no cover - defensive
-        active = []
+    active = _active_providers(session)
     if active:
         log_dbg(f"{label}: active execution provider = {active[0]}")
         # 要求EPと実際に効いたEPが食い違う「静かなCPU落ち」も理由を残す（GUI表示用）。

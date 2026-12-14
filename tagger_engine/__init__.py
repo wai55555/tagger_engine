@@ -11,6 +11,9 @@ Qt 非依存。利用側が触るのはこのモジュールの公開名だけ�
 - ``load_selected_tags`` / ``discover_labels_csv`` / ``filter_tags_by_solo_rule``
 - ``resolve_batch_workers`` / ``seed_thresholds_limits`` / ``auto_batch_value`` / ``auto_workers_value``
 - ``classify_provider`` / ``make_session`` / ``resolve_providers`` / ``preload_gpu_dlls``
+  ``resolve_providers`` の戻り型は ``list[str | tuple[str, dict]]``（DirectML
+  経路のみアダプタ候補のタプルを含む）。注釈にはこの形か
+  ``tagger_engine.providers.ProviderSpec``（要素型の別名。保証外）を使う。
 - ``prepare_runtime`` / ``prepare_failure_reason``: ORT を import する前に呼ぶ
   差し替えブートストラップ（DirectML コア含む）。``make_session`` / ``build_tagger``
   は未ロード時に内部でこれを呼ぶため、通常は意識しなくてよい

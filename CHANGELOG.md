@@ -4,6 +4,40 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- DirectML sessions now ask for a high-performance adapter first and fall back
+  per candidate: `("DmlExecutionProvider", {"performance_preference":
+  "high_performance"})`, then `("DmlExecutionProvider", {"device_id": 0})`, then
+  the CPU session. A candidate counts as failed when creating the session raises
+  or when `session.get_providers()[0]` is not `DmlExecutionProvider`, because an
+  invalid adapter option makes ONNX Runtime run silently on the CPU.
+- DirectML attempts force `enable_mem_pattern=False` and
+  `execution_mode=ORT_SEQUENTIAL`; a caller-supplied `SessionOptions` object is
+  only changed while the candidates are tried and is restored before returning,
+  and the final CPU fallback uses the caller's original options.
+- `last_runtime_fallback_reason()` keeps a route-level `auto` fallback reason
+  when a DirectML candidate later succeeds, and the final CPU reason carries the
+  last candidate failure's detail.
+
+### Breaking
+
+- `resolve_providers()` now returns `list[str | tuple[str, dict]]` instead of
+  `list[str]`: the DirectML route returns a candidate chain whose first two
+  entries are `(name, provider_options)` tuples. Callers that hand the result
+  straight to `onnxruntime.InferenceSession` / `make_session` are unaffected.
+  Otherwise, read a name with `entry[0] if isinstance(entry, tuple) else entry`
+  (annotate as `list[str | tuple[str, dict]]`, or use the
+  `tagger_engine.providers.ProviderSpec` element alias). Nothing else in the
+  list — CUDA and CPU routes — changed shape.
+
+### Notes
+
+- No version number change; the DirectML adapter order stays best effort and no
+  adapter name is guaranteed.
+
 ## [0.1.0] - 2026-12-13
 
 Initial release: the tagger engine extracted from
