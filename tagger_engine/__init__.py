@@ -208,9 +208,14 @@ __all__ = [
 class BuildResult:
     """ビルダーの戻り値。構築失敗は例外ではなく理由として返す。
 
-    kind は機械可読な種別: "ok"（構築成功・対応）/ "missing"（モデル
-    ファイル欠落）/ "unknown_model"（未知IDで後退先なし）/
-    "unsupported"（構築できたが非対応、tagger は非None）/ "error"（その他）。
+    kind は機械可読な種別（使えるのは "ok" のときだけ）:
+      "ok"（構築成功・対応）/
+      "missing"（モデルファイル欠落。加えて構築中の FileNotFoundError も
+        ここに来る＝タグCSV欠落などで、その場合は entry と model_path が None）/
+      "unknown_model"（未知IDで後退先なし、tagger と entry は None）/
+      "unsupported"（非対応。2形態あり、entry.model_type が tagger 以外なら
+        tagger は None、構築できたが推論できない場合は tagger は非None）/
+      "error"（その他。安全でないファイル名を含む）。
     reason は表示用の詳細文字列。
     """
     tagger: OnnxTagger | None
@@ -311,7 +316,6 @@ def build_tagger(
     レジストリのマニフェストに従う。entry の model_dir を正とし、
     タグCSV探索も同じ基準（モデルファイルの親）で行う。旧配置の
     PixAI（models_root 配下に無い）は fallback_model_path があればそちらを使う。
-    captioner エントリはタガーとして構築せず unsupported で返す。
     構築失敗は例外にせず kind/reason で返す（呼び出し側を止めない）。
     """
     models_root = Path(models_root)

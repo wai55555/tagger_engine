@@ -57,21 +57,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - `resolve_providers()` now returns `list[str | tuple[str, dict]]` instead of
   `list[str]`: the DirectML route returns a candidate chain whose first two
-  entries are `(name, provider_options)` tuples. Callers that hand the result
-  straight to `onnxruntime.InferenceSession` / `make_session` are unaffected.
-  Otherwise, read a name with `entry[0] if isinstance(entry, tuple) else entry`
-  (annotate as `list[str | tuple[str, dict]]`, or use the
-  `tagger_engine.providers.ProviderSpec` element alias). Nothing else in the
-  list — CUDA and CPU routes — changed shape.
-
-### Breaking
-
-- `resolve_providers()` now returns `list[str | tuple[str, dict]]` instead of
-  `list[str]`: the DirectML route returns a candidate chain whose first two
-  entries are `(name, provider_options)` tuples. Callers that hand the result
-  straight to `onnxruntime.InferenceSession` / `make_session` are unaffected.
-  Otherwise, read a name with `entry[0] if isinstance(entry, tuple) else entry`
-  (annotate as `list[str | tuple[str, dict]]`, or use the
+  entries are `(name, provider_options)` tuples. `onnxruntime.InferenceSession`
+  accepts that list as it is, and `make_session` builds it internally, so
+  neither caller has to change. Code that inspects the returned list itself
+  must handle the tuples: read a name with
+  `entry[0] if isinstance(entry, tuple) else entry`, and annotate as
+  `list[str | tuple[str, dict]]` (or use the
   `tagger_engine.providers.ProviderSpec` element alias). Nothing else in the
   list — CUDA and CPU routes — changed shape.
 

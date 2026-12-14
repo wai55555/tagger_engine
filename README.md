@@ -75,11 +75,20 @@ result = tagger_engine.run_tagging(
 print(result.written, result.total)
 ```
 
-`thresholds={}` and `max_tags={}` mean "no per-category override": every category
-falls back to `model_default_threshold()` (which is `0.0` when the model
-config has no entry) and the total output is capped by
-`DEFAULT_TAG_OUTPUT_CAP` (100). Pass explicit per-category values to narrow
-either one.
+`thresholds={}` and `max_tags={}` do **not** mean "the model defaults". They
+mean "no per-category value at all", and the code then uses:
+- threshold `0.0` for every category (a `GENERAL` entry would be the fallback
+  for the unlisted categories; with an empty mapping nothing is listed), so
+  every tag whose score is above the `1e-4` floor is kept;
+- no per-category limit, so the output is capped only by
+  `DEFAULT_TAG_OUTPUT_CAP` (100 tags per image).
+
+`model_default_threshold()` / `model_default_limit()` are not consulted on this
+path — they belong to the model-config helpers. To get usable output, pass the
+values the model expects, for example the seed produced by
+`seed_thresholds_limits(ui_cfg, as_enum=True)` (which yields per-category
+thresholds and caps, including the `1.1` / `0` blocked defaults for
+unconfigured categories).
 
 `build_tagger` returns a `BuildResult` (`tagger`, `entry`, `reason`,
 `model_path`, `kind`) whose `kind` is `ok` / `missing` / `unknown_model` /
@@ -210,42 +219,72 @@ CHANGELOG entry.
   callable if one was injected, and otherwise the parent of the package
   directory (never the current working directory). The engine never reads the
   application's settings files.
-- Hook exceptions are not uniform; each hook has its own contract:
+- Two execution paths exist. `run_tagging` (and therefore
+  `collect_tag_results`) uses the batched pipeline when the tagger has the
+  pipeline interface, and a serial `infer_batch` fallback otherwise. Both
+  paths honour the contract; where they differ it is stated explicitly below.
+- Hook exceptions are not uniform — the contract depends on the hook and, for
+  a few hooks, on which path and which phase is running:
   - `write_fn`: an ordinary exception (or an unknown return kind) becomes that
-    single item's `error`. `MemoryError` and other `BaseException`s propagate
-    into the fatal path.
-  - `on_accounted`: an exception is logged and ignored — the item is already
-    accounted for at that point, so the run continues. `MemoryError`
-    propagates.
-  - `output_path_for`, `relative_path_for`, `exists_fn`, `ask_target_fn`,
-    `resolve_ask_fn`, `progress_cb`, `log_fn` and `localize`: an exception is
-    **fatal**. The run aborts through the fatal path (in-flight and remaining
-    items are accounted as failed) and the exception is re-raised to the
-    caller. This also applies to the serial/no-worker path.
+    item's `error`, on both paths. `MemoryError` and other `BaseException`s
+    propagate.
+  - `on_accounted`: an exception is logged and ignored (the item is already
+    accounted for), on both paths. `MemoryError` propagates.
+  - `relative_path_for`: pipeline path — **fatal**; serial path — that item's
+    `error` and the run continues.
+  - `output_path_for`, `ask_target_fn`: **fatal** on both paths.
+  - `exists_fn`, `resolve_ask_fn`: **fatal** during eligibility. On the
+    pipeline path they are called again immediately before the write, and an
+    ordinary exception there is caught by the write step and becomes that
+    item's `error` instead (`MemoryError` and other `BaseException`s still
+    propagate). The serial path has no such wrapper, so its write-time re-check
+    is fatal.
+  - `progress_cb`, `log_fn`, `localize`, `stop_checker`: propagate on both
+    paths — they are never caught.
+- Fatal means different things per path:
+  - Pipeline: `_fatal_cleanup` runs first. It accounts only the items already
+    reached — the contiguous run from the current head whose eligibility
+    result or context exists (their dispositions are finalized; the rest count
+    as `error`). Items never reached are left untouched: they appear in
+    neither the status list nor `failed`. Then the exception is re-raised.
+  - Serial: there is no cleanup; the exception propagates and the partially
+    built `PipelineResult` is not returned.
 - Hooks and progress callbacks are invoked serially from the coordinator
   thread. Preprocessing workers are owned by the engine and are always shut
   down on exit.
 - Progress is reported after an item is finally disposed of, throttled by a
-  budget. On stop, a final callback reports `total`/`total`, so progress
-  always reaches the end even when the run was cancelled.
-- On stop, items that were already inferred are still finalized and written
-  out, so completed results are not lost. The remaining items are reported as
-  `cancelled` with reason `stopped`, except items that are duplicates or
-  already-existing outputs: those keep `skipped_duplicate` /
+  budget. On the pipeline path a stop still ends with a `total`/`total`
+  callback; on the serial path the stop breaks out before the closing progress
+  call, so the last reported value is the last processed item and the run can
+  end below `total`.
+- On stop (pipeline path) items that were already inferred are still finalized
+  and written out, so completed results are not lost. The remaining items are
+  reported as `cancelled` with reason `stopped`, except items that are
+  duplicates or already-existing outputs: those keep `skipped_duplicate` /
   `skipped_existing` (and count as `skipped`), because the stop does not make
   them processable.
+- On stop (serial path) every remaining item — including duplicates and
+  already-existing outputs — is reported as `cancelled` with reason `stopped`
+  and counted in `errors`/`failed`; the duplicate/existing distinction is not
+  made once the stop is seen.
 - Concurrent calls on the same tagger instance are not guaranteed; the caller
   serializes them.
 - Multiprocess: instances are constructed inside the process that uses them.
   Pickling a tagger or a session is not guaranteed. Runtime preparation (DLL
-  mirroring, manifest repair, core swapping) must be done once in the parent
-  process before starting children. Note that it is *not* skipped by
+  mirroring, manifest repair, core swapping) is file-level mutation of
+  `gpu_runtime/` and of ONNX Runtime's `capi/`, so it must be done once in the
+  parent process before starting children. It is *not* skipped by
   construction: `build_tagger` → `OnnxTagger(...)` → `prepare_runtime()` runs
   again in every process that builds a tagger, and `prepare_runtime` has no
-  "already prepared" fast path. Therefore building in several children
-  **concurrently** is concurrent preparation and is not guaranteed; the safe
-  patterns are to prepare in the parent and then build in the children one at a
-  time (or serially), or to build in the parent and keep inference inside it.
+  "already prepared" fast path. Safe patterns:
+  - prepare in the parent, then build in the children before any process starts
+    inferring (builds after another process is already inferring are not
+    guaranteed: the mirror step rewrites the DLLs it may be running on);
+  - every process must pass the same `device` it prepared for. A child that
+    builds with the default `device="cpu"` asks `prepare_runtime` to *restore*
+    the original core, which undoes another process's DirectML core swap;
+  - running preparation (that is, building) in two processes at the same time
+    is not guaranteed.
   Inferring concurrently from already-built instances is fine. Automatic values
   are per-process; dividing them by the number of processes is the caller's job.
 
@@ -257,15 +296,24 @@ CHANGELOG entry.
   `build_tagger(device="cpu")` but `make_session(prefer="auto")`.
 - `auto` first checks which providers this ONNX Runtime build offers and, for
   each GPU route, whether the `gpu_runtime/` components are ready. Only those
-  eligible routes are considered: the detected route (NVIDIA vendor id -> CUDA,
-  anything else including enumeration failure -> DirectML) is tried first, then
-  the other GPU route, then CPU. If no route is eligible, the vendor
-  enumeration is skipped entirely and CPU is returned — this path neither
-  records nor clears a reason, so `last_runtime_fallback_reason()` keeps
-  whatever value it had (usually `None` in a fresh process).
+  eligible routes are considered. When several are eligible, the route is
+  detected as follows: `has_nvidia_gpu()` (an `nvidia-smi` probe) decides CUDA
+  first; if it says no, the GPU vendor ids are enumerated
+  (`enumerate_gpu_vendor_ids()`) and an NVIDIA vendor id selects CUDA, while
+  everything else — including a failed enumeration or an empty list — selects
+  DirectML. The detected route is tried first, then the other GPU route, then
+  CPU. If no route is eligible, neither the probe nor the enumeration runs and
+  CPU is returned; that path neither records nor clears a reason, so
+  `last_runtime_fallback_reason()` keeps whatever value it had (usually `None`
+  in a fresh process).
 - An explicit `cuda` / `directml` request is tried without the readiness gate
   when the provider is offered; when it is not offered, a reason is recorded
   and CPU is returned.
+- Two early CPU exits do not touch the reason slot at all: `device="cpu"`
+  returns CPU immediately, and `auto` with onnxruntime missing returns CPU
+  after recording a reason only for an explicit `cuda` / `directml` request.
+  In both cases `last_runtime_fallback_reason()` keeps its previous value
+  (usually `None`).
 - Fallback stops at the session. `make_session` retries on CPU when the session
   creation fails, but it does **not** try the other GPU route: `auto`'s
   "other GPU route" choice happens in `resolve_providers` before the session
