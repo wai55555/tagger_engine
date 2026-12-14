@@ -10,18 +10,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
-- Runtime preparation now restores every replaced `capi/` file (core,
-  `onnxruntime_pybind11_state.pyd`, `onnxruntime_providers_shared.dll`) from
-  its version-stamped backup, accumulates per-file problems instead of stopping
-  at the first one, and treats provider DLLs that were merely added as
-  "no backup needed" so a second prepare no longer fails.
-- Deferred uninstall cleanup never deletes the core or the Python binding when
-  no usable backup exists; it keeps them, records the leftover provenance and
-  reports a degraded reason.
+- Runtime preparation now restores the replaced `capi/` files (core,
+  `onnxruntime_pybind11_state.pyd`, `onnxruntime_providers_shared.dll`, and any
+  file the manifest declares for `capi/` or that carries a leftover record) from
+  their version-stamped backups. All targets are validated first and nothing is
+  replaced when any of them has a problem, so a stale backup cannot leave a
+  half-restored set. Files that were merely copied in (provider DLLs) need no
+  backup, and files that were never copied into `capi/` are not treated as
+  swapped, so a second prepare no longer fails.
+- Deferred uninstall cleanup never deletes the core, the Python binding or the
+  shared DLL when no usable backup exists; when the file is our swapped copy it
+  is kept, the leftover provenance is recorded and a degraded reason is
+  reported (someone else's file is left untouched and only the stale backup is
+  dropped).
 - A DirectML `gpu_runtime/` manifest is only ready when
   `onnxruntime.dll`, `onnxruntime_pybind11_state.pyd`,
   `onnxruntime_providers_shared.dll` and `DirectML.dll` are all declared and
-  present.
+  present, and the first three are declared for `capi/` (otherwise nothing is
+  mirrored and only the core would be swapped). The check uses the caller's
+  requested kind, or the manifest's own `kind` when the caller omits it.
 - `resolve_providers()` clears the fallback reason on entry, so `device="cpu"`
   and an `auto` call without onnxruntime no longer report a stale reason.
 
