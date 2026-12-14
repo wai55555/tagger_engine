@@ -159,7 +159,8 @@ def _serialize_results(collected, images: list, *, root: Path | None) -> dict[st
             try:
                 key = path.relative_to(root).as_posix()
             except ValueError:
-                key = path.name
+                # root 外はフルパスで一意化する（basename へ落とすと同名衝突が戻る）。
+                key = path.resolve().as_posix()
         result = collected.results[index] if index < len(collected.results) else None
         entry = _serialize_result(result) if result is not None else {"tags": [], "scores": {}}
         # タグ順序は一致判定に使わない（集合として比べる）。
@@ -170,16 +171,47 @@ def _serialize_results(collected, images: list, *, root: Path | None) -> dict[st
 
 
 def _files_agree(left: dict[str, Any], right: dict[str, Any]) -> bool:
-    """一致の定義: タグ集合が同じかつ丸めたスコアが同じ。"""
+    """一致の定義: タグ集合・状態・丸めたスコアが同じ（順序は問わない）。"""
     if set(left.get("tags") or ()) != set(right.get("tags") or ()):
         return False
-    return measure._scores_equal(left.get("scores"), right.get("scores"))
+    if left.get("status") != right.get("status"):
+        return False
+    return measure._scores_equal(left.get("scores"), right.get("scores"),
+                                 require_present=True)
 
 
-def _tags_csv_fingerprint(tagger, model_path: Path | None) -> str:
-    """タグ CSV の指紋（見つからなければ ``"unavailable"``）。"""
+def _model_config(model_path: Path | None) -> dict[str, Any]:
+    """モデルディレクトリの model_config.json（読めなければ空）。"""
+    if model_path is None:
+        return {}
+    try:
+        data = json.loads((model_path.parent / "model_config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):  # pragma: no cover - 破損モデル
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _tags_csv_fingerprint(model_path: Path | None) -> str:
+    """実際に使われるタグ CSV の指紋（特定できなければ ``"unavailable"``）。
+
+    ``build_tagger`` は model_config.json の ``tags_csv.file_name`` を優先して読む
+    ため、``selected_tags*.csv`` の再探索だけではカスタム名の差し替えを見逃す。
+    設定が指すファイルを先に、無ければ既定探索を使う。
+    """
     if model_path is None:
         return "unavailable"
+    config = _model_config(model_path)
+    name = None
+    try:
+        from tagger_engine.registry import config_mapping
+
+        name = config_mapping(config, "tags_csv").get("file_name")
+    except (ImportError, AttributeError, TypeError):  # pragma: no cover - 内部API変更時
+        name = None
+    if isinstance(name, str) and name:
+        candidate = model_path.parent / name
+        if _is_safe_name(name) and candidate.is_file():
+            return measure.file_fingerprint(candidate)
     try:
         discovered = tagger_engine.discover_labels_csv(model_path.parent, None)
     except (OSError, ValueError):  # pragma: no cover - 破損モデル
@@ -187,6 +219,18 @@ def _tags_csv_fingerprint(tagger, model_path: Path | None) -> str:
     if not discovered:
         return "unavailable"
     return measure.file_fingerprint(discovered)
+
+
+def _is_safe_name(name: str) -> bool:
+    return bool(name) and name not in (".", "..") and "/" not in name and "\\" not in name
+
+
+def _model_config_fingerprint(model_path: Path | None) -> str:
+    """model_config.json の内容指紋（resource 側にあっても内容で照合する）。"""
+    config = _model_config(model_path)
+    if not config:
+        return "unavailable"
+    return measure.content_fingerprint(config)
 
 
 def run_condition(condition: Condition, *, model_id: str, models_root: Path,
@@ -229,8 +273,14 @@ def run_condition(condition: Condition, *, model_id: str, models_root: Path,
     mixed = bool(assignment["mixed"]) or bool(
         session_class is not None and effective_class is not None
         and session_class != effective_class)
+    if assignment.get("unknown_classes"):
+        # 未知の EP がセッションに並んでいる場合は、どのセルへ入れるか決められない。
+        mixed = True
     issues = measure.detect_provider_mixing(
         condition.provider, effective, {**assignment, "mixed": mixed})
+    if assignment.get("unknown_classes"):
+        issues.append("unknown execution provider(s) in session: "
+                      + ", ".join(str(name) for name in assignment["unknown_classes"]))
     if session_class is not None and effective_class is not None and session_class != effective_class:
         issues.append(
             f"tagger effective_provider is {effective_class} but the session's first "
@@ -285,11 +335,8 @@ def run_condition(condition: Condition, *, model_id: str, models_root: Path,
         self_agreement = (matches / total) if total else None
 
     model_path = Path(built.model_path) if built.model_path else None
-    model_config_fingerprint = "unavailable"
-    if model_path is not None:
-        config_path = model_path.parent / "model_config.json"
-        if config_path.is_file():
-            model_config_fingerprint = measure.file_fingerprint(config_path)
+    # モデル設定は内容で指紋を取る（resource 側に config がある配置でも効く）。
+    model_config_fingerprint = _model_config_fingerprint(model_path)
     environment = measure.collect_environment()
     # セッション生成時間は計測区間外としてここで実測値を入れる。
     environment["session_create_s"] = round(session_create_s, 6)
@@ -319,7 +366,7 @@ def run_condition(condition: Condition, *, model_id: str, models_root: Path,
             iterations=condition.iterations, thresholds=condition.thresholds,
             max_tags=condition.max_tags,
             model_config_fingerprint=model_config_fingerprint,
-            tags_csv_fingerprint=_tags_csv_fingerprint(tagger, model_path),
+            tags_csv_fingerprint=_tags_csv_fingerprint(model_path),
             effective_provider=effective,
             budget_bytes=budget_mod.resolve_budget_bytes(tagger),
         ),
@@ -348,7 +395,8 @@ def run_condition(condition: Condition, *, model_id: str, models_root: Path,
 # --- 保存・再開 -------------------------------------------------------------
 def build_payload(condition: Condition, run: dict[str, Any], *, images: list,
                   models_root: Path, model_id: str, env_summary: dict[str, Any],
-                  order: list, grouping: dict) -> dict[str, Any]:
+                  order: list, grouping: dict,
+                  images_root: Path | None = None) -> dict[str, Any]:
     payload = {
         "schema": measure.S0_SCHEMA_VERSION,
         "generated_by": "tagger_engine/bench.py",
@@ -370,7 +418,7 @@ def build_payload(condition: Condition, run: dict[str, Any], *, images: list,
             model_fingerprint=measure.model_fingerprint(
                 Path(run["model_path"])) if run.get("model_path") else "unavailable",
             fixture_fingerprint=measure.fixture_fingerprint(
-                images, root=(Path(images[0]).parent if images else None)),
+                images, root=images_root),
             env_summary=env_summary,
             order=order,
             grouping=grouping,
@@ -539,7 +587,8 @@ def main(argv: list[str] | None = None) -> int:
     env_summary = measure.env_summary(run["environment"])
     payload = build_payload(condition, run, images=images, models_root=models_root,
                             model_id=args.model_id, env_summary=env_summary,
-                            order=[condition.key], grouping={condition.key: condition.key})
+                            order=[condition.key], grouping={condition.key: condition.key},
+                            images_root=images_root)
     if args.resume:
         stored = load_payload(Path(args.resume))
         ok, reasons = resume_check(stored, payload)
@@ -547,36 +596,41 @@ def main(argv: list[str] | None = None) -> int:
             print("refusing to resume: " + "; ".join(reasons), file=sys.stderr)
             return 3
         payload["resumed_from"] = str(args.resume)
-    if args.output:
-        save_payload(payload, Path(args.output))
-    if args.write_legacy:
-        legacy = {
-            "schema": measure.LEGACY_SCHEMA_VERSION,
-            "engine_version": tagger_engine.__version__,
-            "commit": (run["environment"].get("install", {}) or {}).get("commit") or "unknown",
-            "settings_fingerprint": run["contract"]["condition_fingerprint"],
-            "fixture_fingerprint": payload["resume_key"]["fixture_fingerprint"],
-            "provider": measure.classify_provider_tristate(run["effective_provider"]),
-            "results": run["contract"]["results"],
-            # 版所有の照合に使えるよう、legacy 側にも環境（版）を残す。
-            "environment": {
-                key: run["environment"].get(key)
-                for key in ("os", "machine", "python", "numpy", "pillow", "onnxruntime")
-            },
-            "generated_by": "tagger_engine/bench.py",
-        }
-        save_payload(legacy, Path(args.write_legacy))
-    # 成功判定: provider 不一致・セル不明・全件エラーは成功扱いにしない。
-    last = run["contract"]["iterations"][-1] if run["contract"]["iterations"] else {}
+    legacy = {
+        "schema": measure.LEGACY_SCHEMA_VERSION,
+        "engine_version": tagger_engine.__version__,
+        "commit": (run["environment"].get("install", {}) or {}).get("commit") or "unknown",
+        "settings_fingerprint": run["contract"]["condition_fingerprint"],
+        "fixture_fingerprint": payload["resume_key"]["fixture_fingerprint"],
+        "provider": measure.classify_provider_tristate(run["effective_provider"]),
+        "results": run["contract"]["results"],
+        # 版所有の照合に使えるよう、legacy 側にも環境（版）を残す。
+        "environment": {
+            key: run["environment"].get(key)
+            for key in ("os", "machine", "python", "numpy", "pillow", "onnxruntime")
+        },
+        "generated_by": "tagger_engine/bench.py",
+    }
+    # 成功判定: provider 不一致・セル不明・エラーは成功扱いにしない。判定は
+    # 全反復を見る（前段の反復だけ全件エラーで最終反復が正常、を通さない）。
+    iterations = run["contract"]["iterations"]
     failures: list[str] = []
     if run["contract"]["provider_issues"]:
         failures.append("provider issues: " + "; ".join(run["contract"]["provider_issues"]))
     if run["contract"]["cell"] is None:
         failures.append("no measurement cell (mixed or unknown provider)")
-    if not last.get("written"):
-        failures.append("no file was written")
-    if last.get("errors"):
-        failures.append(f"{last['errors']} item error(s)")
+    if not iterations:
+        failures.append("no iteration was recorded")
+    for index, iteration in enumerate(iterations):
+        if not iteration.get("written"):
+            failures.append(f"iteration {index + 1}: no file was written")
+        if iteration.get("errors"):
+            failures.append(f"iteration {index + 1}: {iteration['errors']} item error(s)")
+    self_agreement = run["contract"]["self_agreement"]
+    if self_agreement is not None and self_agreement < measure.FROZEN_SELF_AGREEMENT:
+        # 自己一致率が不安定なら、legacy 比較の有無に関わらず未計測として扱う。
+        failures.append(
+            f"self agreement {self_agreement:.3f} < {measure.FROZEN_SELF_AGREEMENT}")
     comparison = None
     if args.legacy:
         # 指定された legacy と必ず比較する（受理だけして無視しない）。
@@ -584,26 +638,40 @@ def main(argv: list[str] | None = None) -> int:
         comparison = compare(legacy_payload, payload)
         if not comparison["ok"]:
             failures.extend(comparison["failures"])
+    ok = not failures
+    last = iterations[-1] if iterations else {}
     summary = {
-        "ok": not failures,
+        "ok": ok,
         "failures": failures,
         "cell": run["contract"]["cell"],
         "provider": run["effective_provider"],
         "provider_issues": run["contract"]["provider_issues"],
         "effective": payload.get("effective"),
         "files": len(images),
-        "iterations": len(run["contract"]["iterations"]),
+        "iterations": len(iterations),
         "wall_s": last.get("wall_s"),
         "written": last.get("written"),
         "errors": last.get("errors"),
-        "self_agreement": run["contract"]["self_agreement"],
+        "self_agreement": self_agreement,
         "stats_keys": sorted(run["contract"]["stats"]),
         "estimated_s": estimated_s,
         "comparison": comparison,
+        "saved": {},
         "environment": {key: run["environment"].get(key) for key in
                         ("python", "numpy", "pillow", "onnxruntime", "physical_cpu",
                          "physical_cpu_source", "providers", "session_create_s")},
     }
+    # 成果物は成功判定を通ったときだけ保存する（失敗 run で legacy 基準を
+    # 上書きしない）。失敗時は候補パスを残して、必要な人が明示的に保存する。
+    if ok:
+        if args.output:
+            save_payload(payload, Path(args.output))
+            summary["saved"]["payload"] = str(args.output)
+        if args.write_legacy:
+            save_payload(legacy, Path(args.write_legacy))
+            summary["saved"]["legacy"] = str(args.write_legacy)
+    else:
+        summary["not_saved"] = [path for path in (args.output, args.write_legacy) if path]
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0 if summary["ok"] else 1
 

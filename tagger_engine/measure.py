@@ -36,7 +36,7 @@ from typing import Any
 S0_SCHEMA_VERSION = 1
 
 # --- コーディネータの排他的状態 ---------------------------------------------
-# 時間はこの 8 状態のどれか 1 つに必ず属する。合計が壁時計と一致しない場合は
+# 時間はこの 7 状態のどれか 1 つに必ず属する（後処理は inference の内数）。合計が壁時計と一致しない場合は
 # 「未計測」として扱い、部分値を公開しない。
 COORDINATOR_STATES = (
     "eligibility",  # 適格判定（重複・既存・ASK 対象・ヘッダ確認）
@@ -549,6 +549,14 @@ def file_fingerprint(path: str | Path, *, chunk: int = 1 << 20) -> str:
     return digest.hexdigest()[:32]
 
 
+def content_fingerprint(value: Any) -> str:
+    """値（dict 等）の内容指紋。ファイル配置に依らず内容差を検出する。"""
+    import json as _json
+
+    payload = _json.dumps(_stable(value), sort_keys=True, ensure_ascii=False).encode()
+    return hashlib.sha256(payload).hexdigest()[:32]
+
+
 def model_fingerprint(model_path: str | Path) -> str:
     return file_fingerprint(model_path)
 
@@ -886,8 +894,8 @@ def estimate_condition_seconds(
     warmup = int(getattr(condition, "warmup", 0) or 0)
     parallel = max(1, workers)
     cost = (images / parallel) * float(per_image_s) * repetitions
-    # ウォームアップは条件ごとに回るので、条件の周辺費用として数える。
-    cost += float(warmup) * images * float(per_image_s)
+    # ウォームアップも同じ前処理プールを通るので、同じ並列度で割る。
+    cost += float(warmup) * (images / parallel) * float(per_image_s)
     return round(cost, 3)
 
 
@@ -946,10 +954,11 @@ def plan_conditions(conditions: Any, *, budget_s: float, mandatory: Any = MANDAT
     per_condition = estimate or (lambda item: 1.0)
     fixed_s = float(fixed_s)
     # 削減順序の 1 段目: 反復を 1 に落とす（条件そのものは落とさない）。
-    total_now = sum(float(per_condition(item)) for item in items)
+    # 判定には固定費も含める（含めないと「削減すれば収まる」条件が落ちる）。
+    total_now = fixed_s + sum(float(per_condition(item)) for item in items)
     if total_now > budget_s:
         reduced = [reduce_iterations(item) for item in items]
-        total_reduced = sum(float(per_condition(item)) for item in reduced)
+        total_reduced = fixed_s + sum(float(per_condition(item)) for item in reduced)
         if total_reduced < total_now:
             items = reduced
     mandatory_keys = {tuple(m) for m in mandatory}
@@ -1029,8 +1038,12 @@ def validate_legacy_payload(payload: Any) -> list[str]:
             problems.append(f"missing {key}")
     if payload.get("schema") != LEGACY_SCHEMA_VERSION:
         problems.append(f"schema {payload.get('schema')!r} != {LEGACY_SCHEMA_VERSION}")
-    if "provider" in payload and classify_provider_tristate(payload.get("provider")) != payload.get("provider"):
-        problems.append(f"provider {payload.get('provider')!r} is not cuda/directml/cpu")
+    provider = payload.get("provider")
+    if classify_provider_tristate(provider) is None:
+        # null・不明値は provider 不明＝未計測。比較の土台にしない。
+        problems.append(f"provider {provider!r} is not cuda/directml/cpu")
+    elif provider != classify_provider_tristate(provider):
+        problems.append(f"provider {provider!r} is not the schema value cuda/directml/cpu")
     if "results" in payload and not isinstance(payload.get("results"), (dict, list)):
         problems.append("results must be an object or list")
     return problems
@@ -1052,8 +1065,16 @@ def effective_agreement_gate(self_agreement: float | None, *,
     return {"gate": min(cap, self_agreement), "unmeasured": False, "reason": "ok"}
 
 
-def _scores_equal(left: Any, right: Any, *, tolerance: float = 1e-6) -> bool:
-    """丸めたスコアの一致（両方にあるタグだけを比べる）。"""
+def _scores_equal(left: Any, right: Any, *, tolerance: float = 1e-6,
+                  require_present: bool = False) -> bool:
+    """丸めたスコアの一致（両方にあるタグだけを比べる）。
+
+    ``require_present`` が True のとき、両側ともスコアが空なら「一致」ではなく
+    「検証不能」として False を返す（legacy 比較では欠落を一致にしない）。
+    """
+    if require_present and (left is None or right is None):
+        # 片側に scores 自体が無い＝比較不能（空 dict は「タグ無し」の正当な結果）。
+        return False
     left = left if isinstance(left, dict) else {}
     right = right if isinstance(right, dict) else {}
     for tag, value in left.items():
@@ -1096,8 +1117,14 @@ def compare_legacy(legacy: dict[str, Any], current: dict[str, Any]) -> dict[str,
         right = current_results.get(path) or {}
         left_tags = set(left.get("tags") or ())
         right_tags = set(right.get("tags") or ())
+        left_status = left.get("status")
+        right_status = right.get("status")
+        status_matches = bool(left_status) == bool(right_status) and left_status == right_status
+        if not status_matches:
+            status_diff += 1
         if left_tags == right_tags:
-            if _scores_equal(left.get("scores"), right.get("scores")):
+            if status_matches and _scores_equal(left.get("scores"), right.get("scores"),
+                                              require_present=True):
                 same += 1
             else:
                 score_diff += 1
@@ -1110,8 +1137,6 @@ def compare_legacy(legacy: dict[str, Any], current: dict[str, Any]) -> dict[str,
                     score_diff += 1
                 else:
                     threshold_cross += 1
-        if left.get("status") and right.get("status") and left["status"] != right["status"]:
-            status_diff += 1
     agreement = (same / len(paths)) if paths else None
     return {
         "files": len(paths),
@@ -1138,21 +1163,19 @@ def version_compatibility(legacy_env: Any, current_env: Any) -> list[str]:
     problems: list[str] = []
     left = legacy_env if isinstance(legacy_env, dict) else {}
     right = current_env if isinstance(current_env, dict) else {}
-    left_has = any(left.get(key) for key in VERSION_PINNED_KEYS)
-    right_has = any(right.get(key) for key in VERSION_PINNED_KEYS)
-    if not left_has and not right_has:
-        return ["no version information on either side"]
-    if not left_has:
-        return ["no version information in the legacy payload"]
-    if not right_has:
-        return ["no version information in the current payload"]
+    # キーごとに照合する。片側でも欠けていれば「その版は確かめられない」ので
+    # 通さない（版所有のゲートを fail-open にしない）。
     for key in VERSION_PINNED_KEYS:
         before, after = left.get(key), right.get(key)
         if before and after:
             if before != after:
                 problems.append(f"{key} differs: {before} != {after}")
-        elif before or after:
-            problems.append(f"{key} cannot be verified (missing on one side)")
+        elif before:
+            problems.append(f"{key} cannot be verified (missing in the current payload)")
+        elif after:
+            problems.append(f"{key} cannot be verified (missing in the legacy payload)")
+        else:
+            problems.append(f"{key} cannot be verified (missing on both sides)")
     return problems
 
 
@@ -1175,7 +1198,8 @@ def stats_schema() -> dict[str, Any]:
         "coordinator": {
             "keys": [stats_totals_key(state) for state in COORDINATOR_STATES]
                     + ["coordinator_total_s", "coordinator_other_s",
-                       "head_blocked_s", "budget_wait_s", "coordinator_unmeasured"],
+                       "head_blocked_s", "budget_wait_s",
+                       "coordinator_postprocess_s", "coordinator_unmeasured"],
             "nested": {"head_blocked_s": "coordinator_wait_s の内数",
                        "budget_wait_s": "coordinator_wait_s の内数",
                        "coordinator_postprocess_s": "coordinator_inference_s の内数"},
