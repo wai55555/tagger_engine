@@ -199,6 +199,62 @@ def test_progress_reaches_total_after_stop(tmp_path):
     assert progress[-1] == (4, 4)
 
 
+def test_stop_keeps_skipped_existing_only_in_skip_and_resolverless_ask_modes(tmp_path):
+    """停止時の未到達分: 既存txtが skipped_existing になるのは mode=skip と
+    ask（resolver 無し）だけ。既定 overwrite では cancelled になる。"""
+    paths = _paths(tmp_path, ["a_0.png", "b_1.png", "c_2.png"])
+    for path in paths[1:]:
+        Path(str(path)[:-3] + "txt").write_text("old", encoding="utf-8")
+
+    def run_with_mode(mode):
+        state = {"stop": False}
+        hooks = _hooks(tmp_path, [])
+        hooks.mode = mode
+        hooks.exists_fn = lambda output_path: output_path.exists()
+        result = run_tagging(
+            _FakeTagger(), paths, thresholds={}, max_tags={},
+            batch_setting=1, workers_setting=1, hooks=hooks,
+            progress_cb=lambda done, total: state.__setitem__("stop", True),
+            stop_checker=lambda: state["stop"], stats={},
+        )
+        return {item.path.name: item for item in result.items}
+
+    skipped = run_with_mode("skip")
+    assert skipped["b_1.png"].status == "skipped_existing"
+    assert skipped["b_1.png"].reason == "existing txt"
+
+    overwritten = run_with_mode("overwrite")
+    assert overwritten["b_1.png"].status == "cancelled"
+    assert overwritten["b_1.png"].reason == "stopped"
+
+
+def test_empty_thresholds_and_limits_mean_zero_and_the_default_cap():
+    """空の thresholds / max_tags は「モデル既定」ではなく、
+    閾値0.0（スコア床1e-4）と全体上限 DEFAULT_TAG_OUTPUT_CAP。"""
+    from tagger_engine.core import DEFAULT_TAG_OUTPUT_CAP, OnnxTagger, TagMeta
+
+    tagger = object.__new__(OnnxTagger)
+    tagger.tags = [TagMeta(name=f"t{index}", category=TagCategory.GENERAL)
+                   for index in range(3)]
+    tagger._build_tag_arrays()
+    # 全カテゴリ（スロット数ぶん）が 0.0 / 上限なし。
+    assert np.all(tagger._threshold_vector({}) == 0.0)
+    assert np.isnan(tagger._limit_vector({})).all()
+
+    scores = np.array([0.9, 0.5, 5e-5])
+    kept = tagger._predictions_for_row(
+        scores, tagger._threshold_vector({}), tagger._limit_vector({}),
+        DEFAULT_TAG_OUTPUT_CAP, 1e-4)
+    # 閾値0.0でもスコア床1e-4未満は落ちる（=「全部残す」ではない）。
+    assert [prediction.name for prediction in kept] == ["t0", "t1"]
+
+    # カテゴリ上限を渡すと、その合計が全体上限になる。
+    capped = tagger._predictions_for_row(
+        scores, tagger._threshold_vector({}),
+        tagger._limit_vector({TagCategory.GENERAL: 2}), 2, 1e-4)
+    assert len(capped) == 2
+
+
 def test_version_and_effective_values_are_retrievable():
     assert tagger_engine.__version__ == "0.2.0"
     assert tagger_engine.engine_version() == "0.2.0"

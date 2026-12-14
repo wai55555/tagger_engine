@@ -65,8 +65,10 @@ hooks = tagger_engine.PipelineHooks(
 result = tagger_engine.run_tagging(
     built.tagger,
     [Path("sample.png")],
-    thresholds={},  # empty = the model's defaults (see the note below)
-    max_tags={},
+    # Per-category values; a category with no entry uses the GENERAL entry.
+    thresholds={"general": 0.35, "character": 0.45},
+    # Per-category caps; their sum also caps the whole image (see the note below).
+    max_tags={"general": 10, "character": 5},
     workers_setting=2,
     hooks=hooks,
     stop_checker=lambda: False,
@@ -81,14 +83,15 @@ mean "no per-category value at all", and the code then uses:
   for the unlisted categories; with an empty mapping nothing is listed), so
   every tag whose score is above the `1e-4` floor is kept;
 - no per-category limit, so the output is capped only by
-  `DEFAULT_TAG_OUTPUT_CAP` (100 tags per image).
+  `DEFAULT_TAG_OUTPUT_CAP` (100 tags per image). A non-empty `max_tags` also
+  sets the totals: the image-wide cap becomes the sum of the recognised
+  per-category caps (categories without a cap stay unlimited inside it).
 
 `model_default_threshold()` / `model_default_limit()` are not consulted on this
-path — they belong to the model-config helpers. To get usable output, pass the
-values the model expects, for example the seed produced by
-`seed_thresholds_limits(ui_cfg, as_enum=True)` (which yields per-category
-thresholds and caps, including the `1.1` / `0` blocked defaults for
-unconfigured categories).
+path — they belong to the model-config helpers. To get the model's own values,
+pass them explicitly, for example the seed produced by
+`seed_thresholds_limits(ui_cfg, as_enum=True)` (per-category thresholds and
+caps, including the `1.1` / `0` blocked defaults for unconfigured categories).
 
 `build_tagger` returns a `BuildResult` (`tagger`, `entry`, `reason`,
 `model_path`, `kind`) whose `kind` is `ok` / `missing` / `unknown_model` /
@@ -261,11 +264,14 @@ CHANGELOG entry.
   call, so the last reported value is the last processed item and the run can
   end below `total`.
 - On stop (pipeline path) items that were already inferred are still finalized
-  and written out, so completed results are not lost. The remaining items are
-  reported as `cancelled` with reason `stopped`, except items that are
-  duplicates or already-existing outputs: those keep `skipped_duplicate` /
-  `skipped_existing` (and count as `skipped`), because the stop does not make
-  them processable.
+  and written out, so completed results are not lost. The items the stop cannot
+  reach are reported as `cancelled` with reason `stopped`, with two conditions:
+  - duplicates are classified first and keep `skipped_duplicate` (counted as
+    `skipped`) in any mode;
+  - an already-existing output keeps `skipped_existing` only in `mode="skip"`,
+    or in `mode="ask"` when `resolve_ask_fn` is not set. In every other mode —
+    including the default `overwrite` — it is `cancelled` like the rest,
+    because the existence check is not applied after the stop.
 - On stop (serial path) every remaining item — including duplicates and
   already-existing outputs — is reported as `cancelled` with reason `stopped`
   and counted in `errors`/`failed`; the duplicate/existing distinction is not

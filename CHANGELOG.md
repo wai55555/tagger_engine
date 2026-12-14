@@ -6,6 +6,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- The README usage example and its note now state exactly what empty
+  `thresholds` / `max_tags` mean: per-category threshold `0.0` with the `1e-4`
+  score floor, the `DEFAULT_TAG_OUTPUT_CAP` total, and the rule that
+  per-category caps sum into the image-wide cap.
+- The stop contract now scopes `skipped_existing`: an already-existing output
+  keeps it only in `mode="skip"` or resolver-less `mode="ask"`, and is
+  `cancelled` in every other mode; duplicates keep `skipped_duplicate`.
+
 ## [0.2.0] - 2026-12-14
 
 ### Added
