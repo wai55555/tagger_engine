@@ -27,6 +27,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   memory budget acquired in submission order and released on completion, error,
   stop and cancel, single-item oversize execution, and a header-probe failure
   that becomes a `load` error with stringified error text only.
+- Streaming API: `iter_tag_results` returns one `StreamItem` per input in
+  completion order (input order is not guaranteed) from a sized sequence,
+  sharing the ordered pipeline's core (eligibility, preparation pool, pixel
+  budget, one inference attempt per batch including the split retry) and
+  differing only in batch formation, flush, delivery order and the stop/close
+  sweep. Each index is yielded exactly once; a stop yields the rest as
+  `cancelled`, while `close()` / `break` stops submission, waits for running
+  preparations, tears down and drops the rest. `raw_scores=True` returns the
+  float64 score row from the same inference (never a second run), the no-write
+  entry has no ASK/write/accounting hooks, and `stats` is finalised up to the
+  items actually returned (`stream_yielded` / `stream_errors` /
+  `stream_cancelled` / `stream_dropped`). `onnx_threads_setting` never rebuilds
+  the session and a mismatch with the constructed tagger is recorded.
+  `duplicate_output_indices` exposes duplicate-output detection as a pure
+  function separated from the write hook.
+- Bench streaming entry: `python -m tagger_engine.bench run --stream` measures a
+  condition through `iter_tag_results` (recording `first_item_s`,
+  `stream_yielded`, `stream_dropped` and `condition.mode`); the mode is never
+  resumed across batch and streaming payloads.
+- `OnnxTagger.infer_prepared_with_scores` runs one inference and returns both
+  the `TagResult` list and the `infer_prepared_scores` rows (float64 copy).
 
 ### Fixed
 

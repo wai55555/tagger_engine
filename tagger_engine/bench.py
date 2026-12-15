@@ -233,16 +233,53 @@ def _model_config_fingerprint(model_path: Path | None) -> str:
     return measure.content_fingerprint(config)
 
 
+def _collected_from_stream(items, images: list):
+    """ストリーミング結果を比較用の ``TaggingResults`` と同じ形へ詰め替える。
+
+    完了順に届く ``StreamItem`` を入力 index で並べ直し、
+    ``_serialize_results``（識別名 → タグ集合＋状態）をそのまま使えるようにする。
+    """
+    results: list = [None] * len(images)
+    statuses: list = []
+    successes = errors = cancelled = 0
+    for item in items:
+        index = int(getattr(item, "index", -1))
+        if 0 <= index < len(results):
+            results[index] = getattr(item, "result", None)
+        status = str(getattr(item, "status", ""))
+        if status == "success":
+            successes += 1
+        elif status in ("error", "corrupt"):
+            errors += 1
+        elif status == "cancelled":
+            cancelled += 1
+        statuses.append(tagger_engine.ItemStatus(
+            index=index, path=Path(getattr(item, "path", "")), status=status))
+    statuses.sort(key=lambda status: status.index)
+    return tagger_engine.TaggingResults(
+        results=results,
+        statuses=statuses,
+        written=successes,
+        errors=errors + cancelled,
+        stopped_at=None if not cancelled else len(images) - cancelled,
+    )
+
+
 def run_condition(condition: Condition, *, model_id: str, models_root: Path,
                   images: list, base_dir: Path | None = None,
                   resource_root: Path | None = None,
                   fallback_model_path: Path | None = None,
-                  images_root: Path | None = None) -> dict[str, Any]:
+                  images_root: Path | None = None,
+                  mode: str = "batch") -> dict[str, Any]:
     """1 条件を公開 API で計測し、条件・結果・stats を返す。
 
     ``condition.onnx_threads`` はタガー構築と一括 API の両方へ実際に渡す
-    （記録だけして実行に反映しない、を避ける）。
+    （記録だけして実行に反映しない、を避ける）。``mode="stream"`` は
+    ``iter_tag_results`` 経由で計測する（完了順に受け取り、最初の 1 件までの
+    時間も記録する）。``mode`` が違う run 同士は同じ条件として比較しない。
     """
+    if mode not in ("batch", "stream"):
+        raise ValueError(f"unknown bench mode: {mode!r}")
     build_started = time.perf_counter()
     built = tagger_engine.build_tagger(
         model_id, models_root,
@@ -289,11 +326,19 @@ def run_condition(condition: Condition, *, model_id: str, models_root: Path,
 
     warmup_start = time.perf_counter()
     for _ in range(max(0, int(condition.warmup))):
-        tagger_engine.collect_tag_results(
-            tagger, images, thresholds=condition.thresholds, max_tags=condition.max_tags,
-            batch_setting=condition.batch, workers_setting=condition.workers,
-            onnx_threads_setting=condition.onnx_threads,
-        )
+        if mode == "stream":
+            for _item in tagger_engine.iter_tag_results(
+                    tagger, images, thresholds=condition.thresholds,
+                    max_tags=condition.max_tags,
+                    batch_setting=condition.batch, workers_setting=condition.workers,
+                    onnx_threads_setting=condition.onnx_threads):
+                pass
+        else:
+            tagger_engine.collect_tag_results(
+                tagger, images, thresholds=condition.thresholds, max_tags=condition.max_tags,
+                batch_setting=condition.batch, workers_setting=condition.workers,
+                onnx_threads_setting=condition.onnx_threads,
+            )
     warmup_s = time.perf_counter() - warmup_start
 
     iterations: list[dict[str, Any]] = []
@@ -301,24 +346,44 @@ def run_condition(condition: Condition, *, model_id: str, models_root: Path,
     stats_per_iteration: list[dict[str, Any]] = []
     for _ in range(max(1, int(condition.iterations))):
         stats = {}
+        first_item_s = None
         started = time.perf_counter()
-        collected = tagger_engine.collect_tag_results(
-            tagger, images, thresholds=condition.thresholds, max_tags=condition.max_tags,
-            batch_setting=condition.batch, workers_setting=condition.workers,
-            onnx_threads_setting=condition.onnx_threads,
-            stats=stats,
-        )
+        if mode == "stream":
+            streamed = []
+            for item in tagger_engine.iter_tag_results(
+                    tagger, images, thresholds=condition.thresholds,
+                    max_tags=condition.max_tags,
+                    batch_setting=condition.batch, workers_setting=condition.workers,
+                    onnx_threads_setting=condition.onnx_threads, stats=stats):
+                if first_item_s is None:
+                    first_item_s = time.perf_counter() - started
+                streamed.append(item)
+            collected = _collected_from_stream(streamed, images)
+        else:
+            collected = tagger_engine.collect_tag_results(
+                tagger, images, thresholds=condition.thresholds, max_tags=condition.max_tags,
+                batch_setting=condition.batch, workers_setting=condition.workers,
+                onnx_threads_setting=condition.onnx_threads,
+                stats=stats,
+            )
         wall_s = time.perf_counter() - started
         per_file = _serialize_results(collected, images, root=images_root)
         stats_per_iteration.append(json.loads(json.dumps(stats)))
-        iterations.append({
+        iteration = {
             "wall_s": round(wall_s, 6),
             "written": collected.written,
             "errors": collected.errors,
             "effective_batch": collected.effective_batch,
             "effective_workers": collected.effective_workers,
             "files": per_file,
-        })
+        }
+        if mode == "stream":
+            # 最初の 1 件までの時間と、yield 済み・破棄件数（部分集計の確認用）。
+            iteration["first_item_s"] = (round(first_item_s, 6)
+                                         if first_item_s is not None else None)
+            iteration["stream_yielded"] = stats.get("stream_yielded")
+            iteration["stream_dropped"] = stats.get("stream_dropped")
+        iterations.append(iteration)
 
     # 自己一致率: 反復が 2 回以上あるときだけ定義できる（無ければ未計測）。
     self_agreement = None
@@ -359,6 +424,9 @@ def run_condition(condition: Condition, *, model_id: str, models_root: Path,
             "iterations": condition.iterations,
             "thresholds": measure.threshables(condition.thresholds),
             "max_tags": measure.threshables(condition.max_tags),
+            # 一括（collect）とストリーミング（iter）は別の計測モード。
+            # 条件指紋を変えない代わりにここへ記録し、混在比較を避ける。
+            "mode": mode,
         },
         "condition_fingerprint": measure.condition_fingerprint(
             batch=condition.batch, workers=condition.workers, provider=condition.provider,
@@ -384,6 +452,7 @@ def run_condition(condition: Condition, *, model_id: str, models_root: Path,
         "model_id": model_id,
         "model_path": str(built.model_path) if built.model_path else None,
         "provider": condition.provider,
+        "mode": mode,
         "effective_provider": effective,
         "effective_batch": last.get("effective_batch"),
         "effective_workers": last.get("effective_workers"),
@@ -532,6 +601,9 @@ def main(argv: list[str] | None = None) -> int:
 
     run_parser = sub.add_parser("run", help="1 条件を計測する")
     _add_common(run_parser)
+    run_parser.add_argument(
+        "--stream", action="store_true",
+        help="iter_tag_results 経由で計測する（完了順・最初の1件までの時間も記録）")
     compare_parser = sub.add_parser("compare", help="legacy と比較する")
     compare_parser.add_argument("--legacy", required=True)
     compare_parser.add_argument("--current", required=True)
@@ -580,6 +652,7 @@ def main(argv: list[str] | None = None) -> int:
         resource_root=Path(args.resource_root) if args.resource_root else None,
         fallback_model_path=(Path(args.fallback_model_path)
                              if args.fallback_model_path else None),
+        mode="stream" if args.stream else "batch",
     )
     if not run.get("ok"):
         print(json.dumps(run, ensure_ascii=False, indent=2), file=sys.stderr)
@@ -592,6 +665,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.resume:
         stored = load_payload(Path(args.resume))
         ok, reasons = resume_check(stored, payload)
+        stored_mode = (stored.get("run") or {}).get("mode", "batch")
+        current_mode = (payload.get("run") or {}).get("mode", "batch")
+        if stored_mode != current_mode:
+            # 一括とストリーミングは別の計測モード（同じ条件指紋でも値が混ざる）。
+            ok = False
+            reasons.append(f"measurement mode differs (stored {stored_mode!r}, "
+                           f"current {current_mode!r})")
         if not ok:
             print("refusing to resume: " + "; ".join(reasons), file=sys.stderr)
             return 3
@@ -653,6 +733,7 @@ def main(argv: list[str] | None = None) -> int:
         "written": last.get("written"),
         "errors": last.get("errors"),
         "self_agreement": self_agreement,
+        "mode": run.get("mode", "batch"),
         "stats_keys": sorted(run["contract"]["stats"]),
         "estimated_s": estimated_s,
         "comparison": comparison,

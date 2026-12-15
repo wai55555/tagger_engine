@@ -27,6 +27,7 @@ from .core import (
     log_dbg,
     resolve_batch_workers,
 )
+from .core import np as _np
 from .providers import classify_provider
 
 PROGRESS_SIGNAL_BUDGET = 200
@@ -123,6 +124,45 @@ def _duplicate_indices(image_paths, output_path_for, *, casefold: bool = True) -
         if first != index:
             duplicates[index] = first
     return duplicates
+
+
+def duplicate_output_indices(image_paths, output_path_for, *,
+                             casefold: bool = True) -> dict[int, int]:
+    """同じ出力先へ書こうとする入力を検出する（書込フックから切り離した純関数）。
+
+    戻り値は ``{重複した index: 最初に現れた index}``。書込の要否・重複の処分
+    （skip するか、別名にするか、そのまま書くか）は利用側の責任で、ここでは
+    何も書かない・何もスキップしない。``output_path_for`` は 1 引数の callable。
+    ``casefold=False`` は出力パスの大文字小文字を区別する（同名別拡張子の
+    テキスト出力を別物として扱う場合）。
+    """
+    return _duplicate_indices(image_paths, output_path_for, casefold=casefold)
+
+
+@dataclass(frozen=True)
+class StreamItem:
+    """``iter_tag_results`` が完了順に返す 1 件。
+
+    ``status`` は ``"success"``（タグ付け完了）／``"corrupt"``（画像読込失敗）／
+    ``"error"``（推論失敗・非対応モデル）／``"cancelled"``（停止で推論しなかった）。
+    ``result`` は成功時のみ ``TagResult``。``scores`` は ``raw_scores=True`` の
+    ときだけ、``infer_prepared_scores`` の対応する行の float64 コピー
+    （長さ＝タグ数）が入る。``error`` は例外オブジェクトではなく
+    ``"型名: メッセージ"`` の文字列だけを持つ（例外を保持しない）。
+    """
+    index: int
+    path: Path
+    status: str
+    result: Any = None
+    scores: Any = None
+    error: str = ""
+
+
+def _describe_error(cause) -> str:
+    """例外を保持せずに済む文字列化（型名とメッセージだけ）。"""
+    if cause is None:
+        return ""
+    return f"{type(cause).__name__}: {cause}"
 
 
 @dataclass
@@ -260,7 +300,8 @@ class _TaggingPipeline:
 
     def __init__(self, *, tagger, image_paths, thresholds, max_tags,
                  batch_setting, workers_setting, onnx_threads_setting, hooks,
-                 progress_cb, stop_checker, failed_paths, stats, unsupported_reason=None):
+                 progress_cb, stop_checker, failed_paths, stats, unsupported_reason=None,
+                 detect_duplicates: bool = True):
         self.tagger = tagger
         self.hooks = hooks
         self.thresholds = thresholds
@@ -280,8 +321,12 @@ class _TaggingPipeline:
         self.total = len(self.image_paths)
         self.step = _progress_step_for(self.total) if self.total else 1
         self.result = PipelineResult(total=self.total)
-        self.duplicates = _duplicate_indices(self.image_paths, self._output_for,
-                                             casefold=hooks.duplicate_casefold)
+        # 重複検出は「同じ出力先へ書くか」の判定。書込を持たない入口
+        # （iter_tag_results）は同じ入力パスでも別件として扱うため切れる。
+        self.duplicates = (
+            _duplicate_indices(self.image_paths, self._output_for,
+                               casefold=hooks.duplicate_casefold)
+            if detect_duplicates else {})
         self.seen_failed: set[Path] = set(failed_paths or ())
 
         self.contexts: dict[int, EngineItemContext] = {}
@@ -336,6 +381,9 @@ class _TaggingPipeline:
         provider_class = classify_provider(str(getattr(tagger, "effective_provider", "") or ""))
         self.provider_class = provider_class
         onnx_threads = _normalize_onnx_threads(onnx_threads_setting)
+        self.onnx_threads_setting = onnx_threads
+        # 入力順の先頭閉塞を計測するか（ストリーミング版は False）。
+        self.report_head_blocked = True
         if unsupported_reason:
             # 非対応モデルでは自動値計算を行わず、基準バッチは1に固定する
             # （適格判定差の上限もこの基準で決まる）。
@@ -757,7 +805,10 @@ class _TaggingPipeline:
 
     def _wait_some(self) -> None:
         if self.futures:
-            head_blocked = bool(self.prepared and self.head not in self.prepared)
+            # 先頭閉塞は入力順に処分する入口だけの概念（ストリーミング版は
+            # 完了順に返すため計上しない）。
+            head_blocked = bool(self.report_head_blocked
+                                and self.prepared and self.head not in self.prepared)
             budget_blocked = bool(getattr(self, "_budget_waiting", False))
             wait_start = perf_counter()
             try:
@@ -847,12 +898,7 @@ class _TaggingPipeline:
         retry: tuple[list[int], bool] | None = None
         retry_discard_memory = False
         try:
-            results = self.tagger.infer_prepared(
-                items,
-                thresholds=self.thresholds,
-                max_tags=self.max_tags,
-                stats=self.stats,
-            )
+            results, scores = self._run_inference(items)
             if len(results) != len(items):
                 raise ValueError(f"infer_prepared returned {len(results)} results for {len(items)} items")
         except Exception as e:
@@ -888,8 +934,7 @@ class _TaggingPipeline:
                     if self.stats is not None:
                         self.stats['final_cap'] = 0
                     raise _PipelineUnsupportedNow(batch, e, reason) from e
-                idx = batch[0]
-                self.dispositions[idx] = ("error", self.contexts[idx], {"cause": e, "prep": items[0]})
+                self._deliver_failure(batch[0], e, items[0])
                 return
             # 分割して再試行するため、準備済みアイテムを戻す（前処理統計は
             # 成功した消費時・最終処分時にだけ数える）。再試行自体はexcept
@@ -914,10 +959,31 @@ class _TaggingPipeline:
             self._attempt_infer(retry_batch[mid:])
             return
 
-        # 成功: 書込と最終処分を入力順に行う。途中の保持分も順に処分する。
+        # 成功: 配送（順序保証版は入力順に書込、ストリーミング版は即時に返す）。
         self._any_inference_success = True
         for _item in items:
             self._add_prep_stats(_item)
+        self._deliver_outcomes(batch, results, items, scores)
+
+    # --- 配送の差し替え点 ---------------------------------------------------
+    def _run_inference(self, items):
+        """1 バッチ分の推論を実行する（戻り値は ``(結果列, スコア行 or None)``）。
+
+        ストリーミング版は ``raw_scores`` のときに 1 回の推論で両方を取る。
+        """
+        return (self.tagger.infer_prepared(
+            items,
+            thresholds=self.thresholds,
+            max_tags=self.max_tags,
+            stats=self.stats,
+        ), None)
+
+    def _deliver_failure(self, idx: int, cause, prep) -> None:
+        """1 件分の推論失敗を処分する（順序保証版は入力順の保留へ積む）。"""
+        self.dispositions[idx] = ("error", self.contexts[idx], {"cause": cause, "prep": prep})
+
+    def _deliver_outcomes(self, batch, results, items, scores) -> None:
+        """成功した推論結果を配送する（順序保証版は入力順に書込から最終処分まで）。"""
         outcomes = {idx: results[pos] for pos, idx in enumerate(batch)}
         idx = self.head
         last = batch[-1]
@@ -1057,45 +1123,52 @@ class _TaggingPipeline:
             _fatal = True
             raise
         finally:
-            with self.clock.state("teardown"):
-                if self.executor is not None:
-                    # 停止・致命的例外では未実行 future を捨てる。正常終了時は全て完了済み。
-                    stopped = self.result.stopped_at is not None
-                    self.executor.shutdown(wait=True, cancel_futures=stopped or _fatal)
-                    self.executor = None
-                # デコードが終わった時点で漏れを数える（安全解放の前に測る）。
-                #   (a) 完了済み（future から消えた）のに解放記録が無い取得分
-                #   (b) 解放呼び出し自体が無く、バジェット側の残量が追跡分より多い分
-                # 実行中の future は正当な保持なので漏れではない。
-                unreleased_done = sum(
-                    int(amount) for idx, amount in self.budget_held.items()
-                    if idx not in self.futures)
-                untracked = 0
-                if self.budget is not None:
-                    tracked = sum(int(amount) for amount in self.budget_held.values())
-                    untracked = max(0, int(self.budget.reserved_bytes) - tracked)
-                self._budget_leaked = unreleased_done + untracked
-                for idx in list(self.budget_held):
-                    self._release_budget(idx)
-                if self.budget is not None:
-                    # 台帳が合わない分はもう追えないので、run 終了時に残量を捨てる。
-                    self.budget.reserved_bytes = 0
-                if self.stats is not None and self.first_submit_at is not None and self.last_collect_at is not None:
-                    self.stats['preprocess_wall_s'] = max(
-                        float(self.stats.get('preprocess_wall_s', 0.0)),
-                        self.last_collect_at - self.first_submit_at,
-                    )
-            if self.stats is not None:
-                merged = measure_stats(self.clock, self.budget, self.queue_depth_max,
-                                       leaked_bytes=getattr(self, "_budget_leaked", None))
-                # 後処理は inference 状態の内数（core が測った postprocess_s の
-                # **この run の増分**）。呼び出し側が stats dict を使い回しても
-                # 前 run 分が混ざらない。
-                merged["coordinator_postprocess_s"] = round(
-                    max(0.0, float(self.stats.get("postprocess_s", 0.0))
-                        - float(self._stats_at_start.get("postprocess_s", 0.0))), 6)
-                self.stats.update(merged)
+            self._teardown(fatal=_fatal)
         return self.result.changes
+
+    def _teardown(self, *, fatal: bool = False) -> None:
+        """実行資源の解放と計測の確定（1 回だけ・複数入口で共用）。"""
+        if getattr(self, "_torn_down", False):
+            return
+        self._torn_down = True
+        with self.clock.state("teardown"):
+            if self.executor is not None:
+                # 停止・致命的例外では未実行 future を捨てる。正常終了時は全て完了済み。
+                stopped = self.result.stopped_at is not None
+                self.executor.shutdown(wait=True, cancel_futures=stopped or fatal)
+                self.executor = None
+            # デコードが終わった時点で漏れを数える（安全解放の前に測る）。
+            #   (a) 完了済み（future から消えた）のに解放記録が無い取得分
+            #   (b) 解放呼び出し自体が無く、バジェット側の残量が追跡分より多い分
+            # 実行中の future は正当な保持なので漏れではない。
+            unreleased_done = sum(
+                int(amount) for idx, amount in self.budget_held.items()
+                if idx not in self.futures)
+            untracked = 0
+            if self.budget is not None:
+                tracked = sum(int(amount) for amount in self.budget_held.values())
+                untracked = max(0, int(self.budget.reserved_bytes) - tracked)
+            self._budget_leaked = unreleased_done + untracked
+            for idx in list(self.budget_held):
+                self._release_budget(idx)
+            if self.budget is not None:
+                # 台帳が合わない分はもう追えないので、run 終了時に残量を捨てる。
+                self.budget.reserved_bytes = 0
+            if self.stats is not None and self.first_submit_at is not None and self.last_collect_at is not None:
+                self.stats['preprocess_wall_s'] = max(
+                    float(self.stats.get('preprocess_wall_s', 0.0)),
+                    self.last_collect_at - self.first_submit_at,
+                )
+        if self.stats is not None:
+            merged = measure_stats(self.clock, self.budget, self.queue_depth_max,
+                                   leaked_bytes=getattr(self, "_budget_leaked", None))
+            # 後処理は inference 状態の内数（core が測った postprocess_s の
+            # **この run の増分**）。呼び出し側が stats dict を使い回しても
+            # 前 run 分が混ざらない。
+            merged["coordinator_postprocess_s"] = round(
+                max(0.0, float(self.stats.get("postprocess_s", 0.0))
+                    - float(self._stats_at_start.get("postprocess_s", 0.0))), 6)
+            self.stats.update(merged)
 
     def _run_loop(self) -> None:
         while self.head < self.total:
@@ -1320,6 +1393,507 @@ def run_tagging(
     )
 
 
+def _stream_hooks() -> PipelineHooks:
+    """ストリーミング用のフック（書込・ASK・既存判定を持たない）。
+
+    出力先・既存判定・書込を一切使わないため、``exists_fn`` は常に False、
+    ``write_fn`` は呼ばれない（呼ばれても書かない）。重複検出は「同じ出力先へ
+    書くか」の判定なので、書込を持たないこの入口では無効化する
+    （同じ入力パスを 2 回渡しても 2 件として返す）。
+    """
+    def _unused_write(ctx, tag_result, account):
+        raise RuntimeError("iter_tag_results does not write outputs")
+
+    return PipelineHooks(
+        output_path_for=lambda p: Path(p),
+        relative_path_for=lambda p: Path(p).name,
+        exists_fn=lambda p: False,
+        write_fn=_unused_write,
+        mode="overwrite",
+        duplicate_casefold=False,
+    )
+
+
+def _infer_with_scores(tagger, items, thresholds, max_tags, stats):
+    """1 回の推論で TagResult 列とスコア行の両方を取る（二重推論しない）。"""
+    combined: Any = getattr(tagger, "infer_prepared_with_scores", None)
+    if callable(combined):
+        outcome: Any = combined(
+            items, thresholds=thresholds, max_tags=max_tags, stats=stats)
+        return list(outcome[0]), _np.asarray(outcome[1], dtype=_np.float64)
+    scores_fn: Any = getattr(tagger, "infer_prepared_scores", None)
+    post: Any = getattr(tagger, "_postprocess_scores", None)
+    if callable(scores_fn) and callable(post):
+        # 生スコア入口と選別だけを持つタガーも、推論 1 回で両方を出せる。
+        scores: Any = _np.asarray(scores_fn(items), dtype=_np.float64)
+        selected: Any = post(scores, thresholds, max_tags)
+        return list(selected), scores
+    raise TypeError(
+        "raw_scores=True needs a tagger that returns the score rows from the same "
+        "inference (infer_prepared_with_scores, or infer_prepared_scores together "
+        "with _postprocess_scores); refusing to run the model twice")
+
+
+def _scores_capable(tagger) -> bool:
+    if callable(getattr(tagger, "infer_prepared_with_scores", None)):
+        return True
+    return (callable(getattr(tagger, "infer_prepared_scores", None))
+            and callable(getattr(tagger, "_postprocess_scores", None)))
+
+
+class _StreamingPipeline(_TaggingPipeline):
+    """完了順ストリーミングのコーディネータ（順序保証版と核を共有する）。
+
+    順序保証版（``_TaggingPipeline.run``）と**共有する核**（同じ実装をそのまま
+    呼ぶ。二重実装しない）:
+      - 適格判定（``_eligibility``）と投入前の門（``_prepare_gate``）
+      - 前処理プール（``_submit`` / ``_collect_done``）と実行資源の後片付け
+        （``_teardown`` / ``measure_stats``）
+      - 1 バッチ分の推論試行（``_attempt_infer``）: 失敗時の分割再試行、上限の
+        半減（``cap``）、固定バッチ失敗・後発非対応化の分類
+      - 画素バジェットの取得・解放の順序（投入時に取得、デコード完了で解放、
+        停止・例外では ``_teardown`` が残りを解放）
+      - 1 件分のエラー分類（読込失敗 → ``corrupt``、推論失敗 → ``error``、
+        例外オブジェクトは保持せず文字列だけを持つ）
+
+    **分岐する状態機械**（このクラスで定義する。不変条件は順序保証版と同じ）:
+      - バッチ形成: 先頭 index の連続区間ではなく、準備済みの任意の index から
+        ``cap`` 件まで（先頭件が遅くても後続が先に推論される）。
+        1 件の index は 1 回だけ推論され、1 回だけ返る。
+      - flush 条件: ``cap`` 到達 / 前処理がもう増えない / ウィンドウが塞がった。
+      - 背圧: 未配送分が残っている間は新規推論を始めない。前処理の投入は順序
+        保証版と同じウィンドウ上限（件数 ``window_cap`` と推定バイト数
+        ``byte_cap``）で止まり、入力全件は保持しない（保持するのは入力列と
+        ウィンドウ内の準備済み・実行中の分だけ）。
+      - エラー処分: 件単位で ``status`` として返し、全体を止めない。
+      - 予約解放: 投入時に予約し、回収・配送・破棄の各経路で 1 回だけ解放する
+        （``_release_reservation`` / ``_release_budget`` は冪等）。
+      - 停止掃引: ``stop_checker`` が真なら新規投入と推論を止め、未配送分を
+        ``cancelled`` として 1 回ずつ返す（投入済み future は完了を待って捨てる）。
+      - 致命的例外時の後片付け: ``MemoryError`` 等は ``_teardown`` で実行中の
+        前処理を完了させてから解放し、そのまま呼び出し側へ伝播する
+        （順序保証版と同じ意味論。新しい意味論は作らない）。
+      - ``close()`` / ``break`` / 消費側例外: 新規投入を止め、実行中の前処理の
+        完了を待ち、後片付けしてから未 yield 分を破棄する（件数だけ記録）。
+    """
+
+    def __init__(self, *, raw_scores: bool = False, **kwargs):
+        super().__init__(detect_duplicates=False, **kwargs)
+        if raw_scores and not _scores_capable(self.tagger):
+            # 途中まで返してから落ちないよう、最初の一歩で明示的に失敗させる。
+            raise TypeError(
+                "raw_scores=True needs a tagger that returns the score rows from the "
+                "same inference (infer_prepared_with_scores, or infer_prepared_scores "
+                "together with _postprocess_scores); refusing to run the model twice")
+        self.raw_scores = bool(raw_scores)
+        self._ready: deque[StreamItem] = deque()
+        self._delivered: set[int] = set()
+        self._yielded = 0
+        self._error_items = 0
+        self._cancelled_items = 0
+        self._finished = False
+        self.report_head_blocked = False
+        if self.stats is not None:
+            self.stats["stream"] = True
+            self.stats["stream_raw_scores"] = self.raw_scores
+            self.stats["effective_batch"] = self.base_batch
+            self.stats["effective_workers"] = self.workers
+            session_threads = getattr(self.tagger, "onnx_threads", None)
+            setting = int(self.onnx_threads_setting)
+            if session_threads is not None:
+                try:
+                    session_threads = int(session_threads)
+                except (TypeError, ValueError):
+                    session_threads = None
+            if session_threads is not None:
+                # 設定値はセッションのスレッド数を変えない（構築済みの値のまま）。
+                # ここでは「自動ワーカー数の入力」として使われた値との不一致だけを
+                # 記録する（セッションを作り直さない）。
+                mismatch = setting != session_threads
+                self.stats["stream_onnx_threads_mismatch"] = mismatch
+                if mismatch:
+                    self.stats["onnx_threads_setting"] = setting
+                    self.stats["onnx_threads_session"] = session_threads
+
+    # --- 分岐点: バッチ形成と flush ----------------------------------------
+    def _collect_batch(self) -> list[int]:
+        if not self.prepared:
+            return []
+        return sorted(self.prepared)[:self.cap]
+
+    def _flush_allowed(self, batch: list[int]) -> bool:
+        if not batch:
+            return False
+        if len(batch) >= self.cap:
+            return True
+        if not self.futures:
+            # これ以上は増えない（投入待ちや適格判定待ちが残っていても、
+            # 前処理が動いていない以上ここで出さないと止まる）。
+            return True
+        if self.reserved_bytes >= self.byte_cap:
+            return True
+        return not self._window_allows()
+
+    # --- 分岐点: 配送 -------------------------------------------------------
+    def _run_inference(self, items):
+        if not self.raw_scores:
+            return super()._run_inference(items)
+        return _infer_with_scores(self.tagger, items, self.thresholds, self.max_tags, self.stats)
+
+    def _deliver_failure(self, idx: int, cause, prep) -> None:
+        self._push_error(idx, cause, prep)
+
+    def _deliver_outcomes(self, batch, results, items, scores) -> None:
+        for pos, idx in enumerate(batch):
+            row = None
+            if scores is not None:
+                # infer_prepared_scores の対応する行と同じ値の float64 コピー。
+                row = _np.array(scores[pos], dtype=_np.float64, copy=True)
+            self._ready.append(StreamItem(
+                index=idx, path=self.image_paths[idx], status="success",
+                result=results[pos], scores=row))
+
+    def _push_error(self, idx: int, cause, prep=None) -> None:
+        if prep is not None:
+            self._add_prep_stats(prep)
+        self._mark_failed(self.image_paths[idx])
+        status = "corrupt" if (prep is not None and prep.error_kind == "load") else "error"
+        self._ready.append(StreamItem(
+            index=idx, path=self.image_paths[idx], status=status,
+            error=_describe_error(cause)))
+
+    def _drain_dispositions(self) -> None:
+        """分類済みの保留（重複・既存・非対応）を配送キューへ移す。"""
+        for idx in sorted(self.dispositions):
+            kind, _ctx, payload = self.dispositions.pop(idx)
+            if kind == "duplicate":
+                self._ready.append(StreamItem(
+                    index=idx, path=self.image_paths[idx], status="skipped_duplicate",
+                    error=f"duplicate of index {self.duplicates.get(idx)}"))
+            elif kind == "existing_skip":
+                self._ready.append(StreamItem(
+                    index=idx, path=self.image_paths[idx], status="skipped_existing",
+                    error="existing txt"))
+            else:
+                prep = payload.get("prep") if isinstance(payload, dict) else None
+                cause = payload.get("cause") if isinstance(payload, dict) else None
+                self._push_error(idx, cause, prep)
+            self._release_reservation(idx)
+
+    # --- 停止・致命的例外の掃引 --------------------------------------------
+    def _stop_and_sweep(self) -> None:
+        """停止時に、未配送分を ``cancelled`` として 1 回ずつ返す。"""
+        self.result.stopped_at = self.elig_ptr
+        # 実行中の前処理は teardown で完了を待つ（結果は捨てる）。
+        for idx in list(self.futures):
+            self.futures.pop(idx)
+            self._release_budget(idx)
+        for idx in list(self.prepared):
+            self.prepared.pop(idx)
+            self._release_reservation(idx)
+        self.pending_submit.clear()
+        for idx in list(self.budget_held):
+            self._release_budget(idx)
+        for idx in list(self.dispositions):
+            self.dispositions.pop(idx)
+            self._release_reservation(idx)
+        # 計算済みでも未 yield の分は破棄する（書込を持たない入口でも、
+        # 停止後に新しい結果を積まない＝順序保証版と同じ「停止後は書かない」）。
+        self._ready.clear()
+        for idx in range(self.total):
+            if idx in self._delivered:
+                continue
+            self._ready.append(StreamItem(
+                index=idx, path=self.image_paths[idx], status="cancelled",
+                error="stopped"))
+        self._finished = True
+
+    def _errorize_remaining(self, batch_indices, cause, reason: str) -> None:
+        """後発の推論不能（固定バッチ失敗・非対応化）で残りを error にする。"""
+        self.inference_disabled = True
+        self.inference_disabled_reason = reason or "inference failed"
+        dropped: dict[int, Any] = {}
+        for idx in list(self.prepared):
+            dropped[idx] = self.prepared.pop(idx)
+            self._release_reservation(idx)
+        for idx in list(self.futures):
+            dropped.setdefault(idx, None)
+            self.futures.pop(idx)
+            self._release_budget(idx)
+        for idx in list(self.pending_submit):
+            dropped.setdefault(idx, None)
+        self.pending_submit.clear()
+        for idx in batch_indices:
+            dropped.setdefault(idx, None)
+        self._drain_dispositions()
+        for idx in sorted(dropped):
+            if idx in self._delivered:
+                continue
+            self._push_error(idx, cause, dropped[idx])
+        # 未判定の残りも入力順に分類して error にする（新規の推論は始めない）。
+        while self.elig_ptr < self.total:
+            idx = self.elig_ptr
+            self._eligibility(idx)
+            self.elig_ptr += 1
+            if idx in self.dispositions:
+                continue
+            self._push_error(idx, cause, None)
+        self._drain_dispositions()
+        self._finished = True
+
+    # --- 進行 ---------------------------------------------------------------
+    def _complete(self) -> bool:
+        return (self._finished
+                or (self.elig_ptr >= self.total and not self.futures
+                    and not self.prepared and not self.pending_submit
+                    and not self.dispositions))
+
+    def _advance(self) -> None:
+        """1 ステップだけ進める（投入 → 適格判定 → 回収 → 推論）。"""
+        while True:
+            if self.pending_submit and self._window_allows():
+                idx = self.pending_submit[0]
+                if self._stopped():
+                    raise _PipelineStop()
+                gate = self._prepare_gate(idx)
+                if gate == "budget_wait":
+                    break
+                self.pending_submit.popleft()
+                if gate == "ok":
+                    self._submit(idx)
+                continue
+            if self._stopped():
+                raise _PipelineStop()
+            if self.elig_ptr >= self.total:
+                break
+            if not self._window_allows() and not self.inference_disabled:
+                break
+            idx = self.elig_ptr
+            self._eligibility(idx)
+            self.elig_ptr += 1
+            if idx in self.dispositions:
+                continue
+            gate = self._prepare_gate(idx)
+            if gate == "budget_wait":
+                self.pending_submit.appendleft(idx)
+                break
+            if gate == "ok":
+                self._submit(idx)
+        self._drain_dispositions()
+        self._collect_done()
+        self._drain_dispositions()
+        batch = self._collect_batch()
+        if batch and self._flush_allowed(batch):
+            with self.clock.state("inference"):
+                self._attempt_infer(batch)
+            self._drain_dispositions()
+            return
+        if self.futures:
+            self._wait_some_checked()
+            self._drain_dispositions()
+            return
+        if self.pending_submit and self._window_allows():
+            return
+        if not self.prepared and not self.futures and not self.pending_submit:
+            if self.elig_ptr >= self.total:
+                return
+            raise RuntimeError("streaming pipeline made no progress")
+
+    def stream(self):
+        """完了順に ``StreamItem`` を返すジェネレータ。
+
+        ``close()``（消費側の ``break`` / 例外 / ``GeneratorExit``）では、
+        新規投入を止め、実行中の前処理の完了を待ってから後片付けし、
+        未 yield 分は破棄して ``stats`` に件数だけ残す。
+        """
+        _fatal = False
+        self.clock.start()
+        try:
+            while True:
+                if self._ready:
+                    item = self._ready.popleft()
+                    self._delivered.add(item.index)
+                    self._yielded += 1
+                    if item.status in ("error", "corrupt"):
+                        self._error_items += 1
+                    elif item.status == "cancelled":
+                        self._cancelled_items += 1
+                    yield item
+                    continue
+                if self._complete():
+                    break
+                self._advance()
+        except _PipelineStop:
+            self._emit_stop_once()
+            with self.clock.state("other"):
+                self._stop_and_sweep()
+            while self._ready:
+                item = self._ready.popleft()
+                self._delivered.add(item.index)
+                self._yielded += 1
+                if item.status == "cancelled":
+                    self._cancelled_items += 1
+                yield item
+        except (_PipelineFixedFailure, _PipelineUnsupportedNow) as stalled:
+            cause = getattr(stalled, "cause", None) or stalled
+            reason = getattr(stalled, "reason", None) or str(cause)
+            with self.clock.state("other"):
+                self._errorize_remaining(
+                    getattr(stalled, "batch_indices", []), cause, reason)
+            while self._ready:
+                item = self._ready.popleft()
+                self._delivered.add(item.index)
+                self._yielded += 1
+                if item.status in ("error", "corrupt"):
+                    self._error_items += 1
+                yield item
+        except BaseException:
+            _fatal = True
+            raise
+        finally:
+            self._teardown(fatal=_fatal)
+            if self.stats is not None:
+                # 部分集計: yield 済み分までを確定し、残りは破棄件数として残す。
+                self.stats["stream_yielded"] = self._yielded
+                self.stats["stream_errors"] = self._error_items
+                self.stats["stream_cancelled"] = self._cancelled_items
+                self.stats["stream_dropped"] = max(0, self.total - len(self._delivered))
+
+
+def _iter_serial_results(tagger, paths, *, thresholds, max_tags, stop_checker, stats):
+    """パイプライン非対応タガー向けのストリーミング（1 件ずつ直列に処理する）。
+
+    並列化はしないが、1 件処理するたびに返すので全件をメモリに貯めない。
+    分類（``corrupt`` / ``error``）と停止時の ``cancelled`` は直列の一括経路と
+    同じ規則。
+    """
+    total = len(paths)
+    if stats is not None:
+        stats.setdefault("effective_batch", 1)
+        stats.setdefault("effective_workers", 1)
+        stats.setdefault("final_cap", 1)
+        stats["stream"] = True
+        stats["stream_raw_scores"] = False
+        stats["stream_onnx_threads_mismatch"] = False
+    yielded = 0
+    errors = 0
+    cancelled = 0
+    stopped_at: int | None = None
+    try:
+        for idx, path in enumerate(paths):
+            if stop_checker and stop_checker():
+                stopped_at = idx
+                for rest in range(idx, total):
+                    cancelled += 1
+                    yielded += 1
+                    yield StreamItem(index=rest, path=paths[rest], status="cancelled",
+                                     error="stopped")
+                return
+            tag_result, error_kind, cause = _serial_infer_one(
+                tagger, path, thresholds=thresholds, max_tags=max_tags)
+            yielded += 1
+            if tag_result is None:
+                errors += 1
+                yield StreamItem(
+                    index=idx, path=path,
+                    status="corrupt" if error_kind == "load" else "error",
+                    error=_describe_error(cause))
+            else:
+                yield StreamItem(index=idx, path=path, status="success", result=tag_result)
+    finally:
+        if stats is not None:
+            stats["stream_yielded"] = yielded
+            stats["stream_errors"] = errors
+            stats["stream_cancelled"] = cancelled
+            stats["stream_dropped"] = max(0, total - yielded)
+            if stopped_at is not None:
+                stats["stopped_at"] = stopped_at
+
+
+def iter_tag_results(
+    tagger,
+    image_paths,
+    *,
+    thresholds=None,
+    max_tags=None,
+    batch_setting=0,
+    workers_setting=0,
+    onnx_threads_setting=0,
+    stop_checker=None,
+    raw_scores=False,
+    stats=None,
+):
+    """完了順に 1 件ずつ返すストリーミング入口（イテレータ）。
+
+    入力は**列**（``len()`` が取れる形）だけを受ける。総数が分からない一般の
+    イテラブルは受け付けない（``TypeError``）。返すのは ``StreamItem`` で、
+    ``index`` / ``path`` / ``status`` / ``result`` / ``scores`` / ``error`` を持つ。
+    順序は**完了順**で、入力順は保証しない。各 ``index`` は正確に 1 回だけ返る
+    （停止時は残りが ``cancelled`` として返り、``close()`` 時は返らずに破棄される）。
+
+    意味論は順序保証版（``run_tagging`` / ``collect_tag_results``）と同じ核を
+    共有する。この入口だけが異なるのは「いつ返すか」と、書込・ASK・会計の
+    フックを持たないこと。``stats`` は yield 済み分までで確定し、
+    ``stream_yielded`` / ``stream_errors`` / ``stream_cancelled`` /
+    ``stream_dropped`` を追加する。``onnx_threads_setting`` はセッションを
+    作り直さず、自動ワーカー数の入力としてだけ使う（構築時の値と食い違えば
+    ``stream_onnx_threads_mismatch`` を立てる）。同じタガーへの並行呼び出しは
+    既存の公開 API 契約どおり保証外。
+    """
+    if not hasattr(image_paths, "__len__"):
+        raise TypeError(
+            "image_paths must be a sized sequence (the total count is required); "
+            "wrap a general iterable in a list first")
+    paths = list(image_paths)
+    reason = getattr(tagger, "unsupported_reason", None)
+    if not reason and not _pipeline_compatible(tagger):
+        entry_problem = _pipeline_entry_problem(tagger)
+        if entry_problem:
+            raise TypeError(entry_problem)
+        yield from _iter_serial_results(
+            tagger, paths, thresholds=thresholds, max_tags=max_tags,
+            stop_checker=stop_checker, stats=stats)
+        return
+    pipeline = _StreamingPipeline(
+        tagger=tagger, image_paths=paths, thresholds=thresholds, max_tags=max_tags,
+        batch_setting=batch_setting, workers_setting=workers_setting,
+        onnx_threads_setting=onnx_threads_setting, hooks=_stream_hooks(),
+        progress_cb=None, stop_checker=stop_checker, failed_paths=None, stats=stats,
+        unsupported_reason=str(reason) if reason else None,
+        raw_scores=raw_scores,
+    )
+    yield from pipeline.stream()
+
+
+def _serial_infer_one(tagger, path, *, thresholds, max_tags):
+    """直列経路の 1 件分（読込 → EXIF → 推論）。
+
+    戻り値は ``(TagResult, None, None)`` か ``(None, error_kind, cause)``。
+    ``error_kind`` は ``"load"``（open / EXIF / copy の失敗）か
+    ``"inference"``（``infer_batch`` の失敗）。例外はその場で値に落とし、
+    呼び出し側（直列の一括経路・ストリーミング経路）が同じ分類で処分する。
+    """
+    from PIL import Image as _PILImage
+    from PIL import ImageOps as _PILImageOps
+
+    from .text_io import long_path_str as _lps
+
+    try:
+        with _PILImage.open(_lps(path)) as opened:
+            image = _PILImageOps.exif_transpose(opened)
+            image.load()
+            image = image.copy()
+    except Exception as e:
+        return None, "load", e
+    try:
+        results = tagger.infer_batch([image], thresholds=thresholds, max_tags=max_tags)
+        if len(results) != 1:
+            raise ValueError(f"infer_batch returned {len(results)} results for 1 image")
+        return results[0], None, None
+    except Exception as e:
+        return None, "inference", e
+
+
 def _run_serial(tagger, image_paths, *, thresholds, max_tags, hooks,
                 progress_cb, stop_checker, failed_paths, stats) -> PipelineResult:
     """インターフェースを持たないタガー向けの直列フォールバック（外部利用者向け）。
@@ -1328,11 +1902,6 @@ def _run_serial(tagger, image_paths, *, thresholds, max_tags, hooks,
     モード判定とASK解決、write_fnの例外はその1件のerror（MemoryErrorは伝播）、
     未知kindはerror、account/on_accountedは1件1回まで。
     """
-    from PIL import Image as _PILImage
-    from PIL import ImageOps as _PILImageOps
-
-    from .text_io import long_path_str as _lps
-
     paths = list(image_paths)
     total = len(paths)
     result = PipelineResult(total=total, effective_batch=1, effective_workers=1)
@@ -1410,108 +1979,96 @@ def _run_serial(tagger, image_paths, *, thresholds, max_tags, hooks,
                 ctx.decision = "overwrite"
             elif hooks.mode == "append":
                 ctx.decision = "append"
-        try:
-            with _PILImage.open(_lps(path)) as opened:
-                image = _PILImageOps.exif_transpose(opened)
-                image.load()
-                image = image.copy()
-        except Exception:
+        tag_result, error_kind, _cause = _serial_infer_one(
+            tagger, path, thresholds=thresholds, max_tags=max_tags)
+        if tag_result is None:
+            # 読込失敗は corrupt、推論失敗は error（直列経路の従来の分類）。
             result.errors += 1
-            result.items.append(ItemStatus(index=idx, path=path, status="corrupt"))
+            result.items.append(ItemStatus(
+                index=idx, path=path, status="corrupt" if error_kind == "load" else "error"))
             _mark_failed(path)
         else:
-            try:
-                results = tagger.infer_batch(
-                    [image], thresholds=thresholds, max_tags=max_tags)
-                if len(results) != 1:
-                    raise ValueError(f"infer_batch returned {len(results)} results for 1 image")
-                tag_result = results[0]
-            except Exception:
-                result.errors += 1
-                result.items.append(ItemStatus(index=idx, path=path, status="error"))
-                _mark_failed(path)
-            else:
-                # Re-check existence immediately before writing, as in the pipeline.
-                write_skip = False
-                if hooks.exists_fn and ctx.existed and not hooks.exists_fn(ctx.output_path):
-                    ctx.existed = False
-                    ctx.decision = None
-                if hooks.exists_fn and not ctx.existed and hooks.exists_fn(ctx.output_path):
-                    if hooks.mode == "skip":
+            # Re-check existence immediately before writing, as in the pipeline.
+            write_skip = False
+            if hooks.exists_fn and ctx.existed and not hooks.exists_fn(ctx.output_path):
+                ctx.existed = False
+                ctx.decision = None
+            if hooks.exists_fn and not ctx.existed and hooks.exists_fn(ctx.output_path):
+                if hooks.mode == "skip":
+                    write_skip = True
+                elif hooks.mode == "ask":
+                    if hooks.resolve_ask_fn is None:
                         write_skip = True
-                    elif hooks.mode == "ask":
-                        if hooks.resolve_ask_fn is None:
-                            write_skip = True
-                        elif stop_checker and stop_checker():
-                            result.errors += 1
-                            result.items.append(ItemStatus(index=idx, path=path, status="cancelled", reason="stopped"))
-                            _mark_failed(path)
-                            for rest in range(idx + 1, total):
-                                result.errors += 1
-                                result.items.append(ItemStatus(index=rest, path=paths[rest], status="cancelled", reason="stopped"))
-                                _mark_failed(paths[rest])
-                            result.stopped_at = idx
-                            break
-                        else:
-                            _decision = hooks.resolve_ask_fn(ctx.output_path)
-                            if _decision not in ("overwrite", "append"):
-                                write_skip = True
-                            else:
-                                ctx.decision = _decision
-                    elif hooks.mode == "append":
-                        ctx.decision = "append"
-                    elif hooks.mode == "overwrite":
-                        ctx.decision = "overwrite"
-                    ctx.existed = True
-                if write_skip:
-                    result.skipped += 1
-                    result.items.append(ItemStatus(index=idx, path=path, status="skipped_existing", reason="existing txt"))
-                else:
-                    _accounted: list = []
-
-                    def _account(change, _acc=_accounted, _idx=idx):
-                        if _idx in _acc:
-                            return
-                        _acc.append(_idx)
-                        result.changes.append(change)
-                        if hooks.on_accounted is not None:
-                            try:
-                                hooks.on_accounted(change)
-                            except MemoryError:
-                                raise
-                            except Exception as _cb_error:
-                                log_dbg(f"onnx serial: on_accounted callback failed for index {_idx}: {_cb_error!r}")
-
-                    try:
-                        kind, _change = hooks.write_fn(ctx, tag_result, _account)
-                    except MemoryError:
-                        raise
-                    except Exception as _write_error:
-                        log_dbg(f"onnx serial: write_fn failed for index {idx}: {_write_error!r}")
-                        kind, _change = "error", None
-                    if kind not in ("written", "unchanged", "error"):
-                        kind = "error"
-                    if idx in _accounted:
-                        result.written += 1
-                        result.items.append(ItemStatus(index=idx, path=path, status="written"))
-                    elif kind == "written":
-                        result.written += 1
-                        result.changes.append(_change)
-                        if hooks.on_accounted is not None:
-                            try:
-                                hooks.on_accounted(_change)
-                            except MemoryError:
-                                raise
-                            except Exception as _cb_error:
-                                log_dbg(f"onnx serial: on_accounted callback failed for index {idx}: {_cb_error!r}")
-                        result.items.append(ItemStatus(index=idx, path=path, status="written"))
-                    elif kind == "unchanged":
-                        result.unchanged += 1
-                        result.items.append(ItemStatus(index=idx, path=path, status="unchanged"))
-                    else:
+                    elif stop_checker and stop_checker():
                         result.errors += 1
-                        result.items.append(ItemStatus(index=idx, path=path, status="error"))
+                        result.items.append(ItemStatus(index=idx, path=path, status="cancelled", reason="stopped"))
                         _mark_failed(path)
+                        for rest in range(idx + 1, total):
+                            result.errors += 1
+                            result.items.append(ItemStatus(index=rest, path=paths[rest], status="cancelled", reason="stopped"))
+                            _mark_failed(paths[rest])
+                        result.stopped_at = idx
+                        break
+                    else:
+                        _decision = hooks.resolve_ask_fn(ctx.output_path)
+                        if _decision not in ("overwrite", "append"):
+                            write_skip = True
+                        else:
+                            ctx.decision = _decision
+                elif hooks.mode == "append":
+                    ctx.decision = "append"
+                elif hooks.mode == "overwrite":
+                    ctx.decision = "overwrite"
+                ctx.existed = True
+            if write_skip:
+                result.skipped += 1
+                result.items.append(ItemStatus(index=idx, path=path, status="skipped_existing", reason="existing txt"))
+            else:
+                _accounted: list = []
+
+                def _account(change, _acc=_accounted, _idx=idx):
+                    if _idx in _acc:
+                        return
+                    _acc.append(_idx)
+                    result.changes.append(change)
+                    if hooks.on_accounted is not None:
+                        try:
+                            hooks.on_accounted(change)
+                        except MemoryError:
+                            raise
+                        except Exception as _cb_error:
+                            log_dbg(f"onnx serial: on_accounted callback failed for index {_idx}: {_cb_error!r}")
+
+                try:
+                    kind, _change = hooks.write_fn(ctx, tag_result, _account)
+                except MemoryError:
+                    raise
+                except Exception as _write_error:
+                    log_dbg(f"onnx serial: write_fn failed for index {idx}: {_write_error!r}")
+                    kind, _change = "error", None
+                if kind not in ("written", "unchanged", "error"):
+                    kind = "error"
+                if idx in _accounted:
+                    result.written += 1
+                    result.items.append(ItemStatus(index=idx, path=path, status="written"))
+                elif kind == "written":
+                    result.written += 1
+                    result.changes.append(_change)
+                    if hooks.on_accounted is not None:
+                        try:
+                            hooks.on_accounted(_change)
+                        except MemoryError:
+                            raise
+                        except Exception as _cb_error:
+                            log_dbg(f"onnx serial: on_accounted callback failed for index {idx}: {_cb_error!r}")
+                    result.items.append(ItemStatus(index=idx, path=path, status="written"))
+                elif kind == "unchanged":
+                    result.unchanged += 1
+                    result.items.append(ItemStatus(index=idx, path=path, status="unchanged"))
+                else:
+                    result.errors += 1
+                    result.items.append(ItemStatus(index=idx, path=path, status="error"))
+                    _mark_failed(path)
         if progress_cb and ((idx + 1) % step == 0 or idx == total - 1):
             progress_cb(idx + 1, total)
     return result
