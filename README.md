@@ -165,6 +165,46 @@ may alter these names, their argument meanings/defaults, or their return values.
   Results keep input order and correspondence; a failed, corrupt or cancelled
   item is `None` at its own position (`collect_tag_results`) and one failed item
   never aborts the run.
+- Streaming: `iter_tag_results`, `StreamItem`, and the standalone duplicate
+  detector `duplicate_output_indices`. `iter_tag_results` takes a **sized
+  sequence** only (a general iterable raises `TypeError`, because the total is
+  needed), returns one `StreamItem` per input in **completion order** (input
+  order is not guaranteed) with the fields `index`, `path`, `status`, `result`,
+  `scores`, `error`, and yields every `index` exactly once. `status` is
+  `success` / `corrupt` (image load failed) / `error` (inference failed or the
+  model is unsupported) / `cancelled` (a stop was requested before the item was
+  inferred); items are classified one by one, so a single failure never aborts
+  the run. `error` is a `"TypeName: message"` string — the exception object is
+  not retained. The state machine is the same core as the ordered batch path
+  (eligibility, preparation pool, pixel budget, one inference attempt per batch
+  including the split retry and the halving on failure); only *when* a result is
+  returned differs, and there are no write, ASK or accounting hooks. A slow
+  consumer stops new submission (the preparation window is the same cap as the
+  batch path), so the whole input is never held in memory; a completed batch is
+  delivered before the next inference starts. `raw_scores=True` returns the
+  score row from the **same** inference (never a second run) as a float64 copy
+  with the same values as `infer_prepared_scores` (`scores` is `None` otherwise);
+  a tagger that cannot provide both from one inference raises `TypeError`.
+  Stopping (`stop_checker`) still yields the rest as `cancelled`; `close()`,
+  `break` or an exception on the consumer side stops new submission, waits for
+  the running preparations to finish, tears the pool down, and drops the
+  undelivered items (their count is recorded, see below). There is no dedicated
+  context manager: use the generator's `close()` contract (e.g.
+  `contextlib.closing`) when you `break` out of the loop — holding only a
+  `break` without closing leaves the worker pool alive until the garbage
+  collector runs. Holding the generator and calling `next()` later resumes
+  where it stopped. `stats` is filled up to the items actually returned and adds
+  `stream` / `stream_raw_scores` / `stream_yielded` / `stream_errors` /
+  `stream_cancelled` / `stream_dropped` plus the same effective-value keys as
+  the batch path. `onnx_threads_setting` never rebuilds the session (the
+  construction-time value stays); it is only the input to the automatic worker
+  count, and a mismatch with the tagger is recorded as
+  `stream_onnx_threads_mismatch` (with `onnx_threads_setting` /
+  `onnx_threads_session` when they differ). Concurrent calls on one tagger are
+  not guaranteed, as in the rest of the public API.
+  `duplicate_output_indices(image_paths, output_path_for, *, casefold=True)`
+  returns `{duplicate index: first index}` and writes nothing; deciding what to
+  do with a duplicate (skip, rename, overwrite) is the caller's job.
 - Single image and raw scores (methods on `OnnxTagger`): `prepare_one`,
   `infer_prepared`, `infer_prepared_scores`, `tag_image_file`. Public tagger
   attributes: `effective_provider`, `session_providers`, `input_batch_dim`,
@@ -517,9 +557,19 @@ python -m tagger_engine.bench run \
     --provider cpu --batch 2 --workers 1 --warmup 1 --iterations 2 \
     --thresholds general=0.35 --max-tags general=10 \
     --output bench.json --write-legacy legacy.json
+python -m tagger_engine.bench run ... --stream --output stream.json
 python -m tagger_engine.bench compare --legacy legacy.json --current bench.json
 python -m tagger_engine.bench plan --conditions conditions.json --budget-min 30
 ```
+
+`run --stream` is the streaming entry: the same condition is measured through
+`iter_tag_results` instead of `collect_tag_results`, the files are keyed and
+compared in the same shape, and each iteration also records `first_item_s`
+(time to the first yielded item), `stream_yielded` and `stream_dropped`. The
+mode is recorded as `condition.mode` (`batch` / `stream`); a payload recorded in
+one mode is never resumed into the other (the condition fingerprint is
+unchanged, so the mode check is explicit). A streaming run is a different
+measurement from a batch run and the two are not compared against each other.
 
 Fixed definitions:
 
