@@ -183,8 +183,12 @@ may alter these names, their argument meanings/defaults, or their return values.
   there are no write, ASK or accounting hooks. A slow consumer stops new
   submission (the preparation window is the same cap as the batch path): held
   memory is the input list, one byte per index of bookkeeping and the in-flight
-  window (prepared, running and undelivered items) — results are not
-  accumulated; a completed batch is delivered before the next inference starts.
+  window (prepared, running and undelivered items) — results, failed-path lists
+  and the stop/error remainder are not accumulated (the remainder is generated
+  one item at a time, so the first yield after a stop or an errorize does not
+  scan or materialise the rest of the input); a completed batch is delivered
+  before the next inference starts, and a classified item is delivered before
+  the next inference starts rather than waiting for it.
   Batches form up to the effective batch size; a full window alone does not
   trigger an early flush, and at the tail (everything submitted, no more work
   can arrive) prepared items are not held back waiting for a full batch.
@@ -196,11 +200,12 @@ may alter these names, their argument meanings/defaults, or their return values.
   third-party taggers (`infer_prepared_scores` together with a private
   `_postprocess_scores`) is best-effort and not part of the guaranteed surface.
   `raw_scores=True` is not available on the serial fallback path (a tagger
-  without the pipeline interface raises `TypeError`). Stopping (`stop_checker`)
-  stops new submission and inference, cancels unstarted preparations, and yields
-  the remaining items as `cancelled` — items already inferred or already
-  classified (a load/inference error) keep their status, matching the ordered
-  path; `close()`, `break` or an exception on the consumer side stops new
+  without the pipeline interface raises `TypeError`). Stopping
+  (`stop_checker`) is checked before each delivered item and at each scheduling
+  step; it stops new submission and inference, cancels unstarted preparations,
+  and yields the remaining items as `cancelled` — items already inferred or already
+  classified (a load/inference error, including a preparation that finished
+  while inference was running) keep their status, matching the ordered path; `close()`, `break` or an exception on the consumer side stops new
   submission, cancels unstarted preparations, waits for the running ones to
   finish, tears the pool down, and drops the undelivered items (their count is
   recorded, see below). There is no dedicated context manager: use the

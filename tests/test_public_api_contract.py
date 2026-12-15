@@ -316,9 +316,10 @@ def test_unguaranteed_names_are_declared_and_not_exported():
 # 層A 節に必ず現れるべき語彙（StreamItem.status の値・ストリーミングの stats キー）。
 # NON_API_TOKENS は「現れてよい語」なので、宣言が消えても素通りする。消失は別に検出する。
 REQUIRED_LAYER_A_TOKENS = frozenset({
-    "success", "corrupt", "error", "cancelled",
+    "success", "corrupt", "error", "cancelled", "stopped",
     "stream", "stream_raw_scores", "stream_yielded", "stream_errors",
     "stream_cancelled", "stream_dropped", "stream_onnx_threads_mismatch",
+    "onnx_threads_setting", "onnx_threads_session",
     "infer_prepared_with_scores",
 })
 
@@ -537,6 +538,16 @@ def test_entry_point_signatures_are_frozen():
         kind is inspect.Parameter.KEYWORD_ONLY
         for name, kind in stream_kinds.items() if name not in ("tagger", "image_paths")
     )
+
+    # 層A の 1 推論スコア入口のシグネチャも固定する。
+    with_scores = inspect.signature(tagger_engine.OnnxTagger.infer_prepared_with_scores)
+    assert [(n, p.default) for n, p in with_scores.parameters.items()] == [
+        ("self", required),
+        ("prepared_list", required),
+        ("thresholds", None),
+        ("max_tags", None),
+        ("stats", None),
+    ]
 
     duplicates = inspect.signature(tagger_engine.duplicate_output_indices)
     assert [(n, p.default) for n, p in duplicates.parameters.items()] == [

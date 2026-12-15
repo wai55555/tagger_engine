@@ -581,11 +581,35 @@ def test_collected_from_stream_reorders_by_completion_order():
                                  result=tagger_engine.TagResult(tags=[])),
         tagger_engine.StreamItem(index=0, path=Path("a.webp"), status="corrupt"),
     ]
-    collected = bench._collected_from_stream(items, images)
+    stats = {"effective_batch": 3, "effective_workers": 2}
+    collected = bench._collected_from_stream(items, images, stats)
     assert [status.index for status in collected.statuses] == [0, 1]
     assert collected.results[0] is None
     assert collected.results[1] is not None
     assert collected.errors == 1
+    # 実効値は stats から取る。
+    assert collected.effective_batch == 3
+    assert collected.effective_workers == 2
+
+
+def test_collected_from_stream_maps_every_status_to_the_batch_vocabulary():
+    """success 以外（error / corrupt / cancelled）の写像先も固定する。"""
+    images = [Path(f"{name}.webp") for name in ("a", "b", "c", "d")]
+    raw = [("success", "written"), ("error", "error"),
+           ("corrupt", "corrupt"), ("cancelled", "cancelled")]
+    items = [
+        tagger_engine.StreamItem(
+            index=index, path=images[index], status=stream_status,
+            result=(tagger_engine.TagResult(tags=[]) if stream_status == "success" else None))
+        for index, (stream_status, _batch_status) in enumerate(raw)
+    ]
+    collected = bench._collected_from_stream(items, images, {})
+    statuses = {status.index: status.status for status in collected.statuses}
+    assert statuses == {index: expected for index, (_s, expected) in enumerate(raw)}
+    assert collected.written == 1
+    assert collected.errors == 3            # error + corrupt + cancelled
+    assert collected.results[0] is not None
+    assert collected.results[1] is None
 
 
 def test_run_condition_stream_mode_records_mode_and_first_item(tmp_path, monkeypatch):
@@ -637,6 +661,30 @@ def test_stream_mode_is_recorded_in_the_payload_and_resume_refuses_a_mix(tmp_pat
     # 同じモード同士なら再開できる。
     ok_same, reasons_same = bench.resume_check(payload, payload)
     assert ok_same is True and reasons_same == []
+
+
+def test_resume_check_treats_a_payload_without_a_mode_key_as_batch(tmp_path, monkeypatch):
+    """mode キーが無い旧 payload は batch とみなし、stream への再開は拒否する。"""
+    images = _write_images(tmp_path / "imgs", 1)
+    _fake_stream(monkeypatch)
+    condition = bench.Condition(provider="cpu", batch=1, workers=1, warmup=0, iterations=1)
+    stream_run = bench.run_condition(condition, model_id="m", models_root=tmp_path,
+                                     images=images, mode="stream")
+    stream_payload = bench.build_payload(
+        condition, stream_run, images=images, models_root=tmp_path, model_id="m",
+        env_summary=measure.env_summary(stream_run["environment"]),
+        order=[condition.key], grouping={condition.key: condition.key})
+    legacy_payload = json.loads(json.dumps(stream_payload))
+    legacy_payload["run"].pop("mode")
+    # 旧 payload（mode 無し）同士は batch として再開できる。
+    legacy_batch = json.loads(json.dumps(legacy_payload))
+    legacy_batch["run"]["mode"] = "batch"
+    ok, reasons = bench.resume_check(legacy_payload, legacy_batch)
+    assert ok is True and reasons == []
+    # 旧 payload（batch 扱い）から stream への再開は拒否する。
+    ok_mixed, mixed_reasons = bench.resume_check(legacy_payload, stream_payload)
+    assert ok_mixed is False
+    assert any("measurement mode differs" in reason for reason in mixed_reasons)
 
 
 def test_run_condition_stream_mode_runs_stream_warmup(tmp_path, monkeypatch):
