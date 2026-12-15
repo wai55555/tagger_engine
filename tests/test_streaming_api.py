@@ -1078,3 +1078,22 @@ def test_real_tagger_infer_prepared_with_scores_forwards_thresholds_and_caps():
     assert captured["max_tags"] == max_tags
     assert captured["shape"] == (2, 2)
     assert len(results) == 2 and scores.shape == (2, 2)
+
+
+def test_classified_item_is_delivered_before_starting_inference(tmp_path):
+    """分類済み（読込失敗など）の配送待ちがある間は、推論を始める前に返す。"""
+    from collections import deque
+
+    paths = _paths(tmp_path, 4)
+    tagger = _StreamTagger()
+    pipeline = _sweep_pipeline(tagger, paths, batch=1)
+    item = PreparedItem()
+    item.tensor = np.zeros((3, 2, 2), dtype=np.float32)
+    pipeline.prepared = {1: item}
+    pipeline._ready = deque([StreamItem(
+        index=0, path=paths[0], status="corrupt", error="RuntimeError: broken image")])
+    pipeline.elig_ptr = len(paths)
+    pipeline._advance()
+    # 分類済みの 1 件を返すためだけにバッチ推論（cap=1）を走らせない。
+    assert tagger.infer_calls == []
+    assert [ready.index for ready in pipeline._ready] == [0]
