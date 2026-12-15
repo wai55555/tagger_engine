@@ -1395,6 +1395,19 @@ def run_tagging(
     )
 
 
+def _reset_stream_stats(stats: dict, *, raw_scores: bool) -> None:
+    """ストリーミングの stats キーを開始状態へ戻す（dict 再利用時の残留を消す）。"""
+    stats["stream"] = True
+    stats["stream_raw_scores"] = bool(raw_scores)
+    stats["stream_yielded"] = 0
+    stats["stream_errors"] = 0
+    stats["stream_cancelled"] = 0
+    stats["stream_dropped"] = 0
+    stats["stream_onnx_threads_mismatch"] = False
+    stats.pop("onnx_threads_setting", None)
+    stats.pop("onnx_threads_session", None)
+
+
 def _stream_hooks() -> PipelineHooks:
     """ストリーミング用のフック（書込・ASK・既存判定を持たない）。
 
@@ -1479,7 +1492,9 @@ class _StreamingPipeline(_TaggingPipeline):
       - 予約解放: 投入時に予約し、回収・配送・破棄の各経路で 1 回だけ解放する
         （``_release_reservation`` / ``_release_budget`` は冪等）。
       - 停止掃引: ``stop_checker`` が真なら新規投入と推論を止め、未配送分を
-        ``cancelled`` として 1 回ずつ返す（投入済み future は完了を待って捨てる）。
+        ``cancelled`` として 1 回ずつ返す。残件は ``_ready`` に積まず
+        ``stream()`` が 1 件ずつ生成する（初回 yield までの走査・保持を有界に
+        保つ）。未開始の future は取り消し、実行中だけを完了まで待つ。
       - 致命的例外時の後片付け: ``MemoryError`` 等は ``_teardown`` で実行中の
         前処理を完了させてから解放し、そのまま呼び出し側へ伝播する
         （順序保証版と同じ意味論。新しい意味論は作らない）。
@@ -1505,18 +1520,16 @@ class _StreamingPipeline(_TaggingPipeline):
         self._cancelled_items = 0
         self._finished = False
         self._cancel_pending = False
+        # 停止・errorize の残件はここから 1 件ずつ生成する（全件を積まない）。
+        self._sweep_status: str | None = None
+        self._sweep_error = ""
+        self._sweep_cursor = 0
+        self._sweep_skip: set[int] = set()
         self.report_head_blocked = False
         if self.stats is not None:
-            self.stats["stream"] = True
-            self.stats["stream_raw_scores"] = self.raw_scores
+            _reset_stream_stats(self.stats, raw_scores=self.raw_scores)
             self.stats["effective_batch"] = self.base_batch
             self.stats["effective_workers"] = self.workers
-            # 件数は開始時に 0 へ戻し、終了／close 時に yield 済み分で確定する
-            # （同じ stats dict を使い回しても前回の値が途中で見えない）。
-            self.stats["stream_yielded"] = 0
-            self.stats["stream_errors"] = 0
-            self.stats["stream_cancelled"] = 0
-            self.stats["stream_dropped"] = 0
             session_threads = getattr(self.tagger, "onnx_threads", None)
             setting = int(self.onnx_threads_setting)
             if session_threads is not None:
@@ -1524,15 +1537,14 @@ class _StreamingPipeline(_TaggingPipeline):
                     session_threads = int(session_threads)
                 except (TypeError, ValueError):
                     session_threads = None
-            if session_threads is not None:
-                # 設定値はセッションのスレッド数を変えない（構築済みの値のまま）。
-                # ここでは「自動ワーカー数の入力」として使われた値との不一致だけを
-                # 記録する（セッションを作り直さない）。
-                mismatch = setting != session_threads
-                self.stats["stream_onnx_threads_mismatch"] = mismatch
-                if mismatch:
-                    self.stats["onnx_threads_setting"] = setting
-                    self.stats["onnx_threads_session"] = session_threads
+            # 設定値はセッションのスレッド数を変えない（構築済みの値のまま）。
+            # ここでは「自動ワーカー数の入力」として使われた値との不一致だけを
+            # 記録する（セッションを作り直さない）。詳細キーは不一致のときだけ
+            # 置く（前回の値を残さない）。
+            if session_threads is not None and setting != session_threads:
+                self.stats["stream_onnx_threads_mismatch"] = True
+                self.stats["onnx_threads_setting"] = setting
+                self.stats["onnx_threads_session"] = session_threads
 
     # --- 分岐点: バッチ形成と flush ----------------------------------------
     def _collect_batch(self) -> list[int]:
@@ -1617,6 +1629,10 @@ class _StreamingPipeline(_TaggingPipeline):
             self._release_reservation(idx)
 
     # --- 停止・致命的例外の掃引 --------------------------------------------
+    def _mark_failed(self, path: Path) -> None:
+        """ストリーミングは失敗パスの一覧を返さない（index ごとの蓄積をしない）。"""
+        return
+
     def _cancel_pending_futures(self) -> None:
         """未開始の前処理 future を取り消し、実行中だけを残す（close 経路と同じ）。
 
@@ -1629,29 +1645,64 @@ class _StreamingPipeline(_TaggingPipeline):
                 self.futures.pop(idx)
                 self._release_budget(idx)
 
+    def _harvest_done_futures(self) -> None:
+        """既に完了している前処理の結果だけ回収する（待たない・例外は値にする）。
+
+        停止時、推論中に完了していた読込失敗などを ``corrupt`` のまま残すため、
+        ブロックせずに完了済み future だけを分類する。
+        """
+        for idx, fut in list(self.futures.items()):
+            if fut.cancelled() or not fut.done():
+                continue
+            self.futures.pop(idx)
+            self._release_budget(idx)
+            failure = fut.exception()
+            if failure is not None:
+                self._push_error(idx, failure, None)
+                continue
+            prepared = fut.result()
+            if prepared.error_kind is not None:
+                self._push_error(idx, prepared.error, prepared)
+            else:
+                # 推論はしない（停止済み）。前処理統計だけ数えて cancelled に回す。
+                self._add_prep_stats(prepared)
+
     def _stop_and_sweep(self) -> None:
         """停止時に未配送分を確定する（計算済み・分類済みはそのまま返す）。
 
         既に推論が終わった分（配送待ち）と分類済みのエラー・スキップは順序
         保証版と同じくその状態のまま返し、推論していない分だけを ``cancelled``
         にする（README の「推論前に停止した」の定義と一致）。未開始の前処理は
-        取り消し、実行中だけを完了まで待つ。
+        取り消し、実行中だけを完了まで待つ。残りは ``_ready`` に積まず、
+        ``stream()`` が 1 件ずつ生成する（走査・保持を有界に保つ）。
         """
         self.result.stopped_at = self.elig_ptr
+        # 推論中に完了していた前処理は分類してから止める（待たない）。
+        self._harvest_done_futures()
         self._cancel_pending_futures()
         for idx in list(self.prepared):
             self.prepared.pop(idx)
             self._release_reservation(idx)
         self.pending_submit.clear()
         self._drain_dispositions()
-        queued = {item.index for item in self._ready}
-        for idx in range(self.total):
-            if self._delivered[idx] or idx in queued:
-                continue
-            self._ready.append(StreamItem(
-                index=idx, path=self.image_paths[idx], status="cancelled",
-                error="stopped"))
+        self._sweep_status = "cancelled"
+        self._sweep_error = "stopped"
+        self._sweep_skip = {item.index for item in self._ready}
+        self._sweep_cursor = 0
         self._finished = True
+
+    def _next_sweep_item(self) -> StreamItem | None:
+        """掃引の残件を 1 件だけ作る（残り全件は材料化しない）。"""
+        skip = self._sweep_skip
+        while self._sweep_cursor < self.total:
+            idx = self._sweep_cursor
+            self._sweep_cursor += 1
+            if self._delivered[idx] or idx in skip:
+                continue
+            return StreamItem(index=idx, path=self.image_paths[idx],
+                              status=self._sweep_status or "cancelled",
+                              error=self._sweep_error)
+        return None
 
     def _errorize_remaining(self, batch_indices, cause, reason: str) -> None:
         """後発の推論不能（固定バッチ失敗・非対応化）で残りを error にする。"""
@@ -1676,15 +1727,15 @@ class _StreamingPipeline(_TaggingPipeline):
             if self._delivered[idx]:
                 continue
             self._push_error(idx, cause, dropped[idx])
-        # 未判定の残りも入力順に分類して error にする（新規の推論は始めない）。
-        while self.elig_ptr < self.total:
-            idx = self.elig_ptr
-            self._eligibility(idx)
-            self.elig_ptr += 1
-            if idx in self.dispositions:
-                continue
-            self._push_error(idx, cause, None)
+        # 未判定の残りは error として 1 件ずつ生成する（全件を走査・保持しない）。
+        # この入口には重複判定・既存判定のフックが無いので、残りはすべて同じ
+        # 理由の error になる（適格判定を回すのと同じ結果）。
+        self.elig_ptr = self.total
         self._drain_dispositions()
+        self._sweep_status = "error"
+        self._sweep_error = _describe_error(cause)
+        self._sweep_skip = {item.index for item in self._ready}
+        self._sweep_cursor = 0
         self._finished = True
 
     # --- 進行 ---------------------------------------------------------------
@@ -1700,7 +1751,11 @@ class _StreamingPipeline(_TaggingPipeline):
         配送待ち（``_ready``）ができたら走査を止めて返す。分類だけの項目
         （非対応モデル・ヘッダ確認失敗）でも 1 回の ``next()`` で入力全件を
         走査しない（背圧は投入ウィンドウだけでなく配送待ちにも効く）。
+        停止が立っていれば、配送待ちがあっても先に掃引へ入る（待ちの前処理を
+        起動しない）。
         """
+        if self._stopped():
+            raise _PipelineStop()
         while True:
             if self._ready:
                 break
@@ -1738,6 +1793,9 @@ class _StreamingPipeline(_TaggingPipeline):
         self._drain_dispositions()
         self._collect_done()
         self._drain_dispositions()
+        if self._ready:
+            # 分類済み（読込失敗など）の配送待ちがある。推論を待たずに先に返す。
+            return
         batch = self._collect_batch()
         if batch and self._flush_allowed(batch):
             with self.clock.state("inference"):
@@ -1751,7 +1809,7 @@ class _StreamingPipeline(_TaggingPipeline):
         if self.pending_submit and self._window_allows():
             return
         if self._ready:
-            # 分類だけの項目（非対応モデル・ヘッダ確認失敗）を配送待ちに積んだ。
+            # 配送待ちに積んだ分を先に返す。
             return
         if not self.prepared and not self.futures and not self.pending_submit:
             if self.elig_ptr >= self.total:
@@ -1763,32 +1821,41 @@ class _StreamingPipeline(_TaggingPipeline):
 
         ``close()``（消費側の ``break`` / 例外 / ``GeneratorExit``）では、
         新規投入を止め、実行中の前処理の完了を待ってから後片付けし、
-        未 yield 分は破棄して ``stats`` に件数だけ残す。
+        未 yield 分は破棄して ``stats`` に件数だけ残す。停止・errorize の
+        残件は ``_ready`` に積まず、ここで 1 件ずつ生成して返す。
         """
         _fatal = False
         self.clock.start()
         try:
             while True:
-                if self._ready:
-                    yield self._emit(self._ready.popleft())
-                    continue
-                if self._complete():
-                    break
-                self._advance()
-        except _PipelineStop:
-            self._emit_stop_once()
-            with self.clock.state("other"):
-                self._stop_and_sweep()
-            while self._ready:
-                yield self._emit(self._ready.popleft())
-        except (_PipelineFixedFailure, _PipelineUnsupportedNow) as stalled:
-            cause = getattr(stalled, "cause", None) or stalled
-            reason = getattr(stalled, "reason", None) or str(cause)
-            with self.clock.state("other"):
-                self._errorize_remaining(
-                    getattr(stalled, "batch_indices", []), cause, reason)
-            while self._ready:
-                yield self._emit(self._ready.popleft())
+                try:
+                    if self._ready:
+                        # 停止が立っていれば、配送待ちを出す前に掃引へ入る
+                        # （待ちの前処理を起動しない）。掃引後は配送待ちをそのまま返す。
+                        if self._sweep_status is None and self._stopped():
+                            raise _PipelineStop()
+                        yield self._emit(self._ready.popleft())
+                        continue
+                    if self._sweep_status is not None:
+                        item = self._next_sweep_item()
+                        if item is None:
+                            self._sweep_status = None
+                            continue
+                        yield self._emit(item)
+                        continue
+                    if self._complete():
+                        break
+                    self._advance()
+                except _PipelineStop:
+                    self._emit_stop_once()
+                    with self.clock.state("other"):
+                        self._stop_and_sweep()
+                except (_PipelineFixedFailure, _PipelineUnsupportedNow) as stalled:
+                    cause = getattr(stalled, "cause", None) or stalled
+                    reason = getattr(stalled, "reason", None) or str(cause)
+                    with self.clock.state("other"):
+                        self._errorize_remaining(
+                            getattr(stalled, "batch_indices", []), cause, reason)
         except BaseException:
             _fatal = True
             raise
@@ -1822,16 +1889,10 @@ def _iter_serial_results(tagger, paths, *, thresholds, max_tags, stop_checker, s
     """
     total = len(paths)
     if stats is not None:
-        stats.setdefault("effective_batch", 1)
-        stats.setdefault("effective_workers", 1)
-        stats.setdefault("final_cap", 1)
-        stats["stream"] = True
-        stats["stream_raw_scores"] = False
-        stats["stream_onnx_threads_mismatch"] = False
-        stats["stream_yielded"] = 0
-        stats["stream_errors"] = 0
-        stats["stream_cancelled"] = 0
-        stats["stream_dropped"] = 0
+        _reset_stream_stats(stats, raw_scores=False)
+        stats["effective_batch"] = 1
+        stats["effective_workers"] = 1
+        stats["final_cap"] = 1
     yielded = 0
     errors = 0
     cancelled = 0
@@ -1905,16 +1966,30 @@ def iter_tag_results(
         raise TypeError(
             "image_paths must be a sized sequence of paths (indexable; not str/bytes/"
             "mapping/set/generator); wrap a general iterable in a list first")
+    if stats is not None:
+        # 開始時点で前回の値（件数・mismatch 詳細・実効値）を消す。TypeError や
+        # 未開始 close でも古い値が残らないようにする。
+        _reset_stream_stats(stats, raw_scores=raw_scores)
+        stats["effective_batch"] = 0
+        stats["effective_workers"] = 0
+        stats["final_cap"] = 0
     paths = list(image_paths)
+    reason = getattr(tagger, "unsupported_reason", None)
+    serial_path = not reason and not _pipeline_compatible(tagger)
+    if raw_scores and serial_path:
+        # 直列経路（infer_batch）は同じ推論からスコア行を取り出せない。
+        # 能力の有無に関わらず拒否する（無言で scores=None を返さない）。
+        raise TypeError(
+            "raw_scores=True is not available on the serial fallback path "
+            "(a tagger without the pipeline interface calls infer_batch and "
+            "cannot return the score rows from the same inference)")
     if raw_scores and not _scores_capable(tagger):
-        # 直列経路（infer_batch）は同一推論のスコア行を返せない。無言で
-        # scores=None を返さず、能力の無いタガーとして最初に失敗させる。
+        # パイプライン経路でも、1 推論でスコア行を出せないタガーは拒否する。
         raise TypeError(
             "raw_scores=True needs a tagger that returns the score rows from the "
             "same inference (infer_prepared_with_scores, or infer_prepared_scores "
             "together with _postprocess_scores); refusing to run the model twice")
-    reason = getattr(tagger, "unsupported_reason", None)
-    if not reason and not _pipeline_compatible(tagger):
+    if serial_path:
         entry_problem = _pipeline_entry_problem(tagger)
         if entry_problem:
             raise TypeError(entry_problem)

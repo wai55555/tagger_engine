@@ -16,7 +16,8 @@ Qt 非依存。公開面は README の「Public API contract」節で宣言し�
 - ストリーミング: ``iter_tag_results`` / ``StreamItem``（完了順・入力順は
   保証しない）と、書込フックから切り離した ``duplicate_output_indices``
 - 単一・生スコア: ``OnnxTagger.prepare_one`` / ``infer_prepared`` /
-  ``infer_prepared_scores`` / ``tag_image_file``。公開属性は
+  ``infer_prepared_scores`` / ``infer_prepared_with_scores`` /
+  ``tag_image_file``。公開属性は
   ``effective_provider`` / ``session_providers`` / ``input_batch_dim`` /
   ``unsupported_reason`` / ``model_id`` / ``tags`` / ``inference_config``
 - 型: ``TagResult`` / ``TagPrediction`` / ``TagMeta`` / ``TagCategory`` /
