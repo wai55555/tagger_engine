@@ -1039,9 +1039,12 @@ class OnnxTagger:
         改修前は `cat_limits.get(category)` が None のカテゴリを無制限として扱っていた。
         判定を `current >= limit` の 1 比較に統一できるよう、無制限は NaN で表す
         （NaN との比較は常に False になるので「上限に達していない」＝無制限になる）。
+        別名キー（文字列名と enum / int スロット）が同じカテゴリを指す場合は、
+        ``_threshold_vector`` と同じく enum / int キーを優先する（辞書順に依存しない）。
         """
         vector = np.full(self._category_slots, np.nan, dtype=np.float64)
-        for category_key, value in limits.items():
+        for category_key, value in sorted(
+                limits.items(), key=lambda item: not isinstance(item[0], str)):
             slot = _category_slot(category_key)
             if slot is not None and 0 <= slot < vector.size:
                 vector[slot] = float(value)
@@ -1732,12 +1735,14 @@ def thresholds_limits_for_tagger(ui_cfg: dict, user_thresholds=None, user_limits
     閾値1.1・上限0で遮断する（渡さないと一般閾値へ落ちて無言で漏れるため）。
     """
     def _get(mapping, name, cat):
+        # 推論側（``_threshold_vector`` / ``_limit_vector``）と同じ規則:
+        # 別名キーが両方あるときは enum / int スロットを優先する。
         if not mapping:
             return None
-        if name in mapping:
-            return mapping[name]
         if cat in mapping:
             return mapping[cat]
+        if name in mapping:
+            return mapping[name]
         return None
 
     thresholds: dict[TagCategory, float] = {cat: 1.1 for cat in TagCategory}

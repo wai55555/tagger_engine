@@ -6,8 +6,63 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- S0 measurement infrastructure: `tagger_engine/measure.py` fixes the definitions
+  (exclusive coordinator states and their JSON keys, histogram shapes, per-stage
+  timing with counts/averages/maxima, three-valued provider identity with mixing
+  detection, resume keys and condition fingerprints, the legacy comparison
+  contract, and the time-budget estimate) and `tagger_engine/bench.py` (`python -m tagger_engine.bench`) measures
+  the engine through the public API (`run` / `compare` / `plan`) with fixture and
+  environment metadata, legacy JSON input/output, resume refusal and a budget
+  gate.
+- Pipeline stats now record `coordinator_<state>_s`, `coordinator_total_s`,
+  `head_blocked_s`, `budget_wait_s`, `queue_depth_max`, `batch_hist`,
+  `shape_hist`, `infer_calls` and `infer_failed_calls`; `infer_prepared` records
+  the stage breakdown and `inference_s` / `postprocess_s` once (the coordinator no
+  longer adds them, removing a double count), including partial times for failed
+  attempts.
+- Provisional S2 pixel budget: a two-stage preparation entry
+  (`OnnxTagger.probe_one` / `OnnxTagger.prepare_probed`), a coordinator-owned
+  memory budget acquired in submission order and released on completion, error,
+  stop and cancel, single-item oversize execution, and a header-probe failure
+  that becomes a `load` error with stringified error text only.
+
 ### Fixed
 
+- Runtime preparation no longer succeeds silently when only a `.bak` is left
+  behind: a backup whose original cannot be verified is reported, and deferred
+  cleanup that finds a marker-listed `capi/` file (other than a provider DLL
+  that was merely copied in) missing with an unusable backup keeps the backup (it
+  may be the only copy), skips the degraded reason for added-only components, and
+  joins the degraded reasons instead of overwriting them with the last one (an
+  I/O failure of the cleanup step itself still replaces them with its retry
+  message). The reporting split is: targets inside
+  the base set (required `capi/` files, manifest `capi/` entries, leftover
+  records) report a `.bak` without a usable stamp; outside that base set a
+  stray `.bak` is reported as residue (`runtime_residue_notes()`) without
+  blocking the verified restore, and provider DLLs that were merely copied in
+  are exempt only in that outside-base-set case. `DirectML.dll` is not copied
+  into `capi/`, so a `.bak` next to it is never a restore target and can keep
+  being reported.
+- A restore interrupted by an I/O error now says that the remaining swapped
+  files are left in place and retried on a later launch that still reaches the
+  restore path (`device=cpu`, `cuda`, or an unready kind) with onnxruntime not
+  yet loaded; a DirectML-ready launch does not run the restore, and a persistent
+  I/O failure is reported again instead of completing.
+- `gpu_runtime_ready()` without a provider accepts a complete kinds-only
+  manifest (one valid kind is enough) instead of reporting "not ready", and the
+  kind the readiness decision picks is the same kind handed to
+  `prepare_runtime` / `preload_gpu_dlls`: both follow the manifest declaration
+  order (top-level `kind` first, then the `kinds` order), so a `kind=cuda`
+  manifest whose `kinds` list starts with a complete DirectML entry no longer
+  mirrors DirectML and then preloads CUDA.
+- Aliased per-category caps (string name together with an enum / int slot for
+  the same category) now resolve deterministically to the enum / int value,
+  matching how thresholds already behaved.
+- Restoring a DirectML `SessionOptions` object removes the attributes the engine
+  had to add, so a duck-typed options object is returned to its original shape
+  (real ORT `SessionOptions` always has both fields and is unchanged).
 - Version ownership and provider identity now fail closed: every pinned version
   (NumPy / Pillow / ONNX Runtime) must be present on both sides of a legacy
   comparison, a legacy payload with a null or unknown `provider` is rejected, a
@@ -40,8 +95,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   keywords), so zero-argument, keyword-only-required, partially-parameterised
   and signature-less taggers fail loudly instead of silently taking the serial
   path.
-
-### Fixed
 
 - The engine bench now applies the condition it records: `--onnx-threads` is
   passed to tagger construction and to the batch API (it was only fingerprinted),
@@ -81,29 +134,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   records the effective batch / workers plus per-iteration stats in the payload.
   `generated_by` now names the module that actually writes the payload.
 
-### Added
-
-- S0 measurement infrastructure: `tagger_engine/measure.py` fixes the definitions
-  (exclusive coordinator states and their JSON keys, histogram shapes, per-stage
-  timing with counts/averages/maxima, three-valued provider identity with mixing
-  detection, resume keys and condition fingerprints, the legacy comparison
-  contract, and the time-budget estimate) and `tagger_engine/bench.py` (`python -m tagger_engine.bench`) measures
-  the engine through the public API (`run` / `compare` / `plan`) with fixture and
-  environment metadata, legacy JSON input/output, resume refusal and a budget
-  gate.
-- Pipeline stats now record `coordinator_<state>_s`, `coordinator_total_s`,
-  `head_blocked_s`, `budget_wait_s`, `queue_depth_max`, `batch_hist`,
-  `shape_hist`, `infer_calls` and `infer_failed_calls`; `infer_prepared` records
-  the stage breakdown and `inference_s` / `postprocess_s` once (the coordinator no
-  longer adds them, removing a double count), including partial times for failed
-  attempts.
-- Provisional S2 pixel budget: a two-stage preparation entry
-  (`OnnxTagger.probe_one` / `OnnxTagger.prepare_probed`), a coordinator-owned
-  memory budget acquired in submission order and released on completion, error,
-  stop and cancel, single-item oversize execution, and a header-probe failure
-  that becomes a `load` error with stringified error text only.
-
 ### Changed
+
+- The public API contract spells out the remaining details it left implicit:
+  path arguments vs the callable default base directory, the single-eligible
+  `auto` route and when the fallback reason is recorded or cleared, the
+  preparation side effect of `resolve_providers()`, the CUDA session-failure
+  reasons, per-phase fatal behaviour for `exists_fn` / `resolve_ask_fn`
+  (eligibility, ASK flush, stop sweep), the progress throttling rule on both
+  paths, `log_fn` / `localize` not being used by the serial path, the fatal
+  scope (cleanup-time and construction-time failures), the unsupported-tagger
+  pipeline mode (fixed-dimension batch, empty `ItemStatus.reason`, `final_cap`
+  only with stats), the `mode` / `status` vocabularies (including that neither
+  path rejects an unknown `mode`), the write-time re-check phase, the
+  account-then-exception accounting of `write_fn`, `on_accounted` propagating
+  any `BaseException`, the `errors` counting rule, and the single reason slot
+  (a later reason overwrites the earlier one). The install example now shows the
+  tag-plus-SHA pin the policy asks for.
 
 - A tagger that has a callable `prepare_one` but is missing the rest of the
   pipeline interface now raises instead of silently falling back to the serial
