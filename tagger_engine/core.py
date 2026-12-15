@@ -35,6 +35,7 @@ else:
         Image = None  # type: ignore
         ImageOps = None  # type: ignore
 
+from .measure import BATCH_HIST_BUCKETS, SHAPE_HIST_BUCKETS, bump_hist, empty_hist
 from .providers import _load_ort, _ort_loaded, make_session, prepare_runtime
 from .registry import (
     DEFAULT_CHARACTER_THRESHOLD,
@@ -688,6 +689,63 @@ class PreparedItem:
     preprocess_s: float = 0.0
 
 
+def _shape_key(shape) -> str:
+    """入力形状 → ``BxHxW...`` の決定的キー（stats の JSON キー）。"""
+    return "x".join(str(int(d)) for d in shape)
+
+
+class _StageRecorder:
+    """infer_prepared の段別・呼出し・ヒストグラム記録（記録責任の一本化）。"""
+
+    STAGES = ("stack", "session_run", "activate", "select")
+
+    def __init__(self, stats) -> None:
+        self.stats = stats if isinstance(stats, dict) else None
+
+    def call(self) -> None:
+        if self.stats is None:
+            return
+        self.stats['infer_calls'] = int(self.stats.get('infer_calls', 0)) + 1
+
+    def add(self, stage: str, seconds: float) -> None:
+        if self.stats is None:
+            return
+        value = max(0.0, float(seconds))
+        total_key = f"{stage}_s"
+        count_key = f"{stage}_n"
+        self.stats[total_key] = float(self.stats.get(total_key, 0.0)) + value
+        self.stats[count_key] = int(self.stats.get(count_key, 0)) + 1
+        self.stats[f"{stage}_max_s"] = max(float(self.stats.get(f"{stage}_max_s", 0.0)), value)
+
+    def finish(self, *, ok: bool, shape_key: str | None, real: int, padded: int) -> None:
+        if self.stats is None:
+            return
+        # inference_s = stack + session_run、postprocess_s = activate + select
+        self.stats['inference_s'] = round(
+            float(self.stats.get('stack_s', 0.0)) + float(self.stats.get('session_run_s', 0.0)), 6)
+        self.stats['postprocess_s'] = round(
+            float(self.stats.get('activate_s', 0.0)) + float(self.stats.get('select_s', 0.0)), 6)
+        for stage in self.STAGES:
+            count = int(self.stats.get(f"{stage}_n", 0))
+            if count:
+                self.stats[f"{stage}_avg_s"] = round(float(self.stats[f"{stage}_s"]) / count, 6)
+        if not ok:
+            self.stats['infer_failed_calls'] = int(self.stats.get('infer_failed_calls', 0)) + 1
+        batch_hist = self.stats.get('batch_hist')
+        if not isinstance(batch_hist, dict):
+            batch_hist = empty_hist(BATCH_HIST_BUCKETS)
+        bump_hist(batch_hist, 'ok' if ok else 'failed', str(int(real)), 1)
+        self.stats['batch_hist'] = batch_hist
+        if shape_key is not None:
+            shape_hist = self.stats.get('shape_hist')
+            if not isinstance(shape_hist, dict):
+                shape_hist = empty_hist(SHAPE_HIST_BUCKETS)
+            bump_hist(shape_hist, 'real', shape_key, int(real))
+            if padded:
+                bump_hist(shape_hist, 'padded', shape_key, int(padded))
+            self.stats['shape_hist'] = shape_hist
+
+
 class OnnxTagger:
     # Kept as class constants (matching InferenceConfig's own defaults) purely so any
     # external code that still references OnnxTagger.INPUT_SIZE etc. keeps working.
@@ -981,9 +1039,12 @@ class OnnxTagger:
         改修前は `cat_limits.get(category)` が None のカテゴリを無制限として扱っていた。
         判定を `current >= limit` の 1 比較に統一できるよう、無制限は NaN で表す
         （NaN との比較は常に False になるので「上限に達していない」＝無制限になる）。
+        別名キー（文字列名と enum / int スロット）が同じカテゴリを指す場合は、
+        ``_threshold_vector`` と同じく enum / int キーを優先する（辞書順に依存しない）。
         """
         vector = np.full(self._category_slots, np.nan, dtype=np.float64)
-        for category_key, value in limits.items():
+        for category_key, value in sorted(
+                limits.items(), key=lambda item: not isinstance(item[0], str)):
             slot = _category_slot(category_key)
             if slot is not None and 0 <= slot < vector.size:
                 vector[slot] = float(value)
@@ -1349,28 +1410,96 @@ class OnnxTagger:
     def infer_prepared(self, prepared_list, thresholds=None, max_tags=None, stats=None) -> list[TagResult]:
         """準備済み列を1バッチで推論し、後処理まで終えた結果を返す。
 
-        stats が渡された場合は成功した呼出しに限って、推論時間
-        （stack・feed構築・session.run）と後処理時間（活性化・行整形）を
-        累積する。失敗した呼出しの時間は呼び出し側が測って加える。
+        時間の記録責任はこのメソッド（内側）に一本化する。呼び出し側は
+        ``stats['inference_s']`` などを加算しない（二重計上禁止）。
+
+        記録するもの:
+          - ``inference_s`` = stack ＋ feed 構築 ＋ session.run
+          - ``postprocess_s`` = 活性化 ＋ 選別
+          - 段別の ``stack_*`` / ``session_run_*`` / ``activate_*`` / ``select_*``
+            （``_s`` / ``_n`` / ``_avg_s`` / ``_max_s``）
+          - ``infer_calls``（試行回数。失敗も含む）と ``infer_failed_calls``
+          - ``batch_hist`` / ``shape_hist``（実在行とダミー詰めを分ける）
+        失敗した呼出しも部分時間を記録してから送出する。
         ダミー詰め行の結果は破棄し、返却件数は入力件数と一致させる。
         """
         items = list(prepared_list)
         if not items:
             return []
-        infer_start = perf_counter()
-        batch, extras = self._stack_prepared(items)
-        raw_scores = self._run_scores(batch, extras)
-        infer_s = perf_counter() - infer_start
-        self._validate_score_shape(raw_scores, batch.shape[0])
-        scores = raw_scores[:, :len(self.tags)] if raw_scores.shape[1] > len(self.tags) else raw_scores
+        stage = _StageRecorder(stats)
+        stage.call()
+        n_items = len(items)
+        shape_key = None
+        padded = 0
+        try:
+            # 各段は try/finally で測る。段が途中で失敗しても、その段が使った時間を
+            # 段別統計と inference_s / postprocess_s に残す（「失敗時も部分時間を
+            # 記録」の宣言どおり）。
+            t0 = perf_counter()
+            try:
+                batch, extras = self._stack_prepared(items)
+            finally:
+                stage.add("stack", perf_counter() - t0)
+            shape_key = _shape_key(batch.shape)
+            padded = max(0, int(batch.shape[0]) - n_items)
+            t0 = perf_counter()
+            try:
+                raw_scores = self._run_scores(batch, extras)
+            finally:
+                stage.add("session_run", perf_counter() - t0)
+            self._validate_score_shape(raw_scores, batch.shape[0])
+            scores = raw_scores[:, :len(self.tags)] if raw_scores.shape[1] > len(self.tags) else raw_scores
+            t0 = perf_counter()
+            try:
+                activated = self._activate_scores(scores)
+            finally:
+                stage.add("activate", perf_counter() - t0)
+            t0 = perf_counter()
+            try:
+                results = self._postprocess_scores(activated, thresholds, max_tags)
+            finally:
+                stage.add("select", perf_counter() - t0)
+        except BaseException:
+            stage.finish(ok=False, shape_key=shape_key, real=n_items, padded=padded)
+            raise
+        stage.finish(ok=True, shape_key=shape_key, real=n_items, padded=padded)
+        return results[:n_items]
 
-        post_start = perf_counter()
-        results = self._postprocess_scores(self._activate_scores(scores), thresholds, max_tags)
-        post_s = perf_counter() - post_start
-        if stats is not None:
-            stats['inference_s'] = float(stats.get('inference_s', 0.0)) + infer_s
-            stats['postprocess_s'] = float(stats.get('postprocess_s', 0.0)) + post_s
-        return results[:len(items)]
+    # --- 二段入口（S0/S2 暫定） ------------------------------------------
+    def probe_one(self, image_path):
+        """ヘッダだけを読む（デコードしない）。S2 の二段入口の 1 段目。"""
+        from .budget import probe_image
+
+        return probe_image(image_path)
+
+    def probe_batch(self, image_paths):
+        """複数枚のヘッダ確認（順序を保つ）。"""
+        return [self.probe_one(path) for path in image_paths]
+
+    def prepare_probed(self, header) -> PreparedItem:
+        """ヘッダ確認済みの 1 枚をデコード〜正規化する（二段入口の 2 段目）。
+
+        ヘッダ確認から時間が経っているため、ファイル同一性（サイズ・mtime）を
+        確認してからデコードする。失敗は種別付きの値で返し、例外オブジェクトや
+        traceback を保持しない（文字列化した情報だけを持つ）。
+        """
+        item = PreparedItem()
+        if getattr(header, "error_kind", None) is not None:
+            item.error_kind = "load"
+            item.error = RuntimeError(str(getattr(header, "error", "header probe failed")))
+            return item
+        if not header.identity_ok():
+            item.error_kind = "load"
+            item.error = RuntimeError(
+                "file changed between header probe and decode: "
+                f"{getattr(header, 'path', '')}")
+            return item
+        prepared = self.prepare_one(header.path)
+        if prepared.error_kind is not None and prepared.error is not None:
+            # 例外オブジェクトを持ち回らず、型とメッセージだけの文字列へ落とす。
+            message = f"{type(prepared.error).__name__}: {prepared.error}"
+            prepared.error = RuntimeError(message)
+        return prepared
 
 
 
@@ -1606,12 +1735,14 @@ def thresholds_limits_for_tagger(ui_cfg: dict, user_thresholds=None, user_limits
     閾値1.1・上限0で遮断する（渡さないと一般閾値へ落ちて無言で漏れるため）。
     """
     def _get(mapping, name, cat):
+        # 推論側（``_threshold_vector`` / ``_limit_vector``）と同じ規則:
+        # 別名キーが両方あるときは enum / int スロットを優先する。
         if not mapping:
             return None
-        if name in mapping:
-            return mapping[name]
         if cat in mapping:
             return mapping[cat]
+        if name in mapping:
+            return mapping[name]
         return None
 
     thresholds: dict[TagCategory, float] = {cat: 1.1 for cat in TagCategory}

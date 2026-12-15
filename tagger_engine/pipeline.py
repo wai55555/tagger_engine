@@ -17,6 +17,8 @@ from pathlib import Path
 from time import perf_counter
 from typing import Any
 
+from . import measure as _measure
+from .budget import MemoryBudget, budget_capable, resolve_budget_bytes
 from .core import (
     PreparedItem,
     TagResult,
@@ -129,14 +131,70 @@ class _WriteOutcome:
     change: Any = None
 
 
+def _entry_signature_problems(tagger) -> list[str]:
+    """パイプライン経路が要求する呼び出し形を満たさない箇所を列挙する。
+
+    ``_pipeline_compatible`` と同じ ``inspect.signature().bind`` で判定する
+    （引数の数だけでは位置専用・キーワード専用・必須キーワードを見逃す）。
+    """
+    problems: list[str] = []
+    sentinel = object()
+    for label, method in (("prepare_one", "prepare_one"),
+                          ("infer_prepared_scores", "infer_prepared_scores")):
+        func = getattr(tagger, method, None)
+        if not callable(func):
+            continue
+        try:
+            inspect.signature(func).bind(sentinel)
+        except (TypeError, ValueError) as exc:
+            problems.append(f"{label}(...) is not callable with one positional argument "
+                            f"({type(exc).__name__})")
+    infer = getattr(tagger, "infer_prepared", None)
+    if callable(infer):
+        try:
+            inspect.signature(infer).bind(
+                [], thresholds=None, max_tags=None, stats=None)
+        except (TypeError, ValueError) as exc:
+            problems.append("infer_prepared(items, thresholds=..., max_tags=..., stats=...) "
+                            f"cannot be bound ({type(exc).__name__})")
+    return problems
+
+
+def _pipeline_entry_problem(tagger) -> str | None:
+    """パイプライン入口の移行判定（S2 の二段入口を含む）。
+
+    ``prepare_one`` が呼べるのに他の要件・シグネチャが欠ける場合は「直列へ
+    静かに落とす」のではなく明示的に失敗させる（外部タガーが無言で直列化される
+    形を禁止）。``prepare_one`` 自体が無い／None の場合は、直列経路の明示的な
+    選択とみなす。
+    """
+    prepare = getattr(tagger, "prepare_one", None)
+    if not callable(prepare):
+        return None
+    missing: list[str] = []
+    for attr in ("session", "inference_config", "tags", "tag_meta_lookup",
+                 "effective_provider", "input_batch_dim", "unsupported_reason"):
+        if not hasattr(tagger, attr):
+            missing.append(attr)
+    for method in ("infer_prepared", "infer_prepared_scores"):
+        if not callable(getattr(tagger, method, None)):
+            missing.append(method)
+    missing.extend(_entry_signature_problems(tagger))
+    if missing:
+        return ("tagger has a callable prepare_one but is missing the pipeline "
+                f"interface ({', '.join(sorted(missing))}); refusing to fall back to "
+                "the serial path silently")
+    return None
+
+
 def _pipeline_compatible(tagger) -> bool:
     """タガーがパイプライン経路に必要なインターフェースを全て持つか。
 
     属性 session / inference_config / tags / tag_meta_lookup /
     effective_provider / input_batch_dim / unsupported_reason を持ち、
-    prepare_one / infer_prepared_scores が callable で、
-    infer_prepared が stats 引数を受ける場合だけパイプライン経路を使う。
-    欠ける場合は呼び出し側が現行の直列経路へ落とす（フェイク互換）。
+    ``prepare_one`` / ``infer_prepared`` / ``infer_prepared_scores`` が
+    パイプラインと同じ呼び出し形で束縛できる場合だけ True。
+    シグネチャ判定は ``_entry_signature_problems`` と共通（同じ規則）。
     """
     for attr in ("session", "inference_config", "tags", "tag_meta_lookup",
                  "effective_provider", "input_batch_dim", "unsupported_reason"):
@@ -145,24 +203,7 @@ def _pipeline_compatible(tagger) -> bool:
     for method in ("prepare_one", "infer_prepared", "infer_prepared_scores"):
         if not callable(getattr(tagger, method, None)):
             return False
-
-    tagger_plugin_sentinel = object()
-    # prepare_one / infer_prepared_scores are called with one positional arg.
-    for method in ("prepare_one", "infer_prepared_scores"):
-        try:
-            inspect.signature(getattr(tagger, method)).bind(tagger_plugin_sentinel)
-        except (TypeError, ValueError):
-            return False
-    # infer_prepared はパイプラインと同じ呼び出し形式（items は位置引数、
-    # thresholds/max_tags/stats はキーワード引数）で束縛できること。
-    # 引数数だけでは位置専用引数の実装を弾けないため bind で検証する。
-    # **kwargs を受ける実装と現行 OnnxTagger はこの形式で束縛できる。
-    try:
-        inspect.signature(tagger.infer_prepared).bind(
-            [], thresholds=None, max_tags=None, stats=None)
-    except (TypeError, ValueError):
-        return False
-    return True
+    return not _entry_signature_problems(tagger)
 
 
 class _PipelineStop(Exception):
@@ -186,6 +227,27 @@ class _PipelineUnsupportedNow(Exception):
         self.batch_indices = list(batch_indices)
         self.cause = cause
         self.reason = reason
+
+
+def measure_stats(clock, budget, queue_depth_max: int,
+                  leaked_bytes: int | None = None) -> dict:
+    """S0 の計測 stats（コーディネータ時間・深度・バジェット）を 1 つにまとめる。
+
+    ``leaked_bytes`` は「後始末の安全解放の前」に測った漏れ（完了済みなのに
+    解放されていない取得分＋解放呼び出し自体が無く残量と追跡分が食い違う分）。
+    実行中の future が保持している分は漏れではない。渡されない場合は残量で
+    代用する（後方互換）。
+    """
+    stats = clock.as_stats()
+    stats["queue_depth_max"] = int(queue_depth_max)
+    if budget is not None:
+        budget_stats = budget.as_stats()
+        budget_stats["pixel_budget_leaked_bytes"] = (
+            int(leaked_bytes) if leaked_bytes is not None else int(budget.reserved_bytes))
+        stats.update(budget_stats)
+        if budget_held_marker := getattr(budget, "oversize_active", False):
+            stats["pixel_budget_oversize_active"] = bool(budget_held_marker)
+    return stats
 
 
 class _TaggingPipeline:
@@ -243,6 +305,20 @@ class _TaggingPipeline:
         self._accounted_finalized: set[int] = set()
         self.inference_disabled_reason = unsupported_reason
         self.inference_disabled: bool = bool(unsupported_reason)
+        # S0: コーディネータの排他的時間会計。
+        self.clock = _measure.CoordinatorClock()
+        self.queue_depth_max = 0
+        self._budget_wait_since: float | None = None
+        # S2 暫定: 画素バジェット（二段入口を持つタガーだけが対象）。
+        self.budget = (MemoryBudget(resolve_budget_bytes(tagger))
+                       if (budget_capable(tagger) and not unsupported_reason) else None)
+        self.probes: dict[int, Any] = {}
+        self.budget_held: dict[int, int] = {}
+        self._budget_waiting = False
+        self._budget_leaked: int | None = None
+        # stats を使い回す呼び出しでも内数が前 run 分を含まないよう、開始時の
+        # core 記録を控える。
+        self._stats_at_start = dict(stats) if isinstance(stats, dict) else {}
         self.fixed_dim = getattr(tagger, "input_batch_dim", None)
         if not isinstance(self.fixed_dim, int) or isinstance(self.fixed_dim, bool) or self.fixed_dim <= 0:
             self.fixed_dim = None
@@ -350,6 +426,7 @@ class _TaggingPipeline:
         self.result.items.append(ItemStatus(index=idx, path=self.image_paths[idx], status=status, reason=reason))
 
     def _finalize_disposition(self, idx: int, *, emit_progress: bool = True) -> None:
+        self._release_budget(idx)
         self.answered_single.discard(idx)
         # ログ例外で中断しても再計上しないための印（計上はこの後の分岐で行う）。
         self._accounted_finalized.add(idx)
@@ -411,6 +488,7 @@ class _TaggingPipeline:
             self._emit_progress(self.head)
 
     def _finalize_write_outcome(self, idx: int, outcome: _WriteOutcome, *, emit_progress: bool = True) -> None:
+        self._release_budget(idx)
         # 書込直前の再確認（_write_item）で既存SKIPへ回された場合は、
         # 書込結果ではなく既存側の処分として数える。
         if idx in self.dispositions:
@@ -453,6 +531,10 @@ class _TaggingPipeline:
                 log_dbg(f"onnx pipeline: on_accounted callback failed for index {idx}: {cb_error!r}")
 
     def _write_item(self, idx: int, tag_result) -> _WriteOutcome:
+        with self.clock.state("write"):
+            return self._write_item_inner(idx, tag_result)
+
+    def _write_item_inner(self, idx: int, tag_result) -> _WriteOutcome:
         ctx = self.contexts[idx]
         write_start = perf_counter()
         try:
@@ -507,6 +589,10 @@ class _TaggingPipeline:
     # --- 適格判定 ---------------------------------------------------------
     def _eligibility(self, idx: int) -> str:
         """1件の適格判定を行う。戻り値は duplicate/existing/ask/eligible/error。"""
+        with self.clock.state("eligibility"):
+            return self._eligibility_inner(idx)
+
+    def _eligibility_inner(self, idx: int) -> str:
         started = perf_counter()
         try:
             ctx = EngineItemContext(
@@ -563,13 +649,71 @@ class _TaggingPipeline:
                 max_workers=max(1, self.workers), thread_name_prefix="onnx-preprocess")
         return self.executor
 
+    def _note_budget_wait(self) -> None:
+        """バジェット待ちの状態を立てる（実測は待ち状態の中だけで行う）。"""
+        self._budget_waiting = True
+
+    def _settle_budget_wait(self) -> None:
+        self._budget_waiting = False
+
+    def _prepare_gate(self, idx: int) -> str:
+        """投入前の門: ヘッダ確認 → バジェット取得。
+
+        戻り値は ``"ok"``（投入可）／``"budget_wait"``（取得できず待つ）／
+        ``"error"``（ヘッダ確認失敗を処分済み）。
+        """
+        if self.budget is None:
+            return "ok"
+        path = self.contexts[idx].image_path
+        with self.clock.state("eligibility"):
+            probe = self.probes.get(idx)
+            if probe is None:
+                probe = self.tagger.probe_one(path)
+                self.probes[idx] = probe
+        if getattr(probe, "error_kind", None) is not None:
+            # ヘッダ確認自体の失敗は load エラーとして順序を保って処分する。
+            # 最終処分は prep.error_kind == "load" を見て corrupt を選ぶため、
+            # prep=None にせず load エラーを表す PreparedItem を渡す（経路で
+            # 状態が error/corrupt に分かれない）。
+            cause = RuntimeError(str(getattr(probe, "error", "header probe failed")))
+            prep = PreparedItem()
+            prep.error_kind = "load"
+            prep.error = cause
+            self.dispositions[idx] = ("error", self.contexts[idx],
+                                      {"cause": cause, "prep": prep})
+            self.probes.pop(idx, None)
+            return "error"
+        estimate = int(getattr(probe, "estimate_bytes", 0) or 0)
+        acquired, _oversize = self.budget.try_acquire(estimate)
+        if not acquired:
+            self._note_budget_wait()
+            return "budget_wait"
+        self._settle_budget_wait()
+        self.budget_held[idx] = estimate
+        return "ok"
+
+    def _release_budget(self, idx: int) -> None:
+        """取得済みバジェットを解放する（何度呼んでも 1 回だけ効く）。"""
+        amount = self.budget_held.pop(idx, None)
+        if amount is None:
+            return
+        if self.budget is not None:
+            self.budget.release(amount)
+
     def _submit(self, idx: int) -> None:
         executor = self._ensure_executor()
         self.reservations[idx] = self.item_bytes_estimate
         self.reserved_bytes += self.item_bytes_estimate
         if self.first_submit_at is None:
             self.first_submit_at = perf_counter()
-        self.futures[idx] = executor.submit(self.tagger.prepare_one, self.contexts[idx].image_path)
+        probe = self.probes.pop(idx, None)
+        if probe is not None:
+            self.futures[idx] = executor.submit(self.tagger.prepare_probed, probe)
+        else:
+            self.futures[idx] = executor.submit(self.tagger.prepare_one,
+                                                self.contexts[idx].image_path)
+        self.queue_depth_max = max(self.queue_depth_max,
+                                   len(self.futures) + len(self.prepared))
 
     def _collect_done(self) -> None:
         if not self.futures:
@@ -577,6 +721,7 @@ class _TaggingPipeline:
         done = [idx for idx, fut in self.futures.items() if fut.done()]
         for idx in done:
             fut = self.futures.pop(idx)
+            self._release_budget(idx)  # デコード〜正規化が終わったので解放する
             prepared = fut.result()  # ワーカー例外は致命的として伝播する
             self.last_collect_at = perf_counter()
             if prepared.error_kind is None and prepared.tensor is None:
@@ -598,8 +743,10 @@ class _TaggingPipeline:
         if not self._stopped():
             return
         for idx, fut in list(self.futures.items()):
-            if idx not in self.answered_single:
-                fut.cancel()
+            if idx not in self.answered_single and fut.cancel():
+                # 実行中で取り消せなかった future はデコードが続くため、解放は
+                # 後始末（executor shutdown 後）まで待つ（予算の過小計上を避ける）。
+                self._release_budget(idx)
         if not self.answered_single:
             raise _PipelineStop()
 
@@ -610,8 +757,24 @@ class _TaggingPipeline:
 
     def _wait_some(self) -> None:
         if self.futures:
-            _futures_wait(list(self.futures.values()), timeout=0.05, return_when=FIRST_COMPLETED)
-            self._collect_done()
+            head_blocked = bool(self.prepared and self.head not in self.prepared)
+            budget_blocked = bool(getattr(self, "_budget_waiting", False))
+            wait_start = perf_counter()
+            try:
+                with self.clock.state("wait"):
+                    _futures_wait(list(self.futures.values()), timeout=0.05,
+                                  return_when=FIRST_COMPLETED)
+                    self._collect_done()
+            finally:
+                # 例外（ワーカー例外・フック例外）で抜けても、待っていた時間の
+                # 内数は記録する（最終窓分が未精算で消えないように）。
+                waited = perf_counter() - wait_start
+                if head_blocked or budget_blocked:
+                    if head_blocked:
+                        self.clock.record_subset("head_blocked", waited)
+                    if budget_blocked:
+                        # 取得できるまで待っていた時間。推論・書込は含めない。
+                        self.clock.record_subset("budget_wait", waited)
 
     # --- バッチ形成 -------------------------------------------------------
     def _collect_batch(self) -> list[int]:
@@ -679,7 +842,6 @@ class _TaggingPipeline:
         items = [self.prepared.pop(idx) for idx in batch]
         for idx in batch:
             self._release_reservation(idx)
-        infer_start = perf_counter()
         # 分割再試行はexcept節を抜けてから行う。節の中で再帰すると例外の
         # トレースバックがこのフレーム（items配列を保持）を保持し続ける。
         retry: tuple[list[int], bool] | None = None
@@ -694,9 +856,9 @@ class _TaggingPipeline:
             if len(results) != len(items):
                 raise ValueError(f"infer_prepared returned {len(results)} results for {len(items)} items")
         except Exception as e:
-            infer_s = perf_counter() - infer_start
+            # 推論時間は core.infer_prepared（内側）が単独で記録する。ここでは
+            # 失敗回数だけを数え、二重計上しない。
             if self.stats is not None:
-                self.stats['inference_s'] = float(self.stats.get('inference_s', 0.0)) + infer_s
                 self.stats['inference_errors'] = int(self.stats.get('inference_errors', 0)) + 1
             if (not self._any_inference_success
                     and getattr(self.tagger, "_has_unconfigured_session_inputs", False)
@@ -771,6 +933,10 @@ class _TaggingPipeline:
 
     # --- ASK --------------------------------------------------------------
     def _handle_ask(self) -> None:
+        with self.clock.state("ask"):
+            self._handle_ask_inner()
+
+    def _handle_ask_inner(self) -> None:
         idx = self.ask_pending
         assert idx is not None
         ctx = self.contexts[idx]
@@ -798,6 +964,8 @@ class _TaggingPipeline:
 
     # --- 停止時の残件処理 ---------------------------------------------------
     def _sweep_stop(self) -> None:
+        for idx in list(self.budget_held):
+            self._release_budget(idx)
         self.result.stopped_at = self.head
         while self.head < self.total:
             idx = self.head
@@ -877,25 +1045,56 @@ class _TaggingPipeline:
     # --- メインループ -------------------------------------------------------
     def run(self) -> list:
         _fatal = False
+        self.clock.start()
         try:
-            self._run_loop()
+            with self.clock.state("other"):
+                self._run_loop()
         except _PipelineStop:
             self._emit_stop_once()
-            self._sweep_stop()
+            with self.clock.state("other"):
+                self._sweep_stop()
         except BaseException:
             _fatal = True
             raise
         finally:
-            if self.executor is not None:
-                # 停止・致命的例外では未実行 future を捨てる。正常終了時は全て完了済み。
-                stopped = self.result.stopped_at is not None
-                self.executor.shutdown(wait=True, cancel_futures=stopped or _fatal)
-                self.executor = None
-            if self.stats is not None and self.first_submit_at is not None and self.last_collect_at is not None:
-                self.stats['preprocess_wall_s'] = max(
-                    float(self.stats.get('preprocess_wall_s', 0.0)),
-                    self.last_collect_at - self.first_submit_at,
-                )
+            with self.clock.state("teardown"):
+                if self.executor is not None:
+                    # 停止・致命的例外では未実行 future を捨てる。正常終了時は全て完了済み。
+                    stopped = self.result.stopped_at is not None
+                    self.executor.shutdown(wait=True, cancel_futures=stopped or _fatal)
+                    self.executor = None
+                # デコードが終わった時点で漏れを数える（安全解放の前に測る）。
+                #   (a) 完了済み（future から消えた）のに解放記録が無い取得分
+                #   (b) 解放呼び出し自体が無く、バジェット側の残量が追跡分より多い分
+                # 実行中の future は正当な保持なので漏れではない。
+                unreleased_done = sum(
+                    int(amount) for idx, amount in self.budget_held.items()
+                    if idx not in self.futures)
+                untracked = 0
+                if self.budget is not None:
+                    tracked = sum(int(amount) for amount in self.budget_held.values())
+                    untracked = max(0, int(self.budget.reserved_bytes) - tracked)
+                self._budget_leaked = unreleased_done + untracked
+                for idx in list(self.budget_held):
+                    self._release_budget(idx)
+                if self.budget is not None:
+                    # 台帳が合わない分はもう追えないので、run 終了時に残量を捨てる。
+                    self.budget.reserved_bytes = 0
+                if self.stats is not None and self.first_submit_at is not None and self.last_collect_at is not None:
+                    self.stats['preprocess_wall_s'] = max(
+                        float(self.stats.get('preprocess_wall_s', 0.0)),
+                        self.last_collect_at - self.first_submit_at,
+                    )
+            if self.stats is not None:
+                merged = measure_stats(self.clock, self.budget, self.queue_depth_max,
+                                       leaked_bytes=getattr(self, "_budget_leaked", None))
+                # 後処理は inference 状態の内数（core が測った postprocess_s の
+                # **この run の増分**）。呼び出し側が stats dict を使い回しても
+                # 前 run 分が混ざらない。
+                merged["coordinator_postprocess_s"] = round(
+                    max(0.0, float(self.stats.get("postprocess_s", 0.0))
+                        - float(self._stats_at_start.get("postprocess_s", 0.0))), 6)
+                self.stats.update(merged)
         return self.result.changes
 
     def _run_loop(self) -> None:
@@ -907,8 +1106,14 @@ class _TaggingPipeline:
                     force = idx in self.answered_single
                     if self._stopped() and not force:
                         raise _PipelineStop()
+                    # 再投入（ASK 回答済み等）も同じ門を通す: ヘッダ確認と
+                    # バジェット取得を飛ばして投入しない。
+                    gate = self._prepare_gate(idx)
+                    if gate == "budget_wait":
+                        break
                     self.pending_submit.popleft()
-                    self._submit(idx)
+                    if gate == "ok":
+                        self._submit(idx)
                     continue
                 if self.ask_pending is not None:
                     break
@@ -938,7 +1143,13 @@ class _TaggingPipeline:
                 if outcome == "eligible":
                     if self._stopped():
                         raise _PipelineStop()
-                    self._submit(idx)
+                    gate = self._prepare_gate(idx)
+                    if gate == "budget_wait":
+                        # 取得できるまで待つ（占有は解放時に戻る）。
+                        self.pending_submit.appendleft(idx)
+                        break
+                    if gate == "ok":
+                        self._submit(idx)
                 # duplicate/existing/error は保持分として次周で処分する。
             # --- 最終処分フェーズ ---
             if self.head in self.dispositions:
@@ -953,7 +1164,8 @@ class _TaggingPipeline:
                 continue
             batch = self._collect_batch()
             if batch and self._flush_allowed(batch):
-                self._attempt_infer(batch, force=batch[0] in self.answered_single)
+                with self.clock.state("inference"):
+                    self._attempt_infer(batch, force=batch[0] in self.answered_single)
                 continue
             if self.futures:
                 self._wait_some_checked()
@@ -962,7 +1174,8 @@ class _TaggingPipeline:
                 continue  # 次周の投入フェーズへ（停止チェックを経由する）
             if batch:
                 # flush 条件に当たらないが前進手段がない場合は部分flushで進める。
-                self._attempt_infer(batch, force=batch[0] in self.answered_single)
+                with self.clock.state("inference"):
+                    self._attempt_infer(batch, force=batch[0] in self.answered_single)
                 continue
             if self.elig_ptr < self.total and not self.futures and not self.prepared:
                 # ウィンドウが塞がれて前進できない異常系。保持分を処分して先へ進める。
@@ -1097,6 +1310,9 @@ def run_tagging(
                     pipeline.executor.shutdown(wait=True, cancel_futures=True)
                     pipeline.executor = None
             raise
+    entry_problem = _pipeline_entry_problem(tagger)
+    if entry_problem:
+        raise TypeError(entry_problem)
     return _run_serial(
         tagger, image_paths, thresholds=thresholds, max_tags=max_tags,
         hooks=hooks, progress_cb=progress_cb, stop_checker=stop_checker,

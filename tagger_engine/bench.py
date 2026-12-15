@@ -1,0 +1,680 @@
+"""エンジン向けベンチ（S0 計測基盤）。実行は ``python -m tagger_engine.bench``。
+
+公開 API（``build_tagger`` / ``collect_tag_results``）だけでエンジンを測る。
+txt 書出しは行わないため、一致率は **TagResult の直列化**（ファイルごとの
+タグ集合とスコア）で定義する。legacy 一致率の生成責任は GUI 側にあり、この
+ツールは legacy JSON を **入力として読む**（``--legacy``）ほか、比較用の
+スキーマで書き出す（``--write-legacy``。GUI 側の生成物を置き換えるものではない）。
+
+現行ベンチの concurrent / score モードは GUI 側に残す（DirectML 条件では
+concurrent 比較を行わない）。このツールは batch / workers を明示指定する
+単一条件の計測と、条件計画・比較・再開判定だけを担う。
+
+使い方::
+
+    python -m tagger_engine.bench run --models-root models --model-id MODEL_ID \
+        --images inputs --limit 4 --provider cpu --batch 1 --workers 1 \
+        --warmup 1 --iterations 1 --output bench.json
+    python -m tagger_engine.bench compare --legacy legacy.json --current bench.json
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+
+import tagger_engine
+from tagger_engine import budget as budget_mod
+from tagger_engine import measure
+
+IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff")
+
+
+# --- 条件 -------------------------------------------------------------------
+@dataclass
+class Condition:
+    provider: str = "cpu"
+    batch: int = 1
+    workers: int = 1
+    onnx_threads: int = 0
+    warmup: int = 0
+    iterations: int = 1
+    thresholds: dict | None = None
+    max_tags: dict | None = None
+
+    @property
+    def key(self) -> str:
+        return f"{self.provider}-b{self.batch}-w{self.workers}"
+
+
+def parse_pairs(text: str | None, *, cast=float) -> dict:
+    """``general=0.3,character=0.5`` を dict へ。未指定は空（＝空マッピング）。"""
+    if not text:
+        return {}
+    out: dict = {}
+    for chunk in str(text).split(","):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        if "=" not in chunk:
+            raise ValueError(f"expected key=value, got {chunk!r}")
+        key, value = chunk.split("=", 1)
+        out[key.strip()] = cast(value.strip())
+    return out
+
+
+def collect_images(images: str | Path, *, limit: int | None = None) -> list[Path]:
+    """画像ディレクトリ（または単一ファイル）から fixture を集める。
+
+    目標枚数は **下限** ではなく上限として扱う（``limit`` を必ず適用する）。
+    """
+    path = Path(images)
+    if path.is_file():
+        found = [path]
+    else:
+        found = sorted(p for p in path.rglob("*") if p.suffix.lower() in IMAGE_SUFFIXES)
+    if limit is not None:
+        found = found[: max(0, int(limit))]
+    return found
+
+
+# --- 実行 -------------------------------------------------------------------
+def _install_fingerprint() -> dict[str, Any]:
+    """実行コードの前提（固定タグ・非 editable・clean tree）を記録する。"""
+    info: dict[str, Any] = {"editable": None, "dirty": None, "commit": None, "tag": None}
+    try:
+        from importlib.metadata import PackageNotFoundError, distribution
+
+        dist = distribution("tagger_engine")
+        direct_url = dist.read_text("direct_url.json")
+        if direct_url:
+            data = json.loads(direct_url)
+            info["editable"] = bool(data.get("dir_info", {}).get("editable"))
+    except (PackageNotFoundError, OSError, ValueError):  # pragma: no cover - 未インストール環境
+        pass
+
+    def _git(*args: str) -> str | None:
+        try:
+            out = subprocess.run(["git", *args], cwd=ROOT, capture_output=True,
+                                 text=True, timeout=10, check=False,
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except (OSError, subprocess.SubprocessError):  # pragma: no cover
+            return None
+        return out.stdout.strip() if out.returncode == 0 else None
+
+    info["commit"] = _git("rev-parse", "HEAD")
+    info["tag"] = _git("describe", "--tags", "--exact-match")
+    status = _git("status", "--porcelain")
+    info["dirty"] = None if status is None else bool(status)
+    return info
+
+
+def peak_memory_mb() -> dict[str, Any]:
+    """ピークメモリ（取得方式つき）。サンプラの摂動は行わない（nvidia-smi を呼ばない）。"""
+    if sys.platform.startswith("linux"):
+        try:
+            text = Path("/proc/self/status").read_text(encoding="utf-8", errors="replace")
+            for line in text.splitlines():
+                if line.startswith("VmHWM:"):
+                    return {"method": "proc_status_VmHWM", "peak_mb": int(line.split()[1]) // 1024}
+        except OSError:  # pragma: no cover
+            pass
+    return {"method": "unavailable", "peak_mb": None}
+
+
+def _serialize_result(result) -> dict[str, Any]:
+    """TagResult を比較可能な形へ（一致率の定義をここで固定する）。"""
+    tags = list(getattr(result, "tags", []) or [])
+    return {
+        "tags": [tag.name for tag in tags],
+        "scores": {tag.name: round(float(tag.score), 6) for tag in tags},
+    }
+
+
+def _serialize_results(collected, images: list, *, root: Path | None) -> dict[str, Any]:
+    """結果列を「識別名 → タグ集合＋スコア＋状態」へ変換する。
+
+    キーは basename ではなく、``root`` 配下の相対パス（無い場合は入力パス）を
+    使う。別ディレクトリの同名ファイルが後勝ちで消えない。
+    """
+    # 識別名の基準: 明示 root → 画像の共通親 → 与えられたパス。
+    if root is None and images:
+        try:
+            root = Path(os.path.commonpath([str(Path(p).parent) for p in images]))
+        except ValueError:  # pragma: no cover - 異なるドライブ等
+            root = None
+    per_file: dict[str, Any] = {}
+    for index, status in enumerate(collected.statuses):
+        path = Path(status.path)
+        key = path.as_posix()
+        if root is not None:
+            try:
+                key = path.relative_to(root).as_posix()
+            except ValueError:
+                # root 外はフルパスで一意化する（basename へ落とすと同名衝突が戻る）。
+                key = path.resolve().as_posix()
+        result = collected.results[index] if index < len(collected.results) else None
+        entry = _serialize_result(result) if result is not None else {"tags": [], "scores": {}}
+        # タグ順序は一致判定に使わない（集合として比べる）。
+        entry["tags"] = sorted(entry["tags"])
+        entry["status"] = status.status
+        per_file[key] = entry
+    return per_file
+
+
+def _files_agree(left: dict[str, Any], right: dict[str, Any]) -> bool:
+    """一致の定義: タグ集合・状態・丸めたスコアが同じ（順序は問わない）。"""
+    if set(left.get("tags") or ()) != set(right.get("tags") or ()):
+        return False
+    if left.get("status") != right.get("status"):
+        return False
+    return measure._scores_equal(left.get("scores"), right.get("scores"),
+                                 require_present=True)
+
+
+def _model_config(model_path: Path | None) -> dict[str, Any]:
+    """モデルディレクトリの model_config.json（読めなければ空）。"""
+    if model_path is None:
+        return {}
+    try:
+        data = json.loads((model_path.parent / "model_config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):  # pragma: no cover - 破損モデル
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _tags_csv_fingerprint(model_path: Path | None) -> str:
+    """実際に使われるタグ CSV の指紋（特定できなければ ``"unavailable"``）。
+
+    ``build_tagger`` は model_config.json の ``tags_csv.file_name`` を優先して読む
+    ため、``selected_tags*.csv`` の再探索だけではカスタム名の差し替えを見逃す。
+    設定が指すファイルを先に、無ければ既定探索を使う。
+    """
+    if model_path is None:
+        return "unavailable"
+    config = _model_config(model_path)
+    name = None
+    try:
+        from tagger_engine.registry import config_mapping
+
+        name = config_mapping(config, "tags_csv").get("file_name")
+    except (ImportError, AttributeError, TypeError):  # pragma: no cover - 内部API変更時
+        name = None
+    if isinstance(name, str) and name:
+        candidate = model_path.parent / name
+        if _is_safe_name(name) and candidate.is_file():
+            return measure.file_fingerprint(candidate)
+    try:
+        discovered = tagger_engine.discover_labels_csv(model_path.parent, None)
+    except (OSError, ValueError):  # pragma: no cover - 破損モデル
+        return "unavailable"
+    if not discovered:
+        return "unavailable"
+    return measure.file_fingerprint(discovered)
+
+
+def _is_safe_name(name: str) -> bool:
+    return bool(name) and name not in (".", "..") and "/" not in name and "\\" not in name
+
+
+def _model_config_fingerprint(model_path: Path | None) -> str:
+    """model_config.json の内容指紋（resource 側にあっても内容で照合する）。"""
+    config = _model_config(model_path)
+    if not config:
+        return "unavailable"
+    return measure.content_fingerprint(config)
+
+
+def run_condition(condition: Condition, *, model_id: str, models_root: Path,
+                  images: list, base_dir: Path | None = None,
+                  resource_root: Path | None = None,
+                  fallback_model_path: Path | None = None,
+                  images_root: Path | None = None) -> dict[str, Any]:
+    """1 条件を公開 API で計測し、条件・結果・stats を返す。
+
+    ``condition.onnx_threads`` はタガー構築と一括 API の両方へ実際に渡す
+    （記録だけして実行に反映しない、を避ける）。
+    """
+    build_started = time.perf_counter()
+    built = tagger_engine.build_tagger(
+        model_id, models_root,
+        device=condition.provider,
+        onnx_threads=condition.onnx_threads,
+        resource_root=resource_root,
+        fallback_model_path=fallback_model_path,
+        base_dir=base_dir,
+    )
+    session_create_s = time.perf_counter() - build_started
+    if built.kind != "ok":
+        return {"ok": False, "kind": built.kind, "reason": built.reason}
+    tagger = built.tagger
+    assert tagger is not None
+    session = getattr(tagger, "session", None)
+    providers_seen: list[str] = []
+    try:
+        getter = getattr(session, "get_providers", None)
+        providers_seen = [str(name) for name in (getter() if getter else []) or []]
+    except (AttributeError, OSError):  # pragma: no cover - フェイク
+        providers_seen = [str(getattr(tagger, "effective_provider", "") or "")]
+    effective = str(getattr(tagger, "effective_provider", "") or "")
+    assignment = measure.node_assignment(providers_seen)
+    # セッションの先頭 provider と tagger の effective_provider が食い違う場合は
+    # セルに入れない（どちらが実効か決められない＝混成相当）。
+    effective_class = measure.classify_provider_tristate(effective)
+    session_class = assignment.get("effective_class")
+    mixed = bool(assignment["mixed"]) or bool(
+        session_class is not None and effective_class is not None
+        and session_class != effective_class)
+    if assignment.get("unknown_classes"):
+        # 未知の EP がセッションに並んでいる場合は、どのセルへ入れるか決められない。
+        mixed = True
+    issues = measure.detect_provider_mixing(
+        condition.provider, effective, {**assignment, "mixed": mixed})
+    if assignment.get("unknown_classes"):
+        issues.append("unknown execution provider(s) in session: "
+                      + ", ".join(str(name) for name in assignment["unknown_classes"]))
+    if session_class is not None and effective_class is not None and session_class != effective_class:
+        issues.append(
+            f"tagger effective_provider is {effective_class} but the session's first "
+            f"provider is {session_class}")
+    cell = measure.provider_cell(effective, mixed=mixed)
+
+    warmup_start = time.perf_counter()
+    for _ in range(max(0, int(condition.warmup))):
+        tagger_engine.collect_tag_results(
+            tagger, images, thresholds=condition.thresholds, max_tags=condition.max_tags,
+            batch_setting=condition.batch, workers_setting=condition.workers,
+            onnx_threads_setting=condition.onnx_threads,
+        )
+    warmup_s = time.perf_counter() - warmup_start
+
+    iterations: list[dict[str, Any]] = []
+    stats: dict[str, Any] = {}
+    stats_per_iteration: list[dict[str, Any]] = []
+    for _ in range(max(1, int(condition.iterations))):
+        stats = {}
+        started = time.perf_counter()
+        collected = tagger_engine.collect_tag_results(
+            tagger, images, thresholds=condition.thresholds, max_tags=condition.max_tags,
+            batch_setting=condition.batch, workers_setting=condition.workers,
+            onnx_threads_setting=condition.onnx_threads,
+            stats=stats,
+        )
+        wall_s = time.perf_counter() - started
+        per_file = _serialize_results(collected, images, root=images_root)
+        stats_per_iteration.append(json.loads(json.dumps(stats)))
+        iterations.append({
+            "wall_s": round(wall_s, 6),
+            "written": collected.written,
+            "errors": collected.errors,
+            "effective_batch": collected.effective_batch,
+            "effective_workers": collected.effective_workers,
+            "files": per_file,
+        })
+
+    # 自己一致率: 反復が 2 回以上あるときだけ定義できる（無ければ未計測）。
+    self_agreement = None
+    if len(iterations) >= 2:
+        base_files = iterations[0]["files"]
+        matches = 0
+        total = 0
+        for later in iterations[1:]:
+            for name, entry in base_files.items():
+                other = later["files"].get(name) or {}
+                if _files_agree(entry, other):
+                    matches += 1
+                total += 1
+        self_agreement = (matches / total) if total else None
+
+    model_path = Path(built.model_path) if built.model_path else None
+    # モデル設定は内容で指紋を取る（resource 側に config がある配置でも効く）。
+    model_config_fingerprint = _model_config_fingerprint(model_path)
+    environment = measure.collect_environment()
+    # セッション生成時間は計測区間外としてここで実測値を入れる。
+    environment["session_create_s"] = round(session_create_s, 6)
+    environment["warmup_s"] = round(warmup_s, 6)
+    environment["providers"] = providers_seen
+    environment["effective_provider"] = effective
+    environment["peak_memory"] = peak_memory_mb()
+    environment["install"] = _install_fingerprint()
+    contract = {
+        "schema": measure.S0_SCHEMA_VERSION,
+        "cell": cell,
+        "provider_issues": issues,
+        "node_assignment": assignment,
+        "condition": {
+            "provider": condition.provider,
+            "batch": condition.batch,
+            "workers": condition.workers,
+            "onnx_threads": condition.onnx_threads,
+            "warmup": condition.warmup,
+            "iterations": condition.iterations,
+            "thresholds": measure.threshables(condition.thresholds),
+            "max_tags": measure.threshables(condition.max_tags),
+        },
+        "condition_fingerprint": measure.condition_fingerprint(
+            batch=condition.batch, workers=condition.workers, provider=condition.provider,
+            onnx_threads=condition.onnx_threads, warmup=condition.warmup,
+            iterations=condition.iterations, thresholds=condition.thresholds,
+            max_tags=condition.max_tags,
+            model_config_fingerprint=model_config_fingerprint,
+            tags_csv_fingerprint=_tags_csv_fingerprint(model_path),
+            effective_provider=effective,
+            budget_bytes=budget_mod.resolve_budget_bytes(tagger),
+        ),
+        "results": iterations[-1]["files"] if iterations else {},
+        "iterations": iterations,
+        "self_agreement": self_agreement,
+        "stats": stats,
+        "stats_per_iteration": stats_per_iteration,
+        "stats_schema": measure.stats_schema(),
+    }
+    last = iterations[-1] if iterations else {}
+    return {
+        "ok": True,
+        "kind": built.kind,
+        "model_id": model_id,
+        "model_path": str(built.model_path) if built.model_path else None,
+        "provider": condition.provider,
+        "effective_provider": effective,
+        "effective_batch": last.get("effective_batch"),
+        "effective_workers": last.get("effective_workers"),
+        "environment": environment,
+        "contract": contract,
+    }
+
+
+# --- 保存・再開 -------------------------------------------------------------
+def build_payload(condition: Condition, run: dict[str, Any], *, images: list,
+                  models_root: Path, model_id: str, env_summary: dict[str, Any],
+                  order: list, grouping: dict,
+                  images_root: Path | None = None) -> dict[str, Any]:
+    payload = {
+        "schema": measure.S0_SCHEMA_VERSION,
+        "generated_by": "tagger_engine/bench.py",
+        "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "model_id": model_id,
+        "condition_model": condition.key,
+        "fixture": measure.collect_fixture_metadata(images),
+        "environment": run.get("environment"),
+        "effective": {
+            "batch": run.get("effective_batch"),
+            "workers": run.get("effective_workers"),
+            "provider": run.get("effective_provider"),
+            "cell": (run.get("contract") or {}).get("cell"),
+        },
+        "run": run,
+        "resume_key": measure.resume_key(
+            engine_version=tagger_engine.__version__,
+            commit=(run.get("environment", {}).get("install", {}) or {}).get("commit") or "unknown",
+            model_fingerprint=measure.model_fingerprint(
+                Path(run["model_path"])) if run.get("model_path") else "unavailable",
+            fixture_fingerprint=measure.fixture_fingerprint(
+                images, root=images_root),
+            env_summary=env_summary,
+            order=order,
+            grouping=grouping,
+        ),
+    }
+    return payload
+
+
+def save_payload(payload: dict[str, Any], path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".part")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def load_payload(path: Path) -> dict[str, Any]:
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def resume_check(stored: dict[str, Any], current: dict[str, Any]) -> tuple[bool, list[str]]:
+    """再開可否（不一致なら拒否理由を返す。混ぜて再開しない）。
+
+    比べるのは保存済みペイロードと今回のペイロードの**再開キー同士**と条件指紋。
+    """
+    reasons = measure.checkpoint_mismatches(stored.get("resume_key") or {},
+                                            current.get("resume_key") or {})
+    stored_condition = (stored.get("run") or {}).get("contract", {}).get("condition_fingerprint")
+    current_condition = (current.get("run") or {}).get("contract", {}).get("condition_fingerprint")
+    if stored_condition != current_condition:
+        reasons.append("condition_fingerprint differs")
+    return (not reasons), reasons
+
+
+def current_results(payload: dict[str, Any]) -> dict[str, Any]:
+    """現行ペイロードから比較用のファイル結果を取り出す。"""
+    if "results" in payload:
+        return payload.get("results") or {}
+    contract = (payload.get("run") or {}).get("contract") or {}
+    return contract.get("results") or {}
+
+
+def compare(legacy: dict[str, Any], current: dict[str, Any]) -> dict[str, Any]:
+    """legacy と現行の比較（契約検証つき）。
+
+    ``ok`` は「legacy 契約が満たされ、版が照合でき、一致率が門以上」のときだけ
+    True。未計測（自己一致率なし・不安定・対象 0 件）や版不明は成功扱いにしない。
+    """
+    problems = measure.validate_legacy_payload(legacy)
+    results = measure.compare_legacy({"results": legacy.get("results") or {}},
+                                     {"results": current_results(current)})
+    contract = (current.get("run") or {}).get("contract") or {}
+    self_agreement = current.get("self_agreement", contract.get("self_agreement"))
+    gate = measure.effective_agreement_gate(self_agreement)
+    version_problems = measure.version_compatibility(
+        legacy.get("environment"), current.get("environment"))
+    if version_problems:
+        # 版所有（NumPy / Pillow / ORT）の不一致・照合不能は未計測。門は下げない。
+        gate = {"gate": None, "unmeasured": True,
+                "reason": "version mismatch: " + "; ".join(version_problems)}
+    failures: list[str] = []
+    if problems:
+        failures.append("legacy contract problems: " + "; ".join(problems))
+    if results["files"] == 0:
+        failures.append("no files to compare")
+    if gate.get("unmeasured"):
+        failures.append(f"agreement is unmeasured: {gate.get('reason')}")
+    elif results["agreement"] is not None and results["agreement"] < float(gate["gate"]):
+        failures.append(f"agreement {results['agreement']:.3f} < gate {gate['gate']:.3f}")
+    return {"ok": not failures, "failures": failures, "legacy_problems": problems,
+            "comparison": results, "version_problems": version_problems,
+            "agreement_gate": gate}
+
+
+# --- CLI --------------------------------------------------------------------
+def _add_common(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--models-root", required=True)
+    parser.add_argument("--model-id", required=True)
+    parser.add_argument("--images", required=True)
+    parser.add_argument("--limit", type=int, default=4)
+    parser.add_argument("--provider", default="cpu",
+                        choices=["cpu", "cuda", "directml", "auto"])
+    parser.add_argument("--batch", type=int, default=1)
+    parser.add_argument("--workers", type=int, default=1)
+    parser.add_argument("--onnx-threads", type=int, default=0)
+    parser.add_argument("--warmup", type=int, default=1)
+    parser.add_argument("--iterations", type=int, default=1)
+    parser.add_argument("--thresholds", default=None)
+    parser.add_argument("--max-tags", default=None)
+    parser.add_argument("--base-dir", default=None)
+    parser.add_argument("--resource-root", default=None)
+    parser.add_argument("--fallback-model-path", default=None)
+    parser.add_argument("--output", default=None)
+    parser.add_argument("--legacy", default=None)
+    parser.add_argument("--write-legacy", default=None)
+    parser.add_argument("--resume", default=None)
+    parser.add_argument("--budget-min", type=float, default=30.0)
+
+
+def _condition_from(args: argparse.Namespace) -> Condition:
+    return Condition(
+        provider=args.provider, batch=args.batch, workers=args.workers,
+        onnx_threads=args.onnx_threads, warmup=args.warmup, iterations=args.iterations,
+        thresholds=parse_pairs(args.thresholds, cast=float),
+        max_tags=parse_pairs(args.max_tags, cast=int),
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="tagger_engine bench (S0)")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    run_parser = sub.add_parser("run", help="1 条件を計測する")
+    _add_common(run_parser)
+    compare_parser = sub.add_parser("compare", help="legacy と比較する")
+    compare_parser.add_argument("--legacy", required=True)
+    compare_parser.add_argument("--current", required=True)
+    plan_parser = sub.add_parser("plan", help="条件計画（予算内に収める）")
+    plan_parser.add_argument("--conditions", required=True)
+    plan_parser.add_argument("--budget-min", type=float, default=30.0)
+    plan_parser.add_argument("--fixture-count", type=int, default=100)
+
+    args = parser.parse_args(argv)
+    if args.command == "compare":
+        result = compare(load_payload(Path(args.legacy)), load_payload(Path(args.current)))
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0 if result["ok"] else 1
+    if args.command == "plan":
+        conditions = [
+            Condition(**item) for item in json.loads(Path(args.conditions).read_text(encoding="utf-8"))
+        ]
+        def estimate_one(condition: Condition, *, count: int = args.fixture_count) -> float:
+            # 条件 1 件あたりの周辺費用（固定費は fixed_s で 1 回だけ足す）。
+            return measure.estimate_condition_seconds(condition, fixture_count=count)
+
+        fixed_s = measure.estimate_fixed_seconds(fixture_count=args.fixture_count)
+        plan = measure.plan_conditions(conditions, budget_s=args.budget_min * 60.0,
+                                       estimate=estimate_one, fixed_s=fixed_s)
+        print(json.dumps(plan.as_dict(), ensure_ascii=False, indent=2))
+        return 0 if plan.within_budget else 1
+
+    condition = _condition_from(args)
+    images = collect_images(args.images, limit=args.limit)
+    if not images:
+        print("no images found", file=sys.stderr)
+        return 2
+    models_root = Path(args.models_root)
+    estimated_s = measure.estimate_run_seconds([condition], fixture_count=len(images))
+    budget_s = float(args.budget_min) * 60.0
+    if estimated_s > budget_s:
+        print(f"estimated {estimated_s:.1f}s exceeds the {budget_s:.0f}s budget; "
+              "reduce iterations or conditions (dropped conditions must be recorded "
+              "as unmeasured)", file=sys.stderr)
+        return 2
+    images_root = Path(args.images) if Path(args.images).is_dir() else None
+    run = run_condition(
+        condition, model_id=args.model_id, models_root=models_root, images=images,
+        images_root=images_root,
+        base_dir=Path(args.base_dir) if args.base_dir else None,
+        resource_root=Path(args.resource_root) if args.resource_root else None,
+        fallback_model_path=(Path(args.fallback_model_path)
+                             if args.fallback_model_path else None),
+    )
+    if not run.get("ok"):
+        print(json.dumps(run, ensure_ascii=False, indent=2), file=sys.stderr)
+        return 1
+    env_summary = measure.env_summary(run["environment"])
+    payload = build_payload(condition, run, images=images, models_root=models_root,
+                            model_id=args.model_id, env_summary=env_summary,
+                            order=[condition.key], grouping={condition.key: condition.key},
+                            images_root=images_root)
+    if args.resume:
+        stored = load_payload(Path(args.resume))
+        ok, reasons = resume_check(stored, payload)
+        if not ok:
+            print("refusing to resume: " + "; ".join(reasons), file=sys.stderr)
+            return 3
+        payload["resumed_from"] = str(args.resume)
+    legacy = {
+        "schema": measure.LEGACY_SCHEMA_VERSION,
+        "engine_version": tagger_engine.__version__,
+        "commit": (run["environment"].get("install", {}) or {}).get("commit") or "unknown",
+        "settings_fingerprint": run["contract"]["condition_fingerprint"],
+        "fixture_fingerprint": payload["resume_key"]["fixture_fingerprint"],
+        "provider": measure.classify_provider_tristate(run["effective_provider"]),
+        "results": run["contract"]["results"],
+        # 版所有の照合に使えるよう、legacy 側にも環境（版）を残す。
+        "environment": {
+            key: run["environment"].get(key)
+            for key in ("os", "machine", "python", "numpy", "pillow", "onnxruntime")
+        },
+        "generated_by": "tagger_engine/bench.py",
+    }
+    # 成功判定: provider 不一致・セル不明・エラーは成功扱いにしない。判定は
+    # 全反復を見る（前段の反復だけ全件エラーで最終反復が正常、を通さない）。
+    iterations = run["contract"]["iterations"]
+    failures: list[str] = []
+    if run["contract"]["provider_issues"]:
+        failures.append("provider issues: " + "; ".join(run["contract"]["provider_issues"]))
+    if run["contract"]["cell"] is None:
+        failures.append("no measurement cell (mixed or unknown provider)")
+    if not iterations:
+        failures.append("no iteration was recorded")
+    for index, iteration in enumerate(iterations):
+        if not iteration.get("written"):
+            failures.append(f"iteration {index + 1}: no file was written")
+        if iteration.get("errors"):
+            failures.append(f"iteration {index + 1}: {iteration['errors']} item error(s)")
+    self_agreement = run["contract"]["self_agreement"]
+    if self_agreement is not None and self_agreement < measure.FROZEN_SELF_AGREEMENT:
+        # 自己一致率が不安定なら、legacy 比較の有無に関わらず未計測として扱う。
+        failures.append(
+            f"self agreement {self_agreement:.3f} < {measure.FROZEN_SELF_AGREEMENT}")
+    comparison = None
+    if args.legacy:
+        # 指定された legacy と必ず比較する（受理だけして無視しない）。
+        legacy_payload = load_payload(Path(args.legacy))
+        comparison = compare(legacy_payload, payload)
+        if not comparison["ok"]:
+            failures.extend(comparison["failures"])
+    ok = not failures
+    last = iterations[-1] if iterations else {}
+    summary = {
+        "ok": ok,
+        "failures": failures,
+        "cell": run["contract"]["cell"],
+        "provider": run["effective_provider"],
+        "provider_issues": run["contract"]["provider_issues"],
+        "effective": payload.get("effective"),
+        "files": len(images),
+        "iterations": len(iterations),
+        "wall_s": last.get("wall_s"),
+        "written": last.get("written"),
+        "errors": last.get("errors"),
+        "self_agreement": self_agreement,
+        "stats_keys": sorted(run["contract"]["stats"]),
+        "estimated_s": estimated_s,
+        "comparison": comparison,
+        "saved": {},
+        "environment": {key: run["environment"].get(key) for key in
+                        ("python", "numpy", "pillow", "onnxruntime", "physical_cpu",
+                         "physical_cpu_source", "providers", "session_create_s")},
+    }
+    # 成果物は成功判定を通ったときだけ保存する（失敗 run で legacy 基準を
+    # 上書きしない）。失敗時は候補パスを残して、必要な人が明示的に保存する。
+    if ok:
+        if args.output:
+            save_payload(payload, Path(args.output))
+            summary["saved"]["payload"] = str(args.output)
+        if args.write_legacy:
+            save_payload(legacy, Path(args.write_legacy))
+            summary["saved"]["legacy"] = str(args.write_legacy)
+    else:
+        summary["not_saved"] = [path for path in (args.output, args.write_legacy) if path]
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    return 0 if summary["ok"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

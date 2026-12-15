@@ -6,6 +6,158 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- S0 measurement infrastructure: `tagger_engine/measure.py` fixes the definitions
+  (exclusive coordinator states and their JSON keys, histogram shapes, per-stage
+  timing with counts/averages/maxima, three-valued provider identity with mixing
+  detection, resume keys and condition fingerprints, the legacy comparison
+  contract, and the time-budget estimate) and `tagger_engine/bench.py` (`python -m tagger_engine.bench`) measures
+  the engine through the public API (`run` / `compare` / `plan`) with fixture and
+  environment metadata, legacy JSON input/output, resume refusal and a budget
+  gate.
+- Pipeline stats now record `coordinator_<state>_s`, `coordinator_total_s`,
+  `head_blocked_s`, `budget_wait_s`, `queue_depth_max`, `batch_hist`,
+  `shape_hist`, `infer_calls` and `infer_failed_calls`; `infer_prepared` records
+  the stage breakdown and `inference_s` / `postprocess_s` once (the coordinator no
+  longer adds them, removing a double count), including partial times for failed
+  attempts.
+- Provisional S2 pixel budget: a two-stage preparation entry
+  (`OnnxTagger.probe_one` / `OnnxTagger.prepare_probed`), a coordinator-owned
+  memory budget acquired in submission order and released on completion, error,
+  stop and cancel, single-item oversize execution, and a header-probe failure
+  that becomes a `load` error with stringified error text only.
+
+### Fixed
+
+- Runtime preparation no longer succeeds silently when only a `.bak` is left
+  behind: a backup whose original cannot be verified is reported, and deferred
+  cleanup that finds a marker-listed `capi/` file (other than a provider DLL
+  that was merely copied in) missing with an unusable backup keeps the backup (it
+  may be the only copy), skips the degraded reason for added-only components, and
+  joins the degraded reasons instead of overwriting them with the last one (an
+  I/O failure of the cleanup step itself still replaces them with its retry
+  message). The reporting split is: targets inside
+  the base set (required `capi/` files, manifest `capi/` entries, leftover
+  records) report a `.bak` without a usable stamp; outside that base set a
+  stray `.bak` is reported as residue (`runtime_residue_notes()`) without
+  blocking the verified restore, and provider DLLs that were merely copied in
+  are exempt only in that outside-base-set case. `DirectML.dll` is not copied
+  into `capi/`, so a `.bak` next to it is never a restore target and can keep
+  being reported.
+- A restore interrupted by an I/O error now says that the remaining swapped
+  files are left in place and retried on a later launch that still reaches the
+  restore path (`device=cpu`, `cuda`, or an unready kind) with onnxruntime not
+  yet loaded; a DirectML-ready launch does not run the restore, and a persistent
+  I/O failure is reported again instead of completing.
+- `gpu_runtime_ready()` without a provider accepts a complete kinds-only
+  manifest (one valid kind is enough) instead of reporting "not ready", and the
+  kind the readiness decision picks is the same kind handed to
+  `prepare_runtime` / `preload_gpu_dlls`: both follow the manifest declaration
+  order (top-level `kind` first, then the `kinds` order), so a `kind=cuda`
+  manifest whose `kinds` list starts with a complete DirectML entry no longer
+  mirrors DirectML and then preloads CUDA.
+- Aliased per-category caps (string name together with an enum / int slot for
+  the same category) now resolve deterministically to the enum / int value,
+  matching how thresholds already behaved.
+- Restoring a DirectML `SessionOptions` object removes the attributes the engine
+  had to add, so a duck-typed options object is returned to its original shape
+  (real ORT `SessionOptions` always has both fields and is unchanged).
+- Version ownership and provider identity now fail closed: every pinned version
+  (NumPy / Pillow / ONNX Runtime) must be present on both sides of a legacy
+  comparison, a legacy payload with a null or unknown `provider` is rejected, a
+  missing `scores` block or a differing `status` is no longer counted as a
+  match, and an execution provider the engine does not recognise keeps a
+  session out of every measurement cell.
+- Bench runs no longer write artefacts on failure: payload and legacy JSON are
+  saved only after the success check, which now looks at every iteration (not
+  only the last) and rejects an unstable self-agreement (< 0.95) even without
+  `--legacy`, so a failing run cannot become the next baseline.
+- The fixture fingerprint is taken against the scanned fixture root (reordering
+  same-named files between subdirectories is detected), and files outside the
+  root keep their full path in the results instead of collapsing to a basename.
+- The tag-CSV fingerprint follows the file `build_tagger` actually loads
+  (`model_config.json`'s `tags_csv.file_name`, including custom names), and the
+  model-config fingerprint hashes the config content, so a relocated config is
+  still compared.
+- The time-budget plan applies the fixed cost when deciding whether to reduce
+  iterations, and divides the warm-up estimate by the worker count.
+- The pixel-budget leak check covers both a finished decode whose release was
+  skipped and a release call that never happened, and a stop only releases the
+  budget of futures it actually cancelled (a running decode keeps its
+  reservation until teardown). Wait-window subsets (`head_blocked_s`,
+  `budget_wait_s`) are recorded even when collection raises, and
+  `coordinator_postprocess_s` is the current run's delta so reusing a stats dict
+  cannot mix runs.
+- The pipeline entry check now binds the call signatures exactly as the pipeline
+  calls them (`prepare_one`, `infer_prepared_scores` with one positional
+  argument, `infer_prepared` with `thresholds` / `max_tags` / `stats`
+  keywords), so zero-argument, keyword-only-required, partially-parameterised
+  and signature-less taggers fail loudly instead of silently taking the serial
+  path.
+
+- The engine bench now applies the condition it records: `--onnx-threads` is
+  passed to tagger construction and to the batch API (it was only fingerprinted),
+  so different thread counts are different measurements.
+- Provider identity is three-valued and unknown values get no cell instead of
+  being counted as CPU. A normal `[GPU, CPU]` episode chain is no longer treated
+  as mixed execution (that hid every GPU measurement), while an effective CPU
+  with a GPU listed, two GPU classes, or a disagreement between the tagger's
+  effective provider and the session's first provider still are. `--provider
+  auto` no longer reports a false mismatch.
+- Header probing and fixture metadata treat Pillow's `DecompressionBombError`
+  as a single `load` error (it is not an `OSError`), so one oversized image does
+  not abort the batch; header failures are classified as `corrupt` like other
+  load errors.
+- The coordinator subset timers are measured over the wait window (`head_blocked`
+  is no longer recorded before the wait starts, `budget_wait` stays inside the
+  wait), post-processing is reported as a subset of the inference state instead
+  of a state that is always zero, partial-flush inference is counted as
+  inference, and a stage that fails keeps the time it spent.
+- Pixel-budget leaks are measured before the teardown safety release, so a
+  missing release path shows up as `pixel_budget_leaked_bytes` instead of always
+  reading 0.
+- The pipeline entry check validates the signatures too (`infer_prepared` must
+  accept `stats`), so a partially compatible tagger fails loudly instead of
+  silently taking the serial path.
+- Legacy comparison fails closed: score differences are counted even when the
+  tag set matches, status differences are recorded, zero comparable files means
+  unmeasured, a missing environment block makes the versions unverifiable, and
+  `compare` / `run --legacy` exit non-zero unless the contract holds and the
+  agreement meets the gate. `run --legacy` now actually performs the comparison.
+- Fixture fingerprints include file content (so a replaced file or a moved
+  fixture is detected), results are keyed by relative path (same-named files in
+  different directories no longer overwrite each other), and Linux physical cores
+  are counted per package instead of per logical CPU block.
+- The bench records the real `session_create_s`, the session provider list and
+  the tag-CSV fingerprint, counts the fixed time-budget cost once per run, and
+  records the effective batch / workers plus per-iteration stats in the payload.
+  `generated_by` now names the module that actually writes the payload.
+
+### Changed
+
+- The public API contract spells out the remaining details it left implicit:
+  path arguments vs the callable default base directory, the single-eligible
+  `auto` route and when the fallback reason is recorded or cleared, the
+  preparation side effect of `resolve_providers()`, the CUDA session-failure
+  reasons, per-phase fatal behaviour for `exists_fn` / `resolve_ask_fn`
+  (eligibility, ASK flush, stop sweep), the progress throttling rule on both
+  paths, `log_fn` / `localize` not being used by the serial path, the fatal
+  scope (cleanup-time and construction-time failures), the unsupported-tagger
+  pipeline mode (fixed-dimension batch, empty `ItemStatus.reason`, `final_cap`
+  only with stats), the `mode` / `status` vocabularies (including that neither
+  path rejects an unknown `mode`), the write-time re-check phase, the
+  account-then-exception accounting of `write_fn`, `on_accounted` propagating
+  any `BaseException`, the `errors` counting rule, and the single reason slot
+  (a later reason overwrites the earlier one). The install example now shows the
+  tag-plus-SHA pin the policy asks for.
+
+- A tagger that has a callable `prepare_one` but is missing the rest of the
+  pipeline interface now raises instead of silently falling back to the serial
+  path (`prepare_one = None` stays an explicit opt-out).
+- Dropped bench conditions are recorded as unmeasured (never silently excluded),
+  and the workspace/editable state and commit are recorded with each payload.
+
 ## [0.2.1] - 2026-12-14
 
 ### Fixed

@@ -20,10 +20,14 @@ pip install "tagger_engine[directml]"  # onnxruntime-directml (Windows only)
 
 All three extras pin ONNX Runtime to `1.23.0`. `requires-python = ">=3.10"`.
 
-For a pinned, unreleased state:
+Consumers pin the release tag **and** the commit it points at (see
+[Versioning and compatibility policy](#versioning-and-compatibility-policy)):
 
 ```bash
-pip install "git+https://github.com/wai55555/tagger_engine.git@v0.1.0"
+# tag pin
+pip install "git+https://github.com/wai55555/tagger_engine.git@v0.2.1"
+# commit pin (same release, immune to a moved tag)
+pip install "git+https://github.com/wai55555/tagger_engine.git@a19556f7cb0a195e93b62749a37da46b273705b8"
 ```
 
 ## Usage
@@ -195,9 +199,11 @@ Guaranteed, but a minor release may change it; every such change needs a
 CHANGELOG entry.
 
 - `prepare_runtime`, `prepare_failure_reason`, `preload_gpu_dlls`,
-  `set_default_base_dir`. Base directories are injected by the caller as paths.
-  `set_default_base_dir` takes a zero-argument **callable** returning the base
-  directory (not a path); it is used when a `base_dir` argument is omitted.
+  `set_default_base_dir`. A `base_dir` / `models_root` **argument** is a path;
+  the *default* base directory is injected as a zero-argument **callable** via
+  `set_default_base_dir` (not as a path) and is used when a `base_dir` argument
+  is omitted. Passing a path to `set_default_base_dir` fails at the first call
+  that needs it (the callable is invoked without arguments).
   Without injection the default is the parent of the package directory
   (`tagger_engine/..`), never the current working directory.
 - `make_session`, `resolve_providers`, `classify_provider`,
@@ -237,24 +243,43 @@ CHANGELOG entry.
   `collect_tag_results`) uses the batched pipeline when the tagger has the
   pipeline interface, and a serial `infer_batch` fallback otherwise. Both
   paths honour the contract; where they differ it is stated explicitly below.
+- A tagger whose `unsupported_reason` is set runs the pipeline path in
+  eligibility-only mode: no inference happens, the worker count is forced to 1,
+  the batch size is forced to 1 unless the model declares a fixed batch
+  dimension (that dimension is used), `stats["final_cap"]` is set to 0 only when
+  a stats dict was passed, and every eligible item is reported as `error` with
+  `reason` **empty** (the unsupported reason is not copied into the item).
 - Hook exceptions are not uniform — the contract depends on the hook and, for
   a few hooks, on which path and which phase is running:
   - `write_fn`: an ordinary exception (or an unknown return kind) becomes that
-    item's `error`, on both paths. `MemoryError` and other `BaseException`s
-    propagate.
-  - `on_accounted`: an exception is logged and ignored (the item is already
-    accounted for), on both paths. `MemoryError` propagates.
+    item's `error`, on both paths. If it already called the `account(...)`
+    callback before raising, the item stays counted as `written` (the write is
+    not un-accounted and is not counted twice). `MemoryError` and other
+    `BaseException`s propagate.
+  - `on_accounted`: an ordinary exception is logged and ignored (the item is
+    already accounted for), on both paths. `MemoryError` **and any other
+    `BaseException`** propagate, so a `KeyboardInterrupt` from this callback
+    aborts the run.
   - `relative_path_for`: pipeline path — **fatal**; serial path — that item's
     `error` and the run continues.
   - `output_path_for`, `ask_target_fn`: **fatal** on both paths.
-  - `exists_fn`, `resolve_ask_fn`: **fatal** during eligibility. On the
-    pipeline path they are called again immediately before the write, and an
-    ordinary exception there is caught by the write step and becomes that
-    item's `error` instead (`MemoryError` and other `BaseException`s still
-    propagate). The serial path has no such wrapper, so its write-time re-check
-    is fatal.
+  - `exists_fn`: **fatal** during eligibility and during the ASK flush (it is
+    re-checked there). In the stop sweep it is consulted only on the pipeline
+    path and only for `mode="skip"` / resolver-less `mode="ask"`; an exception
+    there is fatal *after* the stop. The pipeline's write-time re-check is
+    wrapped by the write step, so an ordinary exception there becomes that
+    item's `error`; the serial path has no such wrapper there, so its write-time
+    `exists_fn` exception is fatal.
+  - `resolve_ask_fn`: **fatal** at the ASK flush and, in `mode="ask"`, at the
+    pipeline's write-time re-check (where an ordinary exception is caught by the
+    write step and becomes that item's `error`). It is not called during
+    eligibility or the stop sweep. The serial path calls it in its own
+    eligibility phase (fatal) and also at its write-time re-check without a
+    wrapper (fatal).
   - `progress_cb`, `log_fn`, `localize`, `stop_checker`: propagate on both
-    paths — they are never caught.
+    paths — they are never caught. `log_fn` and `localize` are only used by the
+    pipeline path: the serial fallback logs through the module logger and never
+    calls them.
 - Fatal means different things per path:
   - Pipeline: `_fatal_cleanup` runs first. It accounts only the items already
     reached — the contiguous run from the current head whose eligibility
@@ -263,14 +288,24 @@ CHANGELOG entry.
     neither the status list nor `failed`. Then the exception is re-raised.
   - Serial: there is no cleanup; the exception propagates and the partially
     built `PipelineResult` is not returned.
+  - If `_fatal_cleanup` itself raises (for example a `log_fn` / `localize`
+    exception while finalizing a disposition), that new exception propagates
+    and replaces the original one as the exception the caller sees; the
+    original is not re-raised afterwards.
+  - Construction-time failures are not covered by this cleanup at all:
+    `OnnxTagger(...)` raises (`FileNotFoundError`, `ImportError`, session
+    creation errors) are reported through `build_tagger`'s `kind` / `reason`,
+    and `make_session` raises directly.
 - Hooks and progress callbacks are invoked serially from the coordinator
   thread. Preprocessing workers are owned by the engine and are always shut
   down on exit.
 - Progress is reported after an item is finally disposed of, throttled by a
-  budget. On the pipeline path a stop still ends with a `total`/`total`
-  callback; on the serial path the stop breaks out before the closing progress
-  call, so the last reported value is the last processed item and the run can
-  end below `total`.
+  budget: the pipeline calls back when `done % step == 0 or done == total`, and
+  the serial path when `(index + 1) % step == 0 or index == total - 1`. On the
+  pipeline path a stop still ends with a `total`/`total` callback; on the
+  serial path the stop breaks out before the closing progress call, so the last
+  reported value is the last **throttled checkpoint** before the stop (it can be
+  well below the number of processed items) and the run can end below `total`.
 - On stop (pipeline path) items that were already inferred are still finalized
   and written out, so completed results are not lost. Exceptions:
   - an item already classified as `error` / `corrupt` keeps that status — the
@@ -293,6 +328,13 @@ CHANGELOG entry.
   already-existing outputs — is reported as `cancelled` with reason `stopped`
   and counted in `errors`/`failed`; the duplicate/existing distinction is not
   made once the stop is seen.
+- `PipelineHooks.mode` is one of `overwrite` (default), `append`, `skip`,
+  `ask`; neither path validates it. An unknown value matches none of the
+  branches, so the item keeps `decision = None` and is still written on both
+  paths — it is not treated as `overwrite` (no decision is recorded). `ItemStatus.status` is one of `written`, `unchanged`, `corrupt`,
+  `error`, `skipped_existing`, `skipped_duplicate`, `cancelled`; `reason` is a
+  human-readable string and is never machine-parsed. `PipelineResult.errors`
+  counts every item with `status` `error` / `corrupt` / `cancelled`.
 - Concurrent calls on the same tagger instance are not guaranteed; the caller
   serializes them.
 - Multiprocess: instances are constructed inside the process that uses them.
@@ -331,9 +373,25 @@ CHANGELOG entry.
   CPU. If no route is eligible, neither the probe nor the enumeration runs and
   CPU is returned; the slot was already cleared on entry, so
   `last_runtime_fallback_reason()` reports no reason for that path.
+- When exactly one route is eligible and it differs from the detected route,
+  the candidate list is not empty, so the probe/enumeration still runs and the
+  reason slot records `auto fell back from <detected> to <eligible>`; when the
+  single eligible route *is* the detected route the slot stays clear.
 - An explicit `cuda` / `directml` request is tried without the readiness gate
   when the provider is offered; when it is not offered, a reason is recorded
   and CPU is returned.
+- `resolve_providers()` has a preparation side effect: when it is called with
+  the default ONNX Runtime module and onnxruntime is not yet loaded, it calls
+  `prepare_runtime(base_dir, device=prefer)` before deciding, so the core swap
+  happens before the first import. The side effect is skipped when an explicit
+  module is passed, when onnxruntime is already loaded, and when the value
+  resolves to `cpu` (`cpu` returns before the preparation call). `make_session`
+  is a different entry point: when it is called with the default module and
+  onnxruntime is not yet loaded it calls
+  `prepare_runtime(base_dir, device=prefer)` itself *before* resolving providers,
+  so in that case `make_session(prefer="cpu")` still
+  runs the preparation (the core restore path) while `resolve_providers("cpu")`
+  does not.
 - `resolve_providers()` clears the reason slot on entry, so an early CPU
   return (`device="cpu"`, or `auto` with onnxruntime missing) reports no
   reason instead of a stale one; an explicit `cuda` / `directml` request with
@@ -341,12 +399,34 @@ CHANGELOG entry.
 - Fallback stops at the session. `make_session` retries on CPU when the session
   creation fails, but it does **not** try the other GPU route: `auto`'s
   "other GPU route" choice happens in `resolve_providers` before the session
-  exists.
+  exists. On the CUDA/CPU path that retry records
+  `<label>: session creation with [...] failed (...); retrying on CPU`, and a
+  session that was created but reports a different effective provider records
+  `<label>: requested [...] but the active provider is <name>; GPU inference is
+  not in effect`. (The DirectML path records its per-candidate reasons instead.)
 - `build_tagger` does not fail because of the device: an unusable GPU route
   becomes a CPU session. `make_session` itself can fail — it raises
   `ImportError` when onnxruntime is unavailable, and a CPU session creation
   failure propagates to the caller. Only the CPU fallback *after* a failed GPU
   attempt is swallowed.
+- Runtime restore scope (what `prepare_runtime` restores, reports and ignores).
+  The restore set is the required `capi/` files, the files the manifest declares
+  for `capi/`, and files with a leftover record; `<name>.bak` stems are added as
+  *candidates* so a manifest-less leftover is still noticed. Inside the restore
+  set: a file that is provably ours (or missing) is restored when its `.bak` has
+  a usable version stamp, a `.bak` without a usable stamp is reported, a swapped
+  file with no `.bak` at all is reported, and a file that is not provably ours
+  is left untouched **silently** (a stale `.bak` next to someone else's file is
+  not used to overwrite it). Outside the restore set: a name whose `.bak` exists
+  (with or without a destination, stamped or not) is never restored and never
+  blocks the verified restores; it is recorded as residue and logged instead.
+  Provider DLLs that were merely copied in are exempt from that residue note
+  only in this outside-set case. A `DirectML.dll` that is never copied into
+  `capi/` is therefore outside the restore set: a `.bak` next to it is a residue
+  note (not a restoration), and no `capi/` file is touched. `runtime_residue_notes()`
+  is a diagnostic helper (not part of the guaranteed surface); it is refreshed at
+  the start of every `prepare_runtime` call, so a launch that never reaches the
+  restore path (for example a DirectML-ready run) reports no stale residue.
 - Distribution logistics (DLL mirroring, manifest repair, core swapping) are
   done by the engine through injected paths; downloading and producing the
   distribution artifacts is the application's job. Swapping must happen before
@@ -374,7 +454,10 @@ CHANGELOG entry.
   caller's original options, and no other field is touched at any point.
 - `last_runtime_fallback_reason()` is a single slot, not a log: candidate
   failures overwrite each other, a successful DirectML session clears them, and
-  the final CPU reason carries the last candidate failure's detail. A
+  the final CPU reason carries the last candidate failure's detail. On the
+  CUDA/CPU path the session-failure reason is likewise overwritten by the later
+  "requested ... but the active provider is ..." reason, so only the last one
+  remains. A
   route-level reason produced by `auto` (for example
   `auto fell back from cuda to directml`) is preserved even when a later
   candidate succeeds.
@@ -420,6 +503,166 @@ does):
 ```bash
 python -c "import tagger_engine; print(tagger_engine.__version__)"
 ```
+
+## Engine bench (S0 measurement infrastructure)
+
+`python -m tagger_engine.bench` (module `tagger_engine/bench.py`) measures the engine through the public API only
+(`build_tagger` + `collect_tag_results`) and writes a JSON payload. The
+measurement *definitions* live in `tagger_engine/measure.py` (not part of the
+guaranteed surface) so that later slices compare like with like.
+
+```bash
+python -m tagger_engine.bench run \
+    --models-root models --model-id MODEL_ID --images inputs --limit 3 \
+    --provider cpu --batch 2 --workers 1 --warmup 1 --iterations 2 \
+    --thresholds general=0.35 --max-tags general=10 \
+    --output bench.json --write-legacy legacy.json
+python -m tagger_engine.bench compare --legacy legacy.json --current bench.json
+python -m tagger_engine.bench plan --conditions conditions.json --budget-min 30
+```
+
+Fixed definitions:
+
+- **Agreement**: the bench writes no txt, so a file agrees only when its tag
+  **set** (order-insensitive), its `status` and its rounded scores are all
+  identical; a score difference, a missing `scores` block on either side, or a
+  status difference (`written` vs `error`, ...) counts as a mismatch, not as a
+  match. Zero comparable files mean *unmeasured*, not 1.0. The GUI owns
+  legacy result generation (`generated_by` in the payload); the engine bench
+  reads it (`--legacy`) and compares it in the same run, failing the run when
+  the comparison does not hold. `concurrent` / `score` modes stay on the GUI
+  side, and DirectML conditions are excluded from `concurrent` comparisons.
+- **Coordinator time** is exclusive: `coordinator_<state>_s` for eligibility /
+  inference / write / wait / ask / other / teardown, plus `coordinator_total_s`.
+  Post-processing happens inside the inference call on the coordinator, so it is
+  not a separate state: `coordinator_postprocess_s` is recorded as a **subset of
+  `coordinator_inference_s`** (from the core's `postprocess_s`).
+  `head_blocked_s` and `budget_wait_s` are subsets of the wait time, measured
+  over the wait window itself (never before it, never including inference or
+  writes), and they are never added to the total. If a run is dominated by
+  `other` (> 10 %) or the states do not close to the wall clock, the run is
+  reported as unmeasured (`coordinator_unmeasured`) instead of publishing
+  partial values.
+- **Histograms**: `batch_hist` = `{"ok": {"4": n}, "failed": {...}}` and
+  `shape_hist` = `{"real": {"Bx3xHxW": n}, "padded": {...}}` (padded rows are
+  counted separately from real rows). `infer_calls` counts attempts including
+  failures (`infer_failed_calls` is the failed subset).
+- **Stage timings** are recorded once, inside `infer_prepared`
+  (`stack_*`, `session_run_*`, `activate_*`, `select_*` with `_s` / `_n` /
+  `_avg_s` / `_max_s`). `inference_s` = stack + session.run and
+  `postprocess_s` = activate + select; the coordinator does not add them again
+  (no double counting). Each stage is timed with `try/finally`, so the time a
+  stage spent before failing is kept too (a slow `session.run` that raises still
+  shows up in `session_run_s`).
+- **Environment metadata** records OS / Python / NumPy / Pillow / ORT / logical
+  CPUs / affinity / RAM / GPU identification, plus `physical_cpu` with the
+  method that produced it. Physical cores are never derived from half the
+  logical CPUs: when the OS API is unavailable the value is `null` and the
+  source says `unavailable`. Session creation and warm-up are separate,
+  out-of-interval keys and are **measured** by the bench (`session_create_s`
+  around tagger construction, `warmup_s` around the warm-up loop);
+  `environment.providers` holds the session's provider list, and the payload
+  records the model-config **content** fingerprint plus the fingerprint of the
+  tag CSV that `build_tagger` actually uses (the file named by
+  `model_config.json`'s `tags_csv.file_name`, falling back to the
+  `selected_tags*.csv` search), so a custom-named tag CSV or a relocated config
+  cannot be resumed over. The fixture fingerprint is taken relative to the
+  scanned fixture root, so swapping same-named files between subdirectories is
+  detected too.
+- **Fixture metadata** records format counts, pixel median / p90 / max, alpha
+  and EXIF-rotation counts; augmented fixtures are split out and the run is
+  marked unmeasured when the augmentation ratio exceeds 25 %.
+- **Resume**: the payload carries a resume key (engine version, commit, model
+  fingerprint, fixture fingerprint, condition schema, environment summary,
+  order, grouping) and a condition fingerprint (batch / workers / provider /
+  threads / warmup / iterations / thresholds / caps / fingerprints / effective
+  provider / budget / provider options). A mismatch refuses to resume; the
+  environment comparison uses a relative tolerance only for the timing keys.
+  Split groupings and the condition order are part of the key, so a split that
+  mixes condition groups cannot be resumed.
+- **Version ownership** covers NumPy, Pillow and ONNX Runtime: the versions must
+  match the legacy run exactly, and a mismatch marks the comparison *unmeasured*
+  (the gate is never lowered). Each of the three pins must be present on **both**
+  sides: a key missing from either payload (or both) makes that version
+  unverifiable, which also makes the comparison unmeasured — a missing
+  `environment` block or a partial one is not treated as a match. The bench
+  writes the versions into the legacy JSON it emits for this reason, and a legacy
+  payload whose `provider` is null or unknown is rejected as unmeasured.
+- **Provider runs use separate process environments**: the caller selects the
+  extra / venv / runtime components *before* starting the process, so one
+  process never switches providers at run time. Conditions of different
+  providers therefore run in separate processes with their own legacy result
+  (`grouping` keeps them apart, so a split cannot mix them), and the legacy
+  baseline is re-taken per provider environment.
+- **Provider identity is three-valued** (`cuda` / `directml` / `cpu`); a value
+  that cannot be interpreted is *unknown* and gets no cell (it is never counted
+  as CPU). `session.get_providers()` is the EP list, not a node assignment, and
+  the CUDA / DirectML candidate chains legitimately read `[GPU, CPU]`, so a CPU
+  entry alone is **not** mixing. A run is treated as mixed (no cell) only when
+  the effective provider is CPU while a GPU class is also listed, when two
+  different GPU classes are listed, or when the tagger's `effective_provider`
+  disagrees with the session's first provider, or when the session lists an
+  execution provider the engine does not know (it is recorded in the issues and
+  keeps the measurement out of every cell). `--provider auto` is not a provider
+  request, so it is not reported as a mismatch. DirectML results are
+  stored under their own cell — never written back into the CUDA/GPU cell.
+  Freezing a cell keeps the existing rule: unstable self-agreement (< 0.95) or a
+  legacy ratio below the threshold means *unmeasured*, not a lowered gate.
+- **Time budget**: the estimate counts the fixed cost (child startup, session
+  creation, legacy pass, score comparison) **once per run** and adds a marginal
+  cost per condition (iterations included, warm-up per condition). The reduction
+  order is fixed: iterations first (each condition drops to 1), then optional
+  conditions are dropped. Dropped conditions are recorded as unmeasured; if the mandatory cells
+  alone exceed the budget the plan reports `within_budget: false` instead of
+  silently dropping them. The budget applies to **one run** — the total of a
+  split execution is recorded separately and is not compared against it.
+- **Run success**: `run` exits non-zero (and `ok` is false) when the provider
+  check reports issues, no cell could be assigned, any iteration wrote nothing or
+  reported item errors (all iterations are checked, not only the last), the
+  self-agreement is unstable (< 0.95), or the `--legacy` comparison does not hold
+  (contract problems, unmeasured agreement, agreement below the gate, or
+  unverifiable versions). Artefacts are written **only** when the run succeeds:
+  a failed run reports the paths it refused to overwrite, so a failing run can
+  never become the legacy baseline for the next comparison.
+  `compare` follows the same rule. A successful `run` also records the effective
+  batch / workers so the requested and effective conditions can be compared
+  later, plus per-iteration stats.
+- **Install provenance**: the payload records the commit, whether the working
+  tree is dirty and whether the install is editable, so M1/M2 runs can be tied
+  to fixed tags. Peak memory is read from `VmHWM` where available and the
+  sampler never spawns `nvidia-smi` inside the measurement interval.
+
+Pixel budget (S2, provisional): the engine now has a two-stage entry
+(`OnnxTagger.probe_one` → `OnnxTagger.prepare_probed`). Header probing only reads
+dimensions/format/mode/EXIF and closes the handle (no FD is held); the decode
+step re-opens the file and verifies size + mtime before using it. The
+coordinator owns the budget and acquires it in submission order before a decode
+is submitted (both the first submission and re-submissions such as ASK-answered
+items pass the same gate), releasing it when the decode finishes (including
+error, stop and cancel paths). Order is strict FIFO: small followers may not
+overtake a large head, so a large head blocks the queue until it releases (the
+ASK look-ahead window is unchanged by the budget). A single item larger than the
+whole budget runs alone. The cap is
+configured on the tagger (`tagger.pixel_budget_bytes`) or via
+`TAGGER_ENGINE_PIXEL_BUDGET_MB`; the default is 1 GiB. Header failures become
+`load` errors and keep only stringified error text (no exception object or
+traceback is retained). Pillow's own limits still apply before the budget does:
+an image above `Image.MAX_IMAGE_PIXELS` raises `DecompressionBombError` at decode
+time (Pillow only warns between `MAX_IMAGE_PIXELS` and twice that limit, and
+raises `DecompressionBombError` above twice the limit) and is reported as a
+`load` error, not as an oversized budget item. Tests
+for the budget use small synthetic images plus explicit estimates; a header-only
+giant does not reproduce real decode cost, so full-scale budget tests use
+synthetic pixel data with the estimate injected. A tagger that has a callable
+`prepare_one` but lacks the rest of the pipeline interface is rejected instead of
+being silently serialized (`prepare_one = None` remains an explicit opt-out).
+
+Where the budget does **not** apply: the serial fallback (`infer_batch` for
+taggers without the pipeline interface) and single-image inference
+(`tag_image_file`) do not take the coordinator-owned budget, because neither
+goes through the batched submission path; they keep their previous memory
+behaviour. The gated path is the batched pipeline (`run_tagging` /
+`collect_tag_results`) with a two-stage tagger.
 
 ## License
 
