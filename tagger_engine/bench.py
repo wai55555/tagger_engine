@@ -233,22 +233,37 @@ def _model_config_fingerprint(model_path: Path | None) -> str:
     return measure.content_fingerprint(config)
 
 
-def _collected_from_stream(items, images: list):
+# ストリーミングの status を一括経路（collect_tag_results）の語彙へ写像する。
+# 一括経路は書込フックの戻り値で "written" を返すため、同じ「結果が出た」を
+# 表す語に揃えないと legacy 比較が全件 status 不一致になる。
+_STREAM_STATUS_TO_BATCH = {
+    "success": "written",
+    "written": "written",
+    "corrupt": "corrupt",
+    "error": "error",
+    "cancelled": "cancelled",
+}
+
+
+def _collected_from_stream(items, images: list, stats: dict | None = None):
     """ストリーミング結果を比較用の ``TaggingResults`` と同じ形へ詰め替える。
 
     完了順に届く ``StreamItem`` を入力 index で並べ直し、
     ``_serialize_results``（識別名 → タグ集合＋状態）をそのまま使えるようにする。
+    状態は一括経路の語彙へ写像し（``success`` → ``written``）、実効バッチ・
+    実効ワーカー数は ``stats`` から取る（ストリーミング自身が記録した値）。
     """
     results: list = [None] * len(images)
     statuses: list = []
-    successes = errors = cancelled = 0
+    written = errors = cancelled = 0
     for item in items:
         index = int(getattr(item, "index", -1))
         if 0 <= index < len(results):
             results[index] = getattr(item, "result", None)
-        status = str(getattr(item, "status", ""))
-        if status == "success":
-            successes += 1
+        raw_status = str(getattr(item, "status", ""))
+        status = _STREAM_STATUS_TO_BATCH.get(raw_status, raw_status)
+        if status == "written":
+            written += 1
         elif status in ("error", "corrupt"):
             errors += 1
         elif status == "cancelled":
@@ -256,12 +271,15 @@ def _collected_from_stream(items, images: list):
         statuses.append(tagger_engine.ItemStatus(
             index=index, path=Path(getattr(item, "path", "")), status=status))
     statuses.sort(key=lambda status: status.index)
+    stats = stats or {}
     return tagger_engine.TaggingResults(
         results=results,
         statuses=statuses,
-        written=successes,
+        written=written,
         errors=errors + cancelled,
         stopped_at=None if not cancelled else len(images) - cancelled,
+        effective_batch=stats.get("effective_batch") or 0,
+        effective_workers=stats.get("effective_workers") or 0,
     )
 
 
@@ -358,7 +376,7 @@ def run_condition(condition: Condition, *, model_id: str, models_root: Path,
                 if first_item_s is None:
                     first_item_s = time.perf_counter() - started
                 streamed.append(item)
-            collected = _collected_from_stream(streamed, images)
+            collected = _collected_from_stream(streamed, images, stats)
         else:
             collected = tagger_engine.collect_tag_results(
                 tagger, images, thresholds=condition.thresholds, max_tags=condition.max_tags,
@@ -518,6 +536,13 @@ def resume_check(stored: dict[str, Any], current: dict[str, Any]) -> tuple[bool,
     current_condition = (current.get("run") or {}).get("contract", {}).get("condition_fingerprint")
     if stored_condition != current_condition:
         reasons.append("condition_fingerprint differs")
+    # 一括（collect）とストリーミング（iter）は別の計測モード（同じ条件指紋でも
+    # 値が混ざる）。古い payload には mode が無いので batch とみなす。
+    stored_mode = (stored.get("run") or {}).get("mode", "batch")
+    current_mode = (current.get("run") or {}).get("mode", "batch")
+    if stored_mode != current_mode:
+        reasons.append(f"measurement mode differs (stored {stored_mode!r}, "
+                       f"current {current_mode!r})")
     return (not reasons), reasons
 
 
@@ -665,13 +690,6 @@ def main(argv: list[str] | None = None) -> int:
     if args.resume:
         stored = load_payload(Path(args.resume))
         ok, reasons = resume_check(stored, payload)
-        stored_mode = (stored.get("run") or {}).get("mode", "batch")
-        current_mode = (payload.get("run") or {}).get("mode", "batch")
-        if stored_mode != current_mode:
-            # 一括とストリーミングは別の計測モード（同じ条件指紋でも値が混ざる）。
-            ok = False
-            reasons.append(f"measurement mode differs (stored {stored_mode!r}, "
-                           f"current {current_mode!r})")
         if not ok:
             print("refusing to resume: " + "; ".join(reasons), file=sys.stderr)
             return 3
