@@ -28,6 +28,7 @@ LAYER_A = frozenset({
     "PipelineHooks",
     "PipelineResult",
     "PreparedItem",
+    "StreamItem",
     "TagCategory",
     "TagMeta",
     "TagPrediction",
@@ -41,9 +42,11 @@ LAYER_A = frozenset({
     "collect_tag_results",
     "discover_labels_csv",
     "discover_models",
+    "duplicate_output_indices",
     "engine_version",
     "filter_tags_by_solo_rule",
     "get_model_entry",
+    "iter_tag_results",
     "load_selected_tags",
     "model_default_limit",
     "model_default_threshold",
@@ -140,6 +143,13 @@ NON_API_TOKENS = {
         "FileNotFoundError", "None", "entry", "error", "kind", "missing",
         "model_path", "ok", "reason", "session", "tagger", "unknown_model",
         "unsupported",
+        # iter_tag_results の語彙・フィールド名・stats キー（API 名ではない）。
+        "TypeError", "break", "cancelled", "close", "corrupt", "index", "next",
+        "onnx_threads_session", "onnx_threads_setting", "path", "result",
+        "scores", "stats", "status", "stop_checker", "stream",
+        "stream_cancelled", "stream_dropped", "stream_errors",
+        "stream_onnx_threads_mismatch", "stream_raw_scores", "stream_yielded",
+        "success",
     }),
     "layer_b": frozenset({"base_dir", "models_root"}),
     "not_guaranteed": frozenset({"__all__"}),
@@ -201,7 +211,7 @@ def _tagger_member_exists(name: str) -> bool:
 def test_all_matches_the_declared_name_set():
     assert set(tagger_engine.__all__) == EXPECTED_ALL
     # 重複が混じると集合比較が通ってしまうため、並びの長さでも固定する。
-    assert len(tagger_engine.__all__) == len(EXPECTED_ALL) == 47
+    assert len(tagger_engine.__all__) == len(EXPECTED_ALL) == 50
     # 保証外名は __all__ に入らない（0.2.0 の整理）。
     assert sorted(UNGUARANTEED_BUT_IMPORTABLE & set(tagger_engine.__all__)) == []
 
@@ -485,6 +495,32 @@ def test_entry_point_signatures_are_frozen():
         kind is inspect.Parameter.KEYWORD_ONLY
         for name, kind in kinds.items() if name not in ("tagger", "image_paths")
     )
+
+    stream = inspect.signature(tagger_engine.iter_tag_results)
+    assert [(n, p.default) for n, p in stream.parameters.items()] == [
+        ("tagger", required),
+        ("image_paths", required),
+        ("thresholds", None),
+        ("max_tags", None),
+        ("batch_setting", 0),
+        ("workers_setting", 0),
+        ("onnx_threads_setting", 0),
+        ("stop_checker", None),
+        ("raw_scores", False),
+        ("stats", None),
+    ]
+    stream_kinds = {name: param.kind for name, param in stream.parameters.items()}
+    assert all(
+        kind is inspect.Parameter.KEYWORD_ONLY
+        for name, kind in stream_kinds.items() if name not in ("tagger", "image_paths")
+    )
+
+    duplicates = inspect.signature(tagger_engine.duplicate_output_indices)
+    assert [(n, p.default) for n, p in duplicates.parameters.items()] == [
+        ("image_paths", required),
+        ("output_path_for", required),
+        ("casefold", True),
+    ]
 
     missing = dataclasses.MISSING
     assert [(f.name, f.default) for f in dataclasses.fields(tagger_engine.PipelineHooks)] == [
