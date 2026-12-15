@@ -28,6 +28,7 @@ LAYER_A = frozenset({
     "PipelineHooks",
     "PipelineResult",
     "PreparedItem",
+    "StreamItem",
     "TagCategory",
     "TagMeta",
     "TagPrediction",
@@ -41,9 +42,11 @@ LAYER_A = frozenset({
     "collect_tag_results",
     "discover_labels_csv",
     "discover_models",
+    "duplicate_output_indices",
     "engine_version",
     "filter_tags_by_solo_rule",
     "get_model_entry",
+    "iter_tag_results",
     "load_selected_tags",
     "model_default_limit",
     "model_default_threshold",
@@ -62,6 +65,7 @@ LAYER_A = frozenset({
 LAYER_A_TAGGER_METHODS = frozenset({
     "infer_prepared",
     "infer_prepared_scores",
+    "infer_prepared_with_scores",
     "prepare_one",
     "tag_image_file",
 })
@@ -140,6 +144,17 @@ NON_API_TOKENS = {
         "FileNotFoundError", "None", "entry", "error", "kind", "missing",
         "model_path", "ok", "reason", "session", "tagger", "unknown_model",
         "unsupported",
+        # iter_tag_results の語彙・フィールド名・stats キー（API 名ではない）。
+        "TypeError", "break", "cancelled", "close", "corrupt", "index", "next",
+        "onnx_threads_session", "onnx_threads_setting", "path", "result",
+        "scores", "stats", "status", "stop_checker", "stream",
+        "stream_cancelled", "stream_dropped", "stream_errors",
+        "stream_onnx_threads_mismatch", "stream_raw_scores", "stream_yielded",
+        "success",
+        # 能力判定のフォールバック名と、構築時スレッド数の属性（いずれも保証外）。
+        "_postprocess_scores", "onnx_threads",
+        # error 文字列の理由（cancelled）と、README の説明で使う型名。
+        "stopped", "bytes", "str", "stopped_at",
     }),
     "layer_b": frozenset({"base_dir", "models_root"}),
     "not_guaranteed": frozenset({"__all__"}),
@@ -201,7 +216,7 @@ def _tagger_member_exists(name: str) -> bool:
 def test_all_matches_the_declared_name_set():
     assert set(tagger_engine.__all__) == EXPECTED_ALL
     # 重複が混じると集合比較が通ってしまうため、並びの長さでも固定する。
-    assert len(tagger_engine.__all__) == len(EXPECTED_ALL) == 47
+    assert len(tagger_engine.__all__) == len(EXPECTED_ALL) == 50
     # 保証外名は __all__ に入らない（0.2.0 の整理）。
     assert sorted(UNGUARANTEED_BUT_IMPORTABLE & set(tagger_engine.__all__)) == []
 
@@ -293,7 +308,26 @@ def test_unguaranteed_names_are_declared_and_not_exported():
         assert hasattr(module, name), f"{module.__name__}.{name} disappeared"
     # 名簿に書いた all の件数は数字ごと固定する（"147 names" などは一致しない）。
     found = re.findall(r"\b(\d+) names\b", body)
-    assert found == ["47"], f"the __all__ size statement is missing or wrong: {found}"
+    # 件数は __all__ の実体から導く（古い数値を fixed で残さない）。
+    assert found == [str(len(EXPECTED_ALL))], (
+        f"the __all__ size statement is missing or wrong: {found}")
+
+
+# 層A 節に必ず現れるべき語彙（StreamItem.status の値・ストリーミングの stats キー）。
+# NON_API_TOKENS は「現れてよい語」なので、宣言が消えても素通りする。消失は別に検出する。
+REQUIRED_LAYER_A_TOKENS = frozenset({
+    "success", "corrupt", "error", "cancelled", "stopped",
+    "stream", "stream_raw_scores", "stream_yielded", "stream_errors",
+    "stream_cancelled", "stream_dropped", "stream_onnx_threads_mismatch",
+    "onnx_threads_setting", "onnx_threads_session",
+    "infer_prepared_with_scores",
+})
+
+
+def test_layer_a_section_keeps_the_streaming_vocabulary():
+    tokens = _code_spans(_section(_contract_sections(), _LAYER_A_PREFIX))
+    missing = sorted(REQUIRED_LAYER_A_TOKENS - tokens)
+    assert missing == [], f"the layer a section lost declared vocabulary: {missing}"
 
 
 def test_layer_sections_are_disjoint():
@@ -452,6 +486,8 @@ def test_identity_values_match_the_same_named_public_values(tmp_path):
 
 def test_entry_point_signatures_are_frozen():
     required = inspect.Parameter.empty
+    pos_or_kw = inspect.Parameter.POSITIONAL_OR_KEYWORD
+    keyword_only = inspect.Parameter.KEYWORD_ONLY
     build = inspect.signature(tagger_engine.build_tagger)
     assert [(n, p.default) for n, p in build.parameters.items()] == [
         ("model_id", required),
@@ -462,6 +498,17 @@ def test_entry_point_signatures_are_frozen():
         ("fallback_model_path", None),
         ("get_string", None),
         ("base_dir", None),
+    ]
+    # 先頭 2 引数は位置でも渡せる（位置専用化・keyword-only 化を検出する）。
+    assert [(n, p.kind) for n, p in build.parameters.items()] == [
+        ("model_id", pos_or_kw),
+        ("models_root", pos_or_kw),
+        ("device", keyword_only),
+        ("onnx_threads", keyword_only),
+        ("resource_root", keyword_only),
+        ("fallback_model_path", keyword_only),
+        ("get_string", keyword_only),
+        ("base_dir", keyword_only),
     ]
 
     run = inspect.signature(tagger_engine.run_tagging)
@@ -481,10 +528,47 @@ def test_entry_point_signatures_are_frozen():
         ("unsupported_reason", None),
     ]
     kinds = {name: param.kind for name, param in run.parameters.items()}
-    assert all(
-        kind is inspect.Parameter.KEYWORD_ONLY
-        for name, kind in kinds.items() if name not in ("tagger", "image_paths")
-    )
+    assert [(name, kinds[name]) for name in ("tagger", "image_paths")] == [
+        ("tagger", pos_or_kw), ("image_paths", pos_or_kw)]
+    assert all(kind is keyword_only
+               for name, kind in kinds.items() if name not in ("tagger", "image_paths"))
+
+    stream = inspect.signature(tagger_engine.iter_tag_results)
+    assert [(n, p.default) for n, p in stream.parameters.items()] == [
+        ("tagger", required),
+        ("image_paths", required),
+        ("thresholds", None),
+        ("max_tags", None),
+        ("batch_setting", 0),
+        ("workers_setting", 0),
+        ("onnx_threads_setting", 0),
+        ("stop_checker", None),
+        ("raw_scores", False),
+        ("stats", None),
+    ]
+    stream_kinds = {name: param.kind for name, param in stream.parameters.items()}
+    assert [(name, stream_kinds[name]) for name in ("tagger", "image_paths")] == [
+        ("tagger", pos_or_kw), ("image_paths", pos_or_kw)]
+    assert all(kind is keyword_only
+               for name, kind in stream_kinds.items()
+               if name not in ("tagger", "image_paths"))
+
+    # 層A の 1 推論スコア入口のシグネチャも固定する（引数の種類も含める）。
+    with_scores = inspect.signature(tagger_engine.OnnxTagger.infer_prepared_with_scores)
+    assert [(n, p.kind, p.default) for n, p in with_scores.parameters.items()] == [
+        ("self", pos_or_kw, required),
+        ("prepared_list", pos_or_kw, required),
+        ("thresholds", pos_or_kw, None),
+        ("max_tags", pos_or_kw, None),
+        ("stats", pos_or_kw, None),
+    ]
+
+    duplicates = inspect.signature(tagger_engine.duplicate_output_indices)
+    assert [(n, p.kind, p.default) for n, p in duplicates.parameters.items()] == [
+        ("image_paths", pos_or_kw, required),
+        ("output_path_for", pos_or_kw, required),
+        ("casefold", keyword_only, True),
+    ]
 
     missing = dataclasses.MISSING
     assert [(f.name, f.default) for f in dataclasses.fields(tagger_engine.PipelineHooks)] == [

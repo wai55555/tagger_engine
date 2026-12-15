@@ -540,3 +540,223 @@ def test_run_cli_rejects_over_budget(tmp_path, capsys):
     ])
     assert code == 2
     assert "budget" in capsys.readouterr().err
+
+
+def _fake_stream(monkeypatch, *, effective="CPUExecutionProvider", statuses=None):
+    """build_tagger と iter_tag_results を差し替える（stream モードの計測用）。"""
+    class _Session:
+        def get_providers(self):
+            return [effective]
+
+    tagger = SimpleNamespace(session=_Session(), effective_provider=effective,
+                             model_path=Path("model.onnx"))
+
+    def fake_build(*args, **kwargs):
+        return SimpleNamespace(kind="ok", tagger=tagger, model_path=Path("model.onnx"))
+
+    def fake_iter(tagger_obj, images, **kwargs):
+        stats = kwargs.get("stats")
+        if stats is not None:
+            # 実装と同じく、実効値・yield 済み・破棄件数を部分集計として残す。
+            stats["stream"] = True
+            stats["effective_batch"] = 2
+            stats["effective_workers"] = 1
+            stats["stream_yielded"] = len(images)
+            stats["stream_dropped"] = 0
+        overrides = dict(statuses or {})
+        for index, path in enumerate(images):
+            status = overrides.get(index, "success")
+            yield tagger_engine.StreamItem(
+                index=index, path=Path(path), status=status,
+                result=(tagger_engine.TagResult(tags=[]) if status == "success" else None))
+
+    monkeypatch.setattr(bench.tagger_engine, "build_tagger", fake_build)
+    monkeypatch.setattr(bench.tagger_engine, "iter_tag_results", fake_iter)
+
+
+def test_collected_from_stream_reorders_by_completion_order():
+    images = [Path("a.webp"), Path("b.webp")]
+    items = [
+        tagger_engine.StreamItem(index=1, path=Path("b.webp"), status="success",
+                                 result=tagger_engine.TagResult(tags=[])),
+        tagger_engine.StreamItem(index=0, path=Path("a.webp"), status="corrupt"),
+    ]
+    stats = {"effective_batch": 3, "effective_workers": 2}
+    collected = bench._collected_from_stream(items, images, stats)
+    assert [status.index for status in collected.statuses] == [0, 1]
+    assert collected.results[0] is None
+    assert collected.results[1] is not None
+    assert collected.errors == 1
+    # 実効値は stats から取る。
+    assert collected.effective_batch == 3
+    assert collected.effective_workers == 2
+
+
+def test_collected_from_stream_maps_every_status_to_the_batch_vocabulary():
+    """success 以外（error / corrupt / cancelled）の写像先も固定する。"""
+    images = [Path(f"{name}.webp") for name in ("a", "b", "c", "d")]
+    raw = [("success", "written"), ("error", "error"),
+           ("corrupt", "corrupt"), ("cancelled", "cancelled")]
+    items = [
+        tagger_engine.StreamItem(
+            index=index, path=images[index], status=stream_status,
+            result=(tagger_engine.TagResult(tags=[]) if stream_status == "success" else None))
+        for index, (stream_status, _batch_status) in enumerate(raw)
+    ]
+    collected = bench._collected_from_stream(items, images, {})
+    statuses = {status.index: status.status for status in collected.statuses}
+    assert statuses == {index: expected for index, (_s, expected) in enumerate(raw)}
+    assert collected.written == 1
+    assert collected.errors == 3            # error + corrupt + cancelled
+    assert collected.results[0] is not None
+    assert collected.results[1] is None
+
+
+def test_run_condition_stream_mode_records_mode_and_first_item(tmp_path, monkeypatch):
+    images = _write_images(tmp_path / "imgs", 2)
+    _fake_stream(monkeypatch)
+    condition = bench.Condition(provider="cpu", batch=1, workers=1, warmup=0, iterations=2)
+    run = bench.run_condition(condition, model_id="m", models_root=tmp_path,
+                              images=images, mode="stream")
+    assert run["ok"] is True
+    assert run["mode"] == "stream"
+    contract = run["contract"]
+    assert contract["condition"]["mode"] == "stream"
+    assert len(contract["iterations"]) == 2
+    for iteration in contract["iterations"]:
+        assert iteration["first_item_s"] is not None
+        assert iteration["stream_yielded"] == 2
+        assert iteration["stream_dropped"] == 0
+    # 一括経路の結果（識別名 → タグ集合＋状態）と同じ形で比較できる。
+    assert sorted(contract["results"]) == sorted(p.name for p in images)
+
+
+def test_run_condition_rejects_unknown_mode(tmp_path):
+    try:
+        bench.run_condition(bench.Condition(), model_id="m", models_root=tmp_path,
+                            images=[], mode="batchy")
+    except ValueError as error:
+        assert "unknown bench mode" in str(error)
+    else:
+        raise AssertionError("ValueError was not raised")
+
+
+def test_stream_mode_is_recorded_in_the_payload_and_resume_refuses_a_mix(tmp_path, monkeypatch):
+    images = _write_images(tmp_path / "imgs", 1)
+    _fake_stream(monkeypatch)
+    condition = bench.Condition(provider="cpu", batch=1, workers=1, warmup=0, iterations=1)
+    run = bench.run_condition(condition, model_id="m", models_root=tmp_path,
+                              images=images, mode="stream")
+    payload = bench.build_payload(
+        condition, run, images=images, models_root=tmp_path, model_id="m",
+        env_summary=measure.env_summary(run["environment"]),
+        order=[condition.key], grouping={condition.key: condition.key})
+    assert payload["run"]["mode"] == "stream"
+    batch_payload = dict(payload)
+    batch_payload["run"] = dict(payload["run"], mode="batch")
+    # 同じ条件指紋でも、計測モードが違う payload への再開は resume_check が拒否する。
+    ok, reasons = bench.resume_check(payload, batch_payload)
+    assert ok is False
+    assert any("measurement mode differs" in reason for reason in reasons)
+    # 同じモード同士なら再開できる。
+    ok_same, reasons_same = bench.resume_check(payload, payload)
+    assert ok_same is True and reasons_same == []
+
+
+def test_resume_check_treats_a_payload_without_a_mode_key_as_batch(tmp_path, monkeypatch):
+    """mode キーが無い旧 payload は batch とみなし、stream への再開は拒否する。"""
+    images = _write_images(tmp_path / "imgs", 1)
+    _fake_stream(monkeypatch)
+    condition = bench.Condition(provider="cpu", batch=1, workers=1, warmup=0, iterations=1)
+    stream_run = bench.run_condition(condition, model_id="m", models_root=tmp_path,
+                                     images=images, mode="stream")
+    stream_payload = bench.build_payload(
+        condition, stream_run, images=images, models_root=tmp_path, model_id="m",
+        env_summary=measure.env_summary(stream_run["environment"]),
+        order=[condition.key], grouping={condition.key: condition.key})
+    legacy_payload = json.loads(json.dumps(stream_payload))
+    legacy_payload["run"].pop("mode")
+    # 旧 payload（mode 無し）同士は batch として再開できる。
+    legacy_batch = json.loads(json.dumps(legacy_payload))
+    legacy_batch["run"]["mode"] = "batch"
+    ok, reasons = bench.resume_check(legacy_payload, legacy_batch)
+    assert ok is True and reasons == []
+    # 旧 payload（batch 扱い）から stream への再開は拒否する。
+    ok_mixed, mixed_reasons = bench.resume_check(legacy_payload, stream_payload)
+    assert ok_mixed is False
+    assert any("measurement mode differs" in reason for reason in mixed_reasons)
+
+
+def test_run_condition_stream_mode_runs_stream_warmup(tmp_path, monkeypatch):
+    """stream モードのウォームアップも iter_tag_results を通る。"""
+    images = _write_images(tmp_path / "imgs", 2)
+    calls = {"batch": 0, "stream": 0}
+
+    class _Session:
+        def get_providers(self):
+            return ["CPUExecutionProvider"]
+
+    tagger = SimpleNamespace(session=_Session(), effective_provider="CPUExecutionProvider",
+                             model_path=Path("model.onnx"))
+    monkeypatch.setattr(bench.tagger_engine, "build_tagger",
+                        lambda *a, **k: SimpleNamespace(kind="ok", tagger=tagger,
+                                                        model_path=Path("model.onnx")))
+
+    def fake_collect(*args, **kwargs):
+        calls["batch"] += 1
+        raise AssertionError("batch path must not run in stream mode")
+
+    def fake_iter(*args, **kwargs):
+        calls["stream"] += 1
+        stats = kwargs.get("stats")
+        if stats is not None:
+            stats.update({"stream": True, "effective_batch": 1, "effective_workers": 1,
+                          "stream_yielded": len(images), "stream_dropped": 0})
+        for index, path in enumerate(args[1]):
+            yield tagger_engine.StreamItem(
+                index=index, path=Path(path), status="success",
+                result=tagger_engine.TagResult(tags=[]))
+
+    monkeypatch.setattr(bench.tagger_engine, "collect_tag_results", fake_collect)
+    monkeypatch.setattr(bench.tagger_engine, "iter_tag_results", fake_iter)
+    condition = bench.Condition(provider="cpu", batch=1, workers=1, warmup=2, iterations=1)
+    run = bench.run_condition(condition, model_id="m", models_root=tmp_path,
+                              images=images, mode="stream")
+    assert run["ok"] is True
+    assert calls == {"batch": 0, "stream": 3}   # ウォームアップ 2 回＋本計測 1 回
+    assert run["environment"]["warmup_s"] >= 0.0
+
+
+def test_stream_collected_statuses_use_the_batch_vocabulary(tmp_path, monkeypatch):
+    """stream の success は一括経路の written に写像され、legacy 比較が一致する。"""
+    images = _write_images(tmp_path / "imgs", 2)
+    _fake_stream(monkeypatch)
+    condition = bench.Condition(provider="cpu", batch=1, workers=1, warmup=0, iterations=2)
+    run = bench.run_condition(condition, model_id="m", models_root=tmp_path,
+                              images=images, mode="stream")
+    files = run["contract"]["results"]
+    assert files and all(entry["status"] == "written" for entry in files.values())
+    # 実効値は stats（iter_tag_results が記録した値）から取る。
+    assert run["effective_batch"] == 2
+    assert run["effective_workers"] == 1
+
+    legacy = {
+        "schema": measure.LEGACY_SCHEMA_VERSION,
+        "engine_version": tagger_engine.__version__,
+        "commit": (run["environment"].get("install", {}) or {}).get("commit") or "unknown",
+        "settings_fingerprint": run["contract"]["condition_fingerprint"],
+        "fixture_fingerprint": measure.fixture_fingerprint(images),
+        "provider": "cpu",
+        "results": files,
+        "environment": {key: run["environment"].get(key) for key in
+                        ("os", "machine", "python", "numpy", "pillow", "onnxruntime")},
+        "generated_by": "tagger_engine/bench.py",
+    }
+    payload = bench.build_payload(
+        condition, run, images=images, models_root=tmp_path, model_id="m",
+        env_summary=measure.env_summary(run["environment"]),
+        order=[condition.key], grouping={condition.key: condition.key})
+    comparison = bench.compare(legacy, payload)
+    assert comparison["ok"] is True
+    assert comparison["comparison"]["status_diff"] == 0
+    assert comparison["comparison"]["agreement"] == 1.0
