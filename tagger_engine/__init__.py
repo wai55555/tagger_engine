@@ -13,6 +13,8 @@ Qt 非依存。公開面は README の「Public API contract」節で宣言し�
   model_path は None）も含む
 - 一括: ``collect_tag_results`` / ``TaggingResults`` / ``run_tagging`` /
   ``PipelineHooks`` / ``PipelineResult`` / ``EngineItemContext`` / ``ItemStatus``
+- ストリーミング: ``iter_tag_results`` / ``StreamItem``（完了順・入力順は
+  保証しない）と、書込フックから切り離した ``duplicate_output_indices``
 - 単一・生スコア: ``OnnxTagger.prepare_one`` / ``infer_prepared`` /
   ``infer_prepared_scores`` / ``tag_image_file``。公開属性は
   ``effective_provider`` / ``session_providers`` / ``input_batch_dim`` /
@@ -92,8 +94,11 @@ from .pipeline import (
     ItemStatus,
     PipelineHooks,
     PipelineResult,
+    StreamItem,
     TaggingResults,
     collect_tag_results,
+    duplicate_output_indices,
+    iter_tag_results,
     run_tagging,
 )
 from .providers import (
@@ -151,6 +156,7 @@ __all__ = [
     "PipelineHooks",
     "PipelineResult",
     "PreparedItem",
+    "StreamItem",
     "TagCategory",
     "TagMeta",
     "TagPrediction",
@@ -165,9 +171,11 @@ __all__ = [
     "collect_tag_results",
     "discover_labels_csv",
     "discover_models",
+    "duplicate_output_indices",
     "engine_version",
     "filter_tags_by_solo_rule",
     "get_model_entry",
+    "iter_tag_results",
     "last_runtime_fallback_reason",
     "load_selected_tags",
     "make_session",

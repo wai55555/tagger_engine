@@ -788,6 +788,10 @@ class OnnxTagger:
         self.inference_config = inference_config if inference_config is not None else InferenceConfig()
         self.unsupported_reason: str | None = self.inference_config.unsupported_reason
         self.model_path = Path(model_path)
+        try:
+            self.onnx_threads = int(intra_op_num_threads)
+        except (TypeError, ValueError):
+            self.onnx_threads = 0
         self.input_batch_dim: int | None = None
         self.effective_provider: str = ""
         self.session_providers: list[str] = []
@@ -1423,14 +1427,33 @@ class OnnxTagger:
         失敗した呼出しも部分時間を記録してから送出する。
         ダミー詰め行の結果は破棄し、返却件数は入力件数と一致させる。
         """
+        results, _scores = self._infer_prepared_impl(
+            prepared_list, thresholds, max_tags, stats, with_scores=False)
+        return results
+
+    def infer_prepared_with_scores(self, prepared_list, thresholds=None, max_tags=None,
+                                   stats=None) -> tuple[list[TagResult], Any]:
+        """1 回の推論で TagResult 列と生スコア行の両方を返す（二重推論しない）。
+
+        経路・記録は ``infer_prepared`` と同一で、スコアは
+        ``infer_prepared_scores`` と同じ float64 行（活性化後・閾値前、
+        ダミー詰め行を除いた ``(入力件数, タグ数)`` のコピー）を返す。
+        """
+        return self._infer_prepared_impl(
+            prepared_list, thresholds, max_tags, stats, with_scores=True)
+
+    def _infer_prepared_impl(self, prepared_list, thresholds, max_tags, stats, *,
+                             with_scores: bool):
         items = list(prepared_list)
         if not items:
-            return []
+            empty = np.empty((0, len(self.tags)), dtype=np.float64) if with_scores else None
+            return [], empty
         stage = _StageRecorder(stats)
         stage.call()
         n_items = len(items)
         shape_key = None
         padded = 0
+        scores_out = None
         try:
             # 各段は try/finally で測る。段が途中で失敗しても、その段が使った時間を
             # 段別統計と inference_s / postprocess_s に残す（「失敗時も部分時間を
@@ -1459,11 +1482,15 @@ class OnnxTagger:
                 results = self._postprocess_scores(activated, thresholds, max_tags)
             finally:
                 stage.add("select", perf_counter() - t0)
+            if with_scores:
+                # ダミー詰め行を落とし、float64 のコピーとして返す
+                # （infer_prepared_scores と同じ行・同じ形状）。
+                scores_out = np.array(activated[:n_items], dtype=np.float64, copy=True)
         except BaseException:
             stage.finish(ok=False, shape_key=shape_key, real=n_items, padded=padded)
             raise
         stage.finish(ok=True, shape_key=shape_key, real=n_items, padded=padded)
-        return results[:n_items]
+        return results[:n_items], (scores_out if with_scores else None)
 
     # --- 二段入口（S0/S2 暫定） ------------------------------------------
     def probe_one(self, image_path):
