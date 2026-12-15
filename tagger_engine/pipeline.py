@@ -1648,10 +1648,12 @@ class _StreamingPipeline(_TaggingPipeline):
                 self._release_budget(idx)
 
     def _harvest_done_futures(self) -> None:
-        """既に完了している前処理の結果だけ回収する（待たない・例外は値にする）。
+        """既に完了している前処理の結果だけ回収する（待たない）。
 
         停止時、推論中に完了していた読込失敗などを ``corrupt`` のまま残すため、
-        ブロックせずに完了済み future だけを分類する。
+        ブロックせずに完了済み future だけを分類する。ワーカー例外は通常の
+        回収経路（``_collect_done``）と同じく致命的としてそのまま伝播する
+        （分類済みの ``error_kind`` 付きの値だけを corrupt/error に残す）。
         """
         for idx, fut in list(self.futures.items()):
             if fut.cancelled() or not fut.done():
@@ -1677,6 +1679,9 @@ class _StreamingPipeline(_TaggingPipeline):
         ``stream()`` が 1 件ずつ生成する（走査・保持を有界に保つ）。
         """
         self.result.stopped_at = self.elig_ptr
+        if self.stats is not None:
+            # 直列経路と同じく、停止したことを stats にも残す（インデックス）。
+            self.stats["stopped_at"] = int(self.elig_ptr)
         # 推論中に完了していた前処理は分類してから止める（待たない）。
         self._harvest_done_futures()
         self._cancel_pending_futures()
@@ -1692,7 +1697,12 @@ class _StreamingPipeline(_TaggingPipeline):
         self._finished = True
 
     def _next_sweep_item(self) -> StreamItem | None:
-        """掃引の残件を 1 件だけ作る（残り全件は材料化しない）。"""
+        """掃引の残件を 1 件だけ作る（残り全件は材料化しない）。
+
+        cursor は配送済み接頭辞の前進に追随させる（停止後に ``_ready`` を
+        排水して接頭辞が伸びても、配送済み区間を走査し直さない）。
+        """
+        self._sweep_cursor = max(self._sweep_cursor, self._prefix)
         skip = self._sweep_skip
         while self._sweep_cursor < self.total:
             idx = self._sweep_cursor
@@ -1869,7 +1879,12 @@ class _StreamingPipeline(_TaggingPipeline):
                 self.stats["stream_dropped"] = max(0, self.total - self._delivered_count)
 
     def _emit(self, item: StreamItem) -> StreamItem:
-        """配送 1 件分の会計（index ごとの集合は持たず、1 バイトの印だけ残す）。"""
+        """配送 1 件分の会計（index ごとの集合は持たず、1 バイトの印だけ残す）。
+
+        ``_prefix``（配送済みの先頭からの連続区間）の前進は run 全体で合計
+        O(total)。1 回の配送で既に配送済みの連続区間を跨ぐように伸びることが
+        あるため、単一の ``next()`` だけを見ると O(total) になりうる。
+        """
         self._delivered[item.index] = 1
         self._delivered_count += 1
         while self._prefix < self.total and self._delivered[self._prefix]:
@@ -1958,6 +1973,9 @@ def iter_tag_results(
     件数・mismatch 詳細・実効値・``stopped_at`` は残らない）、終了または
     ``close()`` 時に yield 済み分で確定する。``stream_yielded`` /
     ``stream_errors`` / ``stream_cancelled`` / ``stream_dropped`` を追加する。
+    一度も ``next()`` されずに ``close()`` した場合は 1 件も配送していないので、
+    ``stream_dropped`` は入力総数になる（入力型エラーで ``TypeError`` になる場合は
+    総数が未定義なので 0 のまま）。停止した場合は ``stopped_at`` も記録する。
     意味論は順序保証版（``run_tagging`` / ``collect_tag_results``）と同じ核を
     共有する。この入口だけが異なるのは「いつ返すか」と、書込・ASK・会計の
     フックを持たないこと。``onnx_threads_setting`` はセッションを作り直さず、
@@ -1971,11 +1989,65 @@ def iter_tag_results(
         stats["effective_workers"] = 0
         stats["final_cap"] = 0
         stats.pop("stopped_at", None)
-    return _iter_tag_results_impl(
-        tagger, image_paths, thresholds=thresholds, max_tags=max_tags,
-        batch_setting=batch_setting, workers_setting=workers_setting,
-        onnx_threads_setting=onnx_threads_setting, stop_checker=stop_checker,
-        raw_scores=raw_scores, stats=stats)
+    total: int | None = None
+    if not (isinstance(image_paths, (str, bytes, bytearray, Mapping))
+            or not hasattr(image_paths, "__len__")
+            or not hasattr(image_paths, "__getitem__")):
+        # 入力が列として妥当なら、未開始 close の破棄件数を総数で確定できる。
+        # （入力型エラーは総数未定義なので対象外。）
+        try:
+            total = len(image_paths)
+        except TypeError:  # pragma: no cover - 長さが取れない列
+            total = None
+    return _StreamResultIterator(
+        _iter_tag_results_impl(
+            tagger, image_paths, thresholds=thresholds, max_tags=max_tags,
+            batch_setting=batch_setting, workers_setting=workers_setting,
+            onnx_threads_setting=onnx_threads_setting, stop_checker=stop_checker,
+            raw_scores=raw_scores, stats=stats),
+        stats=stats, total=total)
+
+
+class _StreamResultIterator:
+    """``iter_tag_results`` の戻り値（内部ジェネレータの薄いラッパー）。
+
+    目的は 1 つだけで、**一度も ``next()`` されずに ``close()`` された場合**も
+    ``stats`` の破棄件数（``stream_dropped``）を入力総数で確定すること
+    （ジェネレータは未開始のまま閉じると本体が走らず、リセット値のままになる）。
+    それ以外は内部ジェネレータへそのまま委譲する。
+    """
+
+    __slots__ = ("_gen", "_started", "_stats", "_total")
+
+    def __init__(self, gen, *, stats, total: int | None):
+        self._gen = gen
+        self._stats = stats
+        self._total = total
+        self._started = False
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        self._started = True
+        return next(self._gen)
+
+    def send(self, value):
+        self._started = True
+        return self._gen.send(value)
+
+    def throw(self, *args):
+        self._started = True
+        return self._gen.throw(*args)
+
+    def close(self) -> None:
+        if not self._started and self._stats is not None and self._total is not None:
+            # 1 件も要求されていない＝全件が未配送。総数を破棄件数として確定する。
+            self._stats["stream_yielded"] = 0
+            self._stats["stream_errors"] = 0
+            self._stats["stream_cancelled"] = 0
+            self._stats["stream_dropped"] = int(self._total)
+        self._gen.close()
 
 
 def _iter_tag_results_impl(
@@ -1991,23 +2063,7 @@ def _iter_tag_results_impl(
     raw_scores=False,
     stats=None,
 ):
-    """完了順に 1 件ずつ返すストリーミング入口（イテレータ）。
-
-    入力は**列**（``len()`` が取れる形）だけを受ける。総数が分からない一般の
-    イテラブルは受け付けない（``TypeError``）。返すのは ``StreamItem`` で、
-    ``index`` / ``path`` / ``status`` / ``result`` / ``scores`` / ``error`` を持つ。
-    順序は**完了順**で、入力順は保証しない。各 ``index`` は正確に 1 回だけ返る
-    （停止時は残りが ``cancelled`` として返り、``close()`` 時は返らずに破棄される）。
-
-    意味論は順序保証版（``run_tagging`` / ``collect_tag_results``）と同じ核を
-    共有する。この入口だけが異なるのは「いつ返すか」と、書込・ASK・会計の
-    フックを持たないこと。``stats`` は yield 済み分までで確定し、
-    ``stream_yielded`` / ``stream_errors`` / ``stream_cancelled`` /
-    ``stream_dropped`` を追加する。``onnx_threads_setting`` はセッションを
-    作り直さず、自動ワーカー数の入力としてだけ使う（構築時の値と食い違えば
-    ``stream_onnx_threads_mismatch`` を立てる）。同じタガーへの並行呼び出しは
-    既存の公開 API 契約どおり保証外。
-    """
+    # 公開説明は ``iter_tag_results`` 側に置く（実体はその内部ジェネレータ）。
     if (isinstance(image_paths, (str, bytes, bytearray, Mapping))
             or not hasattr(image_paths, "__len__")
             or not hasattr(image_paths, "__getitem__")):
