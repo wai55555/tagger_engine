@@ -1525,6 +1525,8 @@ class _StreamingPipeline(_TaggingPipeline):
         self._sweep_error = ""
         self._sweep_cursor = 0
         self._sweep_skip: set[int] = set()
+        # 配送済みの先頭からの連続区間（掃引 cursor の開始位置。走査をやり直さない）。
+        self._prefix = 0
         self.report_head_blocked = False
         if self.stats is not None:
             _reset_stream_stats(self.stats, raw_scores=self.raw_scores)
@@ -1656,10 +1658,8 @@ class _StreamingPipeline(_TaggingPipeline):
                 continue
             self.futures.pop(idx)
             self._release_budget(idx)
-            failure = fut.exception()
-            if failure is not None:
-                self._push_error(idx, failure, None)
-                continue
+            # ワーカー例外は _collect_done と同じ扱い（種類を問わず致命的として
+            # 伝播する）。分類済み（error_kind 付き）の値だけを corrupt/error に残す。
             prepared = fut.result()
             if prepared.error_kind is not None:
                 self._push_error(idx, prepared.error, prepared)
@@ -1688,7 +1688,7 @@ class _StreamingPipeline(_TaggingPipeline):
         self._sweep_status = "cancelled"
         self._sweep_error = "stopped"
         self._sweep_skip = {item.index for item in self._ready}
-        self._sweep_cursor = 0
+        self._sweep_cursor = self._prefix
         self._finished = True
 
     def _next_sweep_item(self) -> StreamItem | None:
@@ -1735,7 +1735,7 @@ class _StreamingPipeline(_TaggingPipeline):
         self._sweep_status = "error"
         self._sweep_error = _describe_error(cause)
         self._sweep_skip = {item.index for item in self._ready}
-        self._sweep_cursor = 0
+        self._sweep_cursor = self._prefix
         self._finished = True
 
     # --- 進行 ---------------------------------------------------------------
@@ -1872,6 +1872,8 @@ class _StreamingPipeline(_TaggingPipeline):
         """配送 1 件分の会計（index ごとの集合は持たず、1 バイトの印だけ残す）。"""
         self._delivered[item.index] = 1
         self._delivered_count += 1
+        while self._prefix < self.total and self._delivered[self._prefix]:
+            self._prefix += 1
         self._yielded += 1
         if item.status in ("error", "corrupt"):
             self._error_items += 1
@@ -1893,6 +1895,7 @@ def _iter_serial_results(tagger, paths, *, thresholds, max_tags, stop_checker, s
         stats["effective_batch"] = 1
         stats["effective_workers"] = 1
         stats["final_cap"] = 1
+        stats.pop("stopped_at", None)
     yielded = 0
     errors = 0
     cancelled = 0
@@ -1941,6 +1944,53 @@ def iter_tag_results(
     raw_scores=False,
     stats=None,
 ):
+    """完了順に 1 件ずつ返すストリーミング入口（イテレータを返す）。
+
+    入力は**列**（``len()`` が取れる形）だけを受ける。総数が分からない一般の
+    イテラブルは受け付けない（最初の ``next()`` で ``TypeError``）。返すのは
+    ``StreamItem`` で、``index`` / ``path`` / ``status`` / ``result`` /
+    ``scores`` / ``error`` を持つ。順序は**完了順**で、入力順は保証しない。
+    各 ``index`` は正確に 1 回だけ返る（停止時は残りが ``cancelled`` として
+    返り、``close()`` 時は返らずに破棄される）。
+
+    ``stats`` はこの呼び出し時点で前回の値を消して初期化し（未開始のまま
+    ``close()`` しても、入力エラーや能力不足で ``TypeError`` になっても前回の
+    件数・mismatch 詳細・実効値・``stopped_at`` は残らない）、終了または
+    ``close()`` 時に yield 済み分で確定する。``stream_yielded`` /
+    ``stream_errors`` / ``stream_cancelled`` / ``stream_dropped`` を追加する。
+    意味論は順序保証版（``run_tagging`` / ``collect_tag_results``）と同じ核を
+    共有する。この入口だけが異なるのは「いつ返すか」と、書込・ASK・会計の
+    フックを持たないこと。``onnx_threads_setting`` はセッションを作り直さず、
+    自動ワーカー数の入力としてだけ使う（構築時の値と食い違えば
+    ``stream_onnx_threads_mismatch`` を立てる）。同じタガーへの並行呼び出しは
+    既存の公開 API 契約どおり保証外。
+    """
+    if stats is not None:
+        _reset_stream_stats(stats, raw_scores=raw_scores)
+        stats["effective_batch"] = 0
+        stats["effective_workers"] = 0
+        stats["final_cap"] = 0
+        stats.pop("stopped_at", None)
+    return _iter_tag_results_impl(
+        tagger, image_paths, thresholds=thresholds, max_tags=max_tags,
+        batch_setting=batch_setting, workers_setting=workers_setting,
+        onnx_threads_setting=onnx_threads_setting, stop_checker=stop_checker,
+        raw_scores=raw_scores, stats=stats)
+
+
+def _iter_tag_results_impl(
+    tagger,
+    image_paths,
+    *,
+    thresholds=None,
+    max_tags=None,
+    batch_setting=0,
+    workers_setting=0,
+    onnx_threads_setting=0,
+    stop_checker=None,
+    raw_scores=False,
+    stats=None,
+):
     """完了順に 1 件ずつ返すストリーミング入口（イテレータ）。
 
     入力は**列**（``len()`` が取れる形）だけを受ける。総数が分からない一般の
@@ -1966,13 +2016,6 @@ def iter_tag_results(
         raise TypeError(
             "image_paths must be a sized sequence of paths (indexable; not str/bytes/"
             "mapping/set/generator); wrap a general iterable in a list first")
-    if stats is not None:
-        # 開始時点で前回の値（件数・mismatch 詳細・実効値）を消す。TypeError や
-        # 未開始 close でも古い値が残らないようにする。
-        _reset_stream_stats(stats, raw_scores=raw_scores)
-        stats["effective_batch"] = 0
-        stats["effective_workers"] = 0
-        stats["final_cap"] = 0
     paths = list(image_paths)
     reason = getattr(tagger, "unsupported_reason", None)
     serial_path = not reason and not _pipeline_compatible(tagger)
