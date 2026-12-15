@@ -6,6 +6,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-15
+
 ### Added
 
 - S0 measurement infrastructure: `tagger_engine/measure.py` fixes the definitions
@@ -328,4 +330,5 @@ Qt-free package.
 [0.1.0]: https://github.com/wai55555/tagger_engine/releases/tag/v0.1.0
 [0.2.0]: https://github.com/wai55555/tagger_engine/releases/tag/v0.2.0
 [0.2.1]: https://github.com/wai55555/tagger_engine/releases/tag/v0.2.1
-[Unreleased]: https://github.com/wai55555/tagger_engine/compare/v0.2.1...HEAD
+[0.3.0]: https://github.com/wai55555/tagger_engine/compare/v0.2.1...v0.3.0
+[Unreleased]: https://github.com/wai55555/tagger_engine/compare/v0.3.0...HEAD
