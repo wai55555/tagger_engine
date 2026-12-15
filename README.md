@@ -166,50 +166,75 @@ may alter these names, their argument meanings/defaults, or their return values.
   item is `None` at its own position (`collect_tag_results`) and one failed item
   never aborts the run.
 - Streaming: `iter_tag_results`, `StreamItem`, and the standalone duplicate
-  detector `duplicate_output_indices`. `iter_tag_results` takes a **sized
-  sequence** only (a general iterable raises `TypeError`, because the total is
-  needed), returns one `StreamItem` per input in **completion order** (input
-  order is not guaranteed) with the fields `index`, `path`, `status`, `result`,
-  `scores`, `error`, and yields every `index` exactly once. `status` is
-  `success` / `corrupt` (image load failed) / `error` (inference failed or the
-  model is unsupported) / `cancelled` (a stop was requested before the item was
+  detector `duplicate_output_indices`. `iter_tag_results` takes a **sized,
+  indexable sequence** only (`str` / `bytes` / mapping / set / general iterable
+  raises `TypeError`, because the total and random access are needed), returns
+  one `StreamItem` per input in **completion order** (input order is not
+  guaranteed) with the fields `index`, `path`, `status`, `result`, `scores`,
+  `error`, and yields every `index` exactly once. `status` is `success` /
+  `corrupt` (image load failed) / `error` (inference failed or the model is
+  unsupported) / `cancelled` (a stop was requested before the item was
   inferred); items are classified one by one, so a single failure never aborts
   the run. `error` is a `"TypeName: message"` string — the exception object is
-  not retained. The state machine is the same core as the ordered batch path
-  (eligibility, preparation pool, pixel budget, one inference attempt per batch
-  including the split retry and the halving on failure); only *when* a result is
-  returned differs, and there are no write, ASK or accounting hooks. A slow
-  consumer stops new submission (the preparation window is the same cap as the
-  batch path), so the whole input is never held in memory; a completed batch is
-  delivered before the next inference starts. `raw_scores=True` returns the
-  score row from the **same** inference (never a second run) as a float64 copy
-  with the same values as `infer_prepared_scores` (`scores` is `None` otherwise);
-  a tagger that cannot provide both from one inference raises `TypeError`.
-  Stopping (`stop_checker`) still yields the rest as `cancelled`; `close()`,
-  `break` or an exception on the consumer side stops new submission, waits for
-  the running preparations to finish, tears the pool down, and drops the
-  undelivered items (their count is recorded, see below). There is no dedicated
-  context manager: use the generator's `close()` contract (e.g.
-  `contextlib.closing`) when you `break` out of the loop — holding only a
-  `break` without closing leaves the worker pool alive until the garbage
-  collector runs. Holding the generator and calling `next()` later resumes
-  where it stopped. `stats` is filled up to the items actually returned and adds
-  `stream` / `stream_raw_scores` / `stream_yielded` / `stream_errors` /
-  `stream_cancelled` / `stream_dropped` plus the same effective-value keys as
-  the batch path. `onnx_threads_setting` never rebuilds the session (the
-  construction-time value stays); it is only the input to the automatic worker
-  count, and a mismatch with the tagger is recorded as
+  not retained; for `cancelled` it is the reason string `stopped`. The state
+  machine is the same core as the ordered batch path (eligibility, preparation
+  pool, pixel budget, one inference attempt per batch including the split retry
+  and the halving on failure); only *when* a result is returned differs, and
+  there are no write, ASK or accounting hooks. A slow consumer stops new
+  submission (the preparation window is the same cap as the batch path): held
+  memory is the input list, one byte per index of bookkeeping and the in-flight
+  window (prepared, running and undelivered items) — results are not
+  accumulated; a completed batch is delivered before the next inference starts.
+  Batches form up to the effective batch size; a full window alone does not
+  trigger an early flush, and at the tail (everything submitted, no more work
+  can arrive) prepared items are not held back waiting for a full batch.
+  `raw_scores=True` returns the score row from the **same** inference (never a
+  second run) as a float64 copy with the same values as `infer_prepared_scores`
+  (`scores` is `None` otherwise); a tagger that cannot provide both from one
+  inference raises `TypeError` before any item is returned. The guaranteed way
+  to provide both is `OnnxTagger.infer_prepared_with_scores`; the fallback for
+  third-party taggers (`infer_prepared_scores` together with a private
+  `_postprocess_scores`) is best-effort and not part of the guaranteed surface.
+  `raw_scores=True` is not available on the serial fallback path (a tagger
+  without the pipeline interface raises `TypeError`). Stopping (`stop_checker`)
+  stops new submission and inference, cancels unstarted preparations, and yields
+  the remaining items as `cancelled` — items already inferred or already
+  classified (a load/inference error) keep their status, matching the ordered
+  path; `close()`, `break` or an exception on the consumer side stops new
+  submission, cancels unstarted preparations, waits for the running ones to
+  finish, tears the pool down, and drops the undelivered items (their count is
+  recorded, see below). There is no dedicated context manager: use the
+  generator's `close()` contract (e.g. `contextlib.closing`) when you `break`
+  out of the loop — holding only a `break` without closing leaves the worker
+  pool alive until the garbage collector runs. Holding the generator and
+  calling `next()` later resumes where it stopped. `stats` is filled up to the
+  items actually returned and adds `stream` / `stream_raw_scores` /
+  `stream_yielded` / `stream_errors` / `stream_cancelled` / `stream_dropped`
+  plus the same effective-value keys as the batch path; the `stream_*` counters
+  are reset to 0 when iteration starts and finalised when the generator finishes
+  or is closed (while it is suspended they show 0, not per-item progress). `onnx_threads_setting` never rebuilds the
+  session (the construction-time value stays); it is only the input to the
+  automatic worker count, and a mismatch with the tagger is recorded as
   `stream_onnx_threads_mismatch` (with `onnx_threads_setting` /
-  `onnx_threads_session` when they differ). Concurrent calls on one tagger are
-  not guaranteed, as in the rest of the public API.
+  `onnx_threads_session` when they differ). The check applies when the tagger
+  exposes its construction-time `onnx_threads` (that attribute is not part of
+  the guaranteed surface; taggers without it skip the check).
+  Concurrent calls on one tagger are not guaranteed, as in the rest of the
+  public API.
   `duplicate_output_indices(image_paths, output_path_for, *, casefold=True)`
   returns `{duplicate index: first index}` and writes nothing; deciding what to
   do with a duplicate (skip, rename, overwrite) is the caller's job.
 - Single image and raw scores (methods on `OnnxTagger`): `prepare_one`,
-  `infer_prepared`, `infer_prepared_scores`, `tag_image_file`. Public tagger
-  attributes: `effective_provider`, `session_providers`, `input_batch_dim`,
-  `unsupported_reason`, `model_id`, `tags`, `inference_config`. Touching the
-  `session` attribute directly is not guaranteed.
+  `infer_prepared`, `infer_prepared_scores`, `infer_prepared_with_scores`,
+  `tag_image_file`. `infer_prepared_with_scores(prepared_list, thresholds=None,
+  max_tags=None, stats=None)` runs one inference and returns
+  `(results, scores)`: the same `TagResult` list as `infer_prepared` and the
+  `infer_prepared_scores` rows as a float64 copy (padded rows removed, shape
+  `(len(prepared_list), len(tags))`; empty input gives `([], (0, n_tags))`).
+  Public tagger attributes: `effective_provider`, `session_providers`,
+  `input_batch_dim`, `unsupported_reason`, `model_id`, `tags`,
+  `inference_config`. Touching the `session` attribute directly is not
+  guaranteed.
 - Types: `TagResult`, `TagPrediction`, `TagMeta`, `TagCategory`,
   `PreparedItem`, `InferenceConfig`, `ModelEntry`, `OnnxTagger`.
 - Registry and settings: `discover_models`, `get_model_entry`,
@@ -267,7 +292,7 @@ CHANGELOG entry.
   re-exporting them at the package root); import them from the submodule that
   defines them (`tagger_engine.core`, `tagger_engine.registry`) if needed.
   They stay unguaranteed there — the submodule itself may change. `__all__`
-  now holds 47 names: the layer A and layer B surface only.
+  now holds 50 names: the layer A and layer B surface only.
 
 ### Behaviour contract
 

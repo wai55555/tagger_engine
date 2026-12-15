@@ -65,6 +65,7 @@ LAYER_A = frozenset({
 LAYER_A_TAGGER_METHODS = frozenset({
     "infer_prepared",
     "infer_prepared_scores",
+    "infer_prepared_with_scores",
     "prepare_one",
     "tag_image_file",
 })
@@ -150,6 +151,10 @@ NON_API_TOKENS = {
         "stream_cancelled", "stream_dropped", "stream_errors",
         "stream_onnx_threads_mismatch", "stream_raw_scores", "stream_yielded",
         "success",
+        # 能力判定のフォールバック名と、構築時スレッド数の属性（いずれも保証外）。
+        "_postprocess_scores", "onnx_threads",
+        # error 文字列の理由（cancelled）と、README の説明で使う型名。
+        "stopped", "bytes", "str",
     }),
     "layer_b": frozenset({"base_dir", "models_root"}),
     "not_guaranteed": frozenset({"__all__"}),
@@ -303,7 +308,25 @@ def test_unguaranteed_names_are_declared_and_not_exported():
         assert hasattr(module, name), f"{module.__name__}.{name} disappeared"
     # 名簿に書いた all の件数は数字ごと固定する（"147 names" などは一致しない）。
     found = re.findall(r"\b(\d+) names\b", body)
-    assert found == ["47"], f"the __all__ size statement is missing or wrong: {found}"
+    # 件数は __all__ の実体から導く（古い数値を fixed で残さない）。
+    assert found == [str(len(EXPECTED_ALL))], (
+        f"the __all__ size statement is missing or wrong: {found}")
+
+
+# 層A 節に必ず現れるべき語彙（StreamItem.status の値・ストリーミングの stats キー）。
+# NON_API_TOKENS は「現れてよい語」なので、宣言が消えても素通りする。消失は別に検出する。
+REQUIRED_LAYER_A_TOKENS = frozenset({
+    "success", "corrupt", "error", "cancelled",
+    "stream", "stream_raw_scores", "stream_yielded", "stream_errors",
+    "stream_cancelled", "stream_dropped", "stream_onnx_threads_mismatch",
+    "infer_prepared_with_scores",
+})
+
+
+def test_layer_a_section_keeps_the_streaming_vocabulary():
+    tokens = _code_spans(_section(_contract_sections(), _LAYER_A_PREFIX))
+    missing = sorted(REQUIRED_LAYER_A_TOKENS - tokens)
+    assert missing == [], f"the layer a section lost declared vocabulary: {missing}"
 
 
 def test_layer_sections_are_disjoint():

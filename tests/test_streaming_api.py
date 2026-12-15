@@ -20,6 +20,7 @@ from tagger_engine import (
 )
 from tagger_engine.core import Image as _PILImage
 from tagger_engine.core import np
+from tagger_engine.pipeline import _stream_hooks, _StreamingPipeline
 
 
 def _new_image(size, color):
@@ -305,8 +306,10 @@ def test_break_and_close_drop_the_rest_and_wait_for_running_work(tmp_path):
 
 
 def test_consumer_exception_propagates_and_releases_resources(tmp_path):
-    paths = _paths(tmp_path, 6)
-    tagger = _StreamTagger()
+    """消費側例外: 実行中の前処理の完了を待ち、新規投入は起きない。"""
+    paths = _paths(tmp_path, 8)
+    # 遅延を入れて「実行中の future がある状態」で例外を起こす（待機経路を通す）。
+    tagger = _StreamTagger(delays={index: 0.05 for index in range(8)})
 
     class _Boom(Exception):
         pass
@@ -316,26 +319,34 @@ def test_consumer_exception_propagates_and_releases_resources(tmp_path):
             raise _Boom()
 
     _raises(_Boom, None, _consume)
-    # 例外で抜けても新規投入は残らない（実行中は完了済み）。
+    # 例外で抜けても新規投入は残らない（実行中は完了まで待ってから後片付け）。
     assert tagger.prepare_completed == tagger.prepare_calls
+    after = tagger.prepare_calls
+    time.sleep(0.1)
+    assert tagger.prepare_calls == after
 
 
 def test_backpressure_bounds_preparation_behind_a_slow_consumer(tmp_path):
-    """消費側が遅い間は前処理の投入が止まる（全件を先に処理しない）。"""
+    """消費側が遅い間は前処理の投入が止まる（全件を先に処理しない）。
+
+    上限は実効ウィンドウ（``window_cap = 2 * cap``、ここでは cap=1 なので 2）から
+    導く。ウィンドウを広げる退行や、配送済み件数を超えた先読みを通さない。
+    """
     paths = _paths(tmp_path, 40)
     tagger = _StreamTagger()
     iterator = iter_tag_results(tagger, paths, batch_setting=1, workers_setting=1)
+    window_cap = 2          # 2 * effective_batch (batch_setting=1, workers=1)
     seen = []
     for item in iterator:
         seen.append(item.index)
-        # 1 件受け取るたびに、投入済み件数が上限付近で止まっていることを見る。
-        assert tagger.prepare_calls <= 8, tagger.prepare_calls
+        # 配送済み k 件の時点で、投入は k + window_cap 件を超えない。
+        assert tagger.prepare_calls <= len(seen) + window_cap, (len(seen), tagger.prepare_calls)
         if len(seen) == 5:
             break
     paused = tagger.prepare_calls
     time.sleep(0.1)
     # 消費しない間は新しい投入が起きない（投入済みワーカーの起動ぶんだけ遅れて増えうる）。
-    assert tagger.prepare_calls - paused <= 4
+    assert tagger.prepare_calls - paused <= window_cap
     iterator.close()
     after_close = tagger.prepare_calls
     time.sleep(0.1)
@@ -387,7 +398,8 @@ def test_duplicate_inputs_are_two_items_when_streaming(tmp_path):
     paths = _paths(tmp_path, 2)
     doubled = [paths[0], paths[0], paths[1]]
     items = list(iter_tag_results(_StreamTagger(), doubled))
-    assert [item.index for item in items] == [0, 1, 2]
+    # 入力順は保証しない（完了順）。各 index がちょうど 1 回返ることだけを見る。
+    assert sorted(item.index for item in items) == [0, 1, 2]
     assert all(item.status == "success" for item in items)
 
 
@@ -522,6 +534,329 @@ def test_stats_counts_are_per_run_when_the_dict_is_reused(tmp_path):
     # 同じ dict を使い回しても前回の件数が混ざらない（部分集計は毎回入れ直す）。
     iterator = iter_tag_results(tagger, paths, batch_setting=1, stats=stats)
     next(iterator)
+    # 反復中は前回の値を見せない（開始時に 0 へ戻し、終了／close 時に確定）。
+    assert stats["stream_yielded"] == 0
+    assert stats["stream_dropped"] == 0
     iterator.close()
     assert stats["stream_yielded"] == 1
     assert stats["stream_dropped"] == 3
+
+
+# --- レビュー指摘への回帰テスト ---------------------------------------------
+
+def test_serial_tagger_with_raw_scores_fails_loudly(tmp_path):
+    """直列経路は同一推論のスコア行を返せない（無言で None を返さない）。"""
+    class _SerialOnly:
+        def infer_batch(self, images, thresholds=None, max_tags=None):
+            raise AssertionError("must not infer when raw_scores is requested")
+
+    paths = _paths(tmp_path, 2)
+    generator = iter_tag_results(_SerialOnly(), paths, raw_scores=True)
+    _raises(TypeError, "raw_scores", next, generator)
+
+
+def _pipeline_with_state(paths, *, batch, prepared=(), futures=(), elig_ptr=None,
+                         pending_submit=()):
+    """flush 判定だけを見るための、スレッドを動かさないパイプライン状態。"""
+    pipeline = _StreamingPipeline(
+        tagger=_StreamTagger(), image_paths=paths, thresholds=None, max_tags=None,
+        batch_setting=batch, workers_setting=1, onnx_threads_setting=0,
+        hooks=_stream_hooks(), progress_cb=None, stop_checker=None,
+        failed_paths=None, stats=None, unsupported_reason=None)
+    pipeline.prepared = {idx: PreparedItem() for idx in prepared}
+    pipeline.futures = {idx: None for idx in futures}
+    pipeline.elig_ptr = len(paths) if elig_ptr is None else elig_ptr
+    pipeline.pending_submit = __import__("collections").deque(pending_submit)
+    return pipeline
+
+
+def test_flush_policy_does_not_flush_only_because_the_window_is_full(tmp_path):
+    """ウィンドウ満杯だけで flush しない（前処理律速でバッチが 1 件に潰れない）。"""
+    paths = _paths(tmp_path, 20)
+    pipeline = _pipeline_with_state(paths, batch=4, prepared=(0, 1),
+                                    futures=(2, 3, 4, 5, 6, 7), elig_ptr=8)
+    # 窓は満杯（prepared 2 + futures 6 = window_cap 8）だが、まだ投入の余地がある
+    # うえ 2 件では満杯に満たない → 待つ。
+    assert pipeline._window_allows() is False
+    assert pipeline._flush_allowed([0, 1]) is False
+    # cap に到達したら flush する。
+    pipeline.prepared = {0: PreparedItem(), 1: PreparedItem(),
+                         8: PreparedItem(), 9: PreparedItem()}
+    assert pipeline._flush_allowed([0, 1, 8, 9]) is True
+    # 前処理がもう動いていないなら flush する。
+    pipeline = _pipeline_with_state(paths, batch=4, prepared=(0, 1), futures=(), elig_ptr=2)
+    assert pipeline._flush_allowed([0, 1]) is True
+
+
+def test_flush_policy_does_not_block_prepared_items_at_the_tail(tmp_path):
+    """末尾（新規投入がもう無い）では、満杯にできない準備済みを塞がない。"""
+    paths = _paths(tmp_path, 12)
+    # 全件投入済み・投入待ち無し・準備済み 1 + 実行中 2 = 3 <= cap 4 → 待たずに返す。
+    pipeline = _pipeline_with_state(paths, batch=4, prepared=(1,), futures=(0, 2),
+                                    elig_ptr=12)
+    assert pipeline._submission_exhausted() is True
+    assert pipeline._flush_allowed([1]) is True
+    # 合計が cap を超えるなら満杯を作れるので待つ。
+    pipeline = _pipeline_with_state(paths, batch=4, prepared=(1, 2, 3),
+                                    futures=(0, 4), elig_ptr=12)
+    assert pipeline._flush_allowed([1, 2, 3]) is False
+
+
+def test_prep_bound_condition_keeps_full_batches(tmp_path):
+    """前処理が推論より遅い条件でもバッチが 1 件ずつに潰れない。"""
+    paths = _paths(tmp_path, 12)
+    tagger = _StreamTagger(delays={index: 0.03 for index in range(12)})
+    items = list(iter_tag_results(tagger, paths, batch_setting=4, workers_setting=4))
+    assert len(items) == 12
+    assert sum(tagger.infer_calls) == 12
+    # 最初のバッチは cap=4 まで溜まる（ウィンドウ満杯だけで即 flush しない）。
+    assert tagger.infer_calls[0] == 4, tagger.infer_calls
+    # 満杯のバッチは 1 回以上ある（全て 1 件ずつではない）。
+    assert max(tagger.infer_calls) >= 3, tagger.infer_calls
+
+
+def test_tail_does_not_wait_for_a_slow_first_item(tmp_path):
+    """N<2cap・先頭だけ遅い場合でも、準備済みの後続が先に返る（末尾）。"""
+    release = threading.Event()
+
+    class _BlockingFirst(_StreamTagger):
+        def prepare_one(self, image_path):
+            if self._index(image_path) == 0:
+                release.wait(timeout=5)
+            return super().prepare_one(image_path)
+
+    paths = _paths(tmp_path, 3)
+    tagger = _BlockingFirst()
+    iterator = iter_tag_results(tagger, paths, batch_setting=8, workers_setting=2)
+    try:
+        first = next(iterator)          # item0 はまだブロック中
+        assert first.index != 0, "prepared items must not wait for the blocked head"
+        assert first.status == "success"
+    finally:
+        release.set()
+    rest = list(iterator)
+    indexes = sorted([first.index] + [item.index for item in rest])
+    assert indexes == [0, 1, 2]
+
+
+def test_stop_cancels_unstarted_preparations(tmp_path):
+    """停止後は未開始の前処理を実行しない（実行中だけ完了を待つ）。"""
+    paths = _paths(tmp_path, 8)
+    tagger = _StreamTagger(delays={index: 0.15 for index in range(8)})
+    stop = {"on": False}
+    iterator = iter_tag_results(tagger, paths, batch_setting=2, workers_setting=1,
+                                stop_checker=lambda: stop["on"])
+    first = next(iterator)
+    stop["on"] = True
+    rest = list(iterator)
+    statuses = {item.index: item.status for item in [first] + rest}
+    assert sorted(statuses) == list(range(8))
+    assert statuses[first.index] == "success"
+    # 投入は window_cap=4 件まで。停止時点で 2 件は配送済み・1 件実行中・1 件待ち。
+    # 待ちの 1 件（index 3）は取り消され、実行されない。
+    assert tagger.prepare_calls <= 3, tagger.prepare_calls
+    assert any(status == "cancelled" for status in statuses.values())
+
+
+def test_fixed_batch_failure_cancels_unstarted_preparations(tmp_path):
+    """固定バッチ失敗の errorize でも未開始の前処理は実行しない。"""
+    paths = _paths(tmp_path, 8)
+    tagger = _StreamTagger(fixed_dim=2, fail_infer={0},
+                           delays={index: 0.15 for index in range(8)})
+    items = list(iter_tag_results(tagger, paths, workers_setting=1))
+    assert [item.status for item in items] == ["error"] * 8
+    assert len(tagger.infer_calls) == 1
+    # 投入は 4 件（window_cap）。0,1 を推論して失敗、2 は実行中、3 は未開始で取り消し。
+    assert tagger.prepare_calls <= 3, tagger.prepare_calls
+
+
+def test_dispositions_are_processed_within_the_window(tmp_path):
+    """非対応モデルでも初回 next() で入力全件を走査しない。"""
+    paths = _paths(tmp_path, 200)
+    pipeline = _StreamingPipeline(
+        tagger=_StreamTagger(), image_paths=paths, thresholds=None, max_tags=None,
+        batch_setting=1, workers_setting=1, onnx_threads_setting=0,
+        hooks=_stream_hooks(), progress_cb=None, stop_checker=None,
+        failed_paths=None, stats=None, unsupported_reason="unsupported model")
+    generator = pipeline.stream()
+    first = next(generator)
+    assert first.index == 0 and first.status == "error"
+    assert pipeline.elig_ptr <= 2, pipeline.elig_ptr
+    generator.close()
+
+
+def test_probe_failures_are_processed_within_the_window(tmp_path):
+    """ヘッダ確認が全件失敗しても、初回 next() までに走査するのは有界。"""
+    class _ProbeFail(_StreamTagger):
+        def __init__(self):
+            super().__init__()
+            self.probe_calls = 0
+
+        def probe_one(self, image_path):
+            self.probe_calls += 1
+            return SimpleNamespace(error_kind="load",
+                                   error=RuntimeError("header probe failed"),
+                                   estimate_bytes=0)
+
+        def prepare_probed(self, header):  # pragma: no cover - 呼ばれない
+            raise AssertionError("prepare_probed must not run for a failed probe")
+
+    paths = _paths(tmp_path, 200)
+    tagger = _ProbeFail()
+    iterator = iter_tag_results(tagger, paths, batch_setting=1, workers_setting=1)
+    first = next(iterator)
+    assert first.index == 0 and first.status == "corrupt"
+    assert tagger.probe_calls <= 2, tagger.probe_calls
+    iterator.close()
+
+
+def test_stop_keeps_already_computed_and_classified_items(tmp_path):
+    """停止時、推論済み・分類済みの項目は cancelled にしない（README の定義）。"""
+    paths = _paths(tmp_path, 4)
+    tagger = _StreamTagger()
+    stop = {"on": False}
+    stats = {}
+    iterator = iter_tag_results(tagger, paths, batch_setting=2, workers_setting=2,
+                                stop_checker=lambda: stop["on"], stats=stats)
+    first = next(iterator)
+    stop["on"] = True
+    rest = list(iterator)
+    statuses = {item.index: item.status for item in [first] + rest}
+    assert sorted(statuses) == [0, 1, 2, 3]
+    # 先頭バッチ（2 件）は両方推論済みなので、2 件目も cancelled にならない。
+    assert statuses[0] == statuses[1] == "success"
+    assert statuses[2] == statuses[3] == "cancelled"
+    assert stats["stream_cancelled"] == 2
+    assert stats["stream_errors"] == 0
+
+
+def test_stop_keeps_classified_inference_errors(tmp_path):
+    """停止時、推論失敗として分類済みの項目は error のまま返る（cancelled にしない）。"""
+    paths = _paths(tmp_path, 4)
+    # 最初のバッチ（2 件）は両方とも推論失敗。半減再試行で 1 件ずつ error になり、
+    # 2 件目は配送待ちのまま停止に入る。
+    tagger = _StreamTagger(fail_infer={0, 1})
+    stop = {"on": False}
+    iterator = iter_tag_results(tagger, paths, batch_setting=2, workers_setting=2,
+                                stop_checker=lambda: stop["on"])
+    first = next(iterator)
+    stop["on"] = True
+    rest = list(iterator)
+    statuses = {item.index: item.status for item in [first] + rest}
+    assert statuses == {0: "error", 1: "error", 2: "cancelled", 3: "cancelled"}
+
+
+def test_raw_scores_survive_the_split_retry(tmp_path):
+    """分割再試行でも、各 item のスコア行が正しく対応する。"""
+    scores = {index: [0.1 * (index + 1), 0.5, 0.9 - 0.05 * index] for index in range(12)}
+
+    class _FailBigBatch(_StreamTagger):
+        def infer_prepared_with_scores(self, prepared_list, thresholds=None,
+                                       max_tags=None, stats=None):
+            items = list(prepared_list)
+            self.infer_with_scores_calls += 1
+            self.infer_calls.append(len(items))
+            self.infer_indices.extend(int(item.tensor[0, 0, 0]) for item in items)
+            if len(items) >= 3:
+                raise RuntimeError("too big")
+            return ([self._result(item) for item in items],
+                    np.stack([self._row(item) for item in items]))
+
+    tagger = _FailBigBatch(scores=scores)
+    paths = _paths(tmp_path, 12)
+    stats = {}
+    items = list(iter_tag_results(tagger, paths, batch_setting=4, raw_scores=True,
+                                  stats=stats))
+    assert len(items) == 12
+    assert all(item.status == "success" for item in items)
+    for item in items:
+        np.testing.assert_allclose(item.scores, scores[item.index])
+        assert item.scores.dtype == np.float64
+    # 最初は cap=4 で失敗し、半減後の 2 件ずつで成功している。
+    assert tagger.infer_calls[0] == 4
+    assert max(tagger.infer_calls[1:]) <= 2
+    assert stats["final_cap"] == 2
+
+
+def test_score_row_count_mismatch_becomes_item_errors(tmp_path):
+    """スコア行数が入力と合わない推論は、IndexError で全体を落とさず error にする。"""
+    class _ShortScores(_StreamTagger):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self._short = True
+
+        def infer_prepared_with_scores(self, prepared_list, thresholds=None,
+                                       max_tags=None, stats=None):
+            items = list(prepared_list)
+            self.infer_with_scores_calls += 1
+            self.infer_calls.append(len(items))
+            # 常に 1 行足りないスコアを返す。
+            return ([self._result(item) for item in items],
+                    np.zeros((max(0, len(items) - 1), len(self.tags)), dtype=np.float64))
+
+    tagger = _ShortScores()
+    paths = _paths(tmp_path, 4)
+    items = list(iter_tag_results(tagger, paths, batch_setting=2, raw_scores=True))
+    assert [item.status for item in items] == ["error"] * 4
+    assert all("scores for" in item.error for item in items)
+
+
+def test_input_must_be_an_indexable_sequence(tmp_path):
+    paths = _paths(tmp_path, 2)
+    tagger = _StreamTagger()
+    for bad in ("a.webp", b"a.webp", {0: paths[0]}, {paths[0]}, (p for p in paths)):
+        generator = iter_tag_results(tagger, bad)
+        _raises(TypeError, "image_paths must be a sized sequence", next, generator)
+    # tuple は列として受ける。
+    items = list(iter_tag_results(tagger, tuple(paths)))
+    assert sorted(item.index for item in items) == [0, 1]
+
+
+def test_real_tagger_infer_prepared_with_scores_matches_infer_prepared():
+    """実 OnnxTagger の 1 推論スコア入口（詰め行除去・空入力・等価性）。"""
+    from tagger_engine.core import InferenceConfig, OnnxTagger, TagMeta
+
+    rows = np.array([[0.9, 0.1, 0.2],
+                     [0.3, 0.8, 0.4],
+                     [0.99, 0.99, 0.99],    # 詰め行 1（破棄されるべき）
+                     [0.99, 0.99, 0.99]],   # 詰め行 2
+                    dtype=np.float64)
+
+    class _StubTagger(OnnxTagger):
+        def _run_scores(self, batch, extras):
+            return rows
+
+    tagger = object.__new__(_StubTagger)
+    tagger.tags = [TagMeta(name=f"t{index}", category=TagCategory.GENERAL)
+                   for index in range(3)]
+    tagger._build_tag_arrays()
+    tagger.inference_config = InferenceConfig()
+    tagger.input_batch_dim = 4          # 固定バッチ: 2 件は 4 行へ詰められる
+
+    items = []
+    for index in range(2):
+        item = PreparedItem()
+        item.tensor = np.full((3, 2, 2), fill_value=float(index), dtype=np.float32)
+        items.append(item)
+
+    stats_a: dict = {}
+    results_a = tagger.infer_prepared(items, stats=stats_a)
+    stats_b: dict = {}
+    results_b, scores_b = tagger.infer_prepared_with_scores(items, stats=stats_b)
+
+    # 等価性: 同じ結果列（タグ・スコア）を返す。
+    assert [[(t.name, round(t.score, 9)) for t in r.tags] for r in results_a] == \
+           [[(t.name, round(t.score, 9)) for t in r.tags] for r in results_b]
+    # 詰め行を落とし、float64 の (入力件数, タグ数) を返す。
+    assert scores_b.dtype == np.float64
+    assert scores_b.shape == (2, 3)
+    plain = tagger.infer_prepared_scores(items)
+    np.testing.assert_allclose(scores_b, plain)
+    assert stats_a.get("infer_calls") == stats_b.get("infer_calls") == 1
+    assert stats_b.get("batch_hist") == stats_a.get("batch_hist")
+
+    # 空入力は (0, タグ数) の float64 と空の結果列。
+    empty_results, empty_scores = tagger.infer_prepared_with_scores([])
+    assert empty_results == []
+    assert empty_scores.shape == (0, 3)
+    assert empty_scores.dtype == np.float64
