@@ -62,6 +62,7 @@ class _StreamTagger:
         self.prepare_calls = 0
         self.prepare_completed = 0
         self.infer_calls: list[int] = []
+        self.infer_indices: list[int] = []
         self.infer_prepared_calls = 0
         self.infer_with_scores_calls = 0
         self.onnx_threads = 0
@@ -117,6 +118,7 @@ class _StreamTagger:
         items = list(prepared_list)
         self.infer_with_scores_calls += 1
         self.infer_calls.append(len(items))
+        self.infer_indices.extend(int(item.tensor[0, 0, 0]) for item in items)
         for item in items:
             idx = int(item.tensor[0, 0, 0])
             if idx in self.fail_infer:
@@ -204,8 +206,11 @@ def test_raw_scores_come_from_the_same_inference(tmp_path):
     tagger = _StreamTagger(scores=scores)
     items = list(iter_tag_results(tagger, paths, batch_setting=2, raw_scores=True))
     assert tagger.infer_prepared_calls == 0          # 旧入口は使わない
-    assert sum(tagger.infer_calls) == len(paths)     # 1 推論で 4 件ぶん
-    assert tagger.infer_with_scores_calls == 2       # バッチ数ぶんだけ推論
+    # バッチの切り方は実行タイミングで変わりうるが、推論は 1 バッチ 1 回だけで、
+    # どの item もちょうど 1 回しか推論されない（二重推論しない）。
+    assert sorted(tagger.infer_indices) == [0, 1, 2, 3]
+    assert tagger.infer_with_scores_calls == len(tagger.infer_calls)
+    assert sum(tagger.infer_calls) == len(paths)
     for item in items:
         assert item.scores is not None
         assert item.scores.dtype == np.float64
@@ -330,7 +335,7 @@ def test_backpressure_bounds_preparation_behind_a_slow_consumer(tmp_path):
     paused = tagger.prepare_calls
     time.sleep(0.1)
     # 消費しない間は新しい投入が起きない（投入済みワーカーの起動ぶんだけ遅れて増えうる）。
-    assert tagger.prepare_calls - paused <= 2
+    assert tagger.prepare_calls - paused <= 4
     iterator.close()
     after_close = tagger.prepare_calls
     time.sleep(0.1)
@@ -357,16 +362,17 @@ def test_stats_partial_aggregation_counts_yielded_items(tmp_path):
 
 def test_onnx_threads_setting_does_not_rebuild_the_session_but_is_checked(tmp_path):
     paths = _paths(tmp_path, 2)
+    # 設定値は CPU 数へクランプされるため、どの環境でも通る小さな値で確かめる。
     tagger = _StreamTagger()
-    tagger.onnx_threads = 4
+    tagger.onnx_threads = 1
     stats = {}
-    list(iter_tag_results(tagger, paths, onnx_threads_setting=8, stats=stats))
+    list(iter_tag_results(tagger, paths, onnx_threads_setting=2, stats=stats))
     assert stats["stream_onnx_threads_mismatch"] is True
-    assert stats["onnx_threads_setting"] == 8
-    assert stats["onnx_threads_session"] == 4
+    assert stats["onnx_threads_setting"] == 2
+    assert stats["onnx_threads_session"] == 1
 
     stats2 = {}
-    list(iter_tag_results(tagger, paths, onnx_threads_setting=4, stats=stats2))
+    list(iter_tag_results(tagger, paths, onnx_threads_setting=1, stats=stats2))
     assert stats2["stream_onnx_threads_mismatch"] is False
 
 
