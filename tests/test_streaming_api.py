@@ -62,6 +62,7 @@ class _StreamTagger:
         self.infer_calls_per_batch = infer_calls_per_batch
         self.prepare_calls = 0
         self.prepare_completed = 0
+        self.started_indices: list[int] = []
         self.infer_calls: list[int] = []
         self.infer_indices: list[int] = []
         self.infer_prepared_calls = 0
@@ -76,6 +77,7 @@ class _StreamTagger:
         idx = self._index(image_path)
         with self._lock:
             self.prepare_calls += 1
+            self.started_indices.append(idx)
         delay = self.delays.get(idx, 0.0)
         if delay:
             time.sleep(delay)
@@ -867,19 +869,27 @@ def test_real_tagger_infer_prepared_with_scores_matches_infer_prepared():
 
 
 def test_capable_serial_tagger_with_raw_scores_fails_loudly(tmp_path):
-    """能力を持つ直列タガーでも raw_scores=True は TypeError（無言で None にしない）。"""
-    class _SerialWithScores:
-        def __init__(self, variant: str):
-            self.variant = variant
+    """能力を持つ直列タガーでも raw_scores=True は TypeError（無言で None にしない）。
+
+    能力の形ごとに別クラスにする（片方だけ退行して素通りするのを捉える）。
+    """
+    class _SerialBase:
+        def __init__(self):
             self.infer_batch_calls = 0
 
         def infer_batch(self, images, thresholds=None, max_tags=None):
             self.infer_batch_calls += 1
             return [TagResult()]
 
+    class _SerialWithScoresEntry(_SerialBase):
+        """1 推論スコア入口だけを持つ直列タガー。"""
+
         def infer_prepared_with_scores(self, items, thresholds=None, max_tags=None,
                                        stats=None):   # pragma: no cover - 呼ばれない
             raise AssertionError("serial path must not call this")
+
+    class _SerialScoreSplit(_SerialBase):
+        """生スコア入口＋後処理だけを持つ直列タガー。"""
 
         def infer_prepared_scores(self, items):     # pragma: no cover - 呼ばれない
             raise AssertionError("serial path must not call this")
@@ -888,8 +898,8 @@ def test_capable_serial_tagger_with_raw_scores_fails_loudly(tmp_path):
             raise AssertionError("serial path must not call this")
 
     paths = _paths(tmp_path, 2)
-    for variant in ("with_scores", "score_split"):
-        tagger = _SerialWithScores(variant)
+    for cls in (_SerialWithScoresEntry, _SerialScoreSplit):
+        tagger = cls()
         generator = iter_tag_results(tagger, paths, raw_scores=True)
         _raises(TypeError, "serial fallback path", next, generator)
         assert tagger.infer_batch_calls == 0
@@ -955,15 +965,14 @@ def test_stop_cancellation_holds_while_reading_cancelled_slowly(tmp_path):
     first = next(iterator)
     stop["on"] = True
     statuses = {first.index: first.status}
-    started_after_stop = tagger.prepare_calls
     for item in iterator:
         statuses[item.index] = item.status
         time.sleep(0.04)                 # ゆっくり読む（退行なら待ちの前処理が走る）
-        assert tagger.prepare_calls == started_after_stop, tagger.prepare_calls
+        # 起動済みは 0,1（最初のバッチ）と実行中の 2 まで。待ちの 3 は起動しない。
+        assert tagger.prepare_calls <= 3, tagger.prepare_calls
     assert sorted(statuses) == list(range(8))
     assert statuses[first.index] == "success"
-    # 投入は window_cap=4 件まで。停止後に新しい前処理は始まらない。
-    assert started_after_stop <= 4, started_after_stop
+    assert 3 not in tagger.started_indices
 
 
 def test_finished_preparation_is_classified_as_corrupt_on_stop(tmp_path):
@@ -1097,3 +1106,114 @@ def test_classified_item_is_delivered_before_starting_inference(tmp_path):
     # 分類済みの 1 件を返すためだけにバッチ推論（cap=1）を走らせない。
     assert tagger.infer_calls == []
     assert [ready.index for ready in pipeline._ready] == [0]
+
+
+def test_stop_harvest_propagates_worker_exceptions(tmp_path):
+    """停止時に回収する前処理 future の例外は、通常経路と同じく致命的として伝播する。"""
+    from concurrent.futures import Future
+
+    paths = _paths(tmp_path, 4)
+    for exc in (RuntimeError("worker failed"), MemoryError()):
+        pipeline = _sweep_pipeline(_StreamTagger(), paths, stop_checker=lambda: True)
+        failed = Future()
+        failed.set_exception(exc)
+        pipeline.futures[0] = failed
+        generator = pipeline.stream()
+        error = _raises(type(exc), str(exc) if str(exc) else None, list, generator)
+        assert error is exc
+        # 件単位 error に変換されていない（配送待ちにも掃引にも入っていない）。
+        assert list(pipeline._ready) == []
+        assert pipeline._sweep_status is None
+
+
+def test_stop_harvest_still_keeps_classified_load_errors(tmp_path):
+    """停止競合でも、分類済み（error_kind 付き）の読込失敗は corrupt のまま。"""
+    from concurrent.futures import Future
+
+    paths = _paths(tmp_path, 3)
+    pipeline = _sweep_pipeline(_StreamTagger(), paths, stop_checker=lambda: True)
+    prepared = PreparedItem()
+    prepared.error_kind = "load"
+    prepared.error = RuntimeError("broken image")
+    done = Future()
+    done.set_result(prepared)
+    pipeline.futures[1] = done
+    pipeline._stop_and_sweep()
+    assert [(item.index, item.status) for item in pipeline._ready] == [(1, "corrupt")]
+
+
+def test_stats_are_reset_when_the_input_type_is_rejected(tmp_path):
+    """入力型の TypeError でも前回の stream_* を残さない（リセットは呼び出し時）。"""
+    paths = _paths(tmp_path, 2)
+    stats = {}
+    list(iter_tag_results(_StreamTagger(), paths, batch_setting=1, stats=stats))
+    assert stats["stream_yielded"] == 2
+    generator = iter_tag_results(_StreamTagger(), "not-a-sequence.webp", stats=stats)
+    # 呼び出した時点で初期化され、次の next() で TypeError。
+    assert stats["stream_yielded"] == 0
+    assert stats["stream_dropped"] == 0
+    assert stats["effective_batch"] == 0
+    _raises(TypeError, "image_paths must be a sized sequence", next, generator)
+
+
+def test_stats_are_reset_even_when_the_generator_is_closed_unstarted(tmp_path):
+    """未開始のまま close しても、前回の件数・詳細・stopped_at は残らない。"""
+    paths = _paths(tmp_path, 3)
+    stats = {}
+    list(iter_tag_results(_StreamTagger(), paths, batch_setting=1, stats=stats))
+    assert stats["stream_yielded"] == 3
+    stats["onnx_threads_setting"] = 9
+    stats["stopped_at"] = 2
+    generator = iter_tag_results(_StreamTagger(), paths, stats=stats)
+    generator.close()                       # 一度も next() していない
+    assert stats["stream_yielded"] == 0
+    assert stats["stream_dropped"] == 0
+    assert stats["effective_batch"] == 0
+    assert "onnx_threads_setting" not in stats
+    assert "stopped_at" not in stats
+
+
+def test_serial_stats_do_not_keep_stopped_at_from_a_previous_run(tmp_path):
+    """直列経路で停止した後の再実行に、前回の stopped_at が残らない。"""
+    class _SerialOnly:
+        def infer_batch(self, images, thresholds=None, max_tags=None):
+            return [TagResult()]
+
+    paths = []
+    for index in range(3):
+        path = tmp_path / f"pic-{index}.png"
+        _new_image((4, 4), (index, 0, 0)).save(path)
+        paths.append(path)
+    stats = {}
+    stop = {"on": False}
+    listing = list(iter_tag_results(_SerialOnly(), paths,
+                                    stop_checker=lambda: stop["on"]))
+    assert len(listing) == 3
+    # 2 件目で止まる。
+    stop["on"] = False
+    consumed = {"n": 0}
+
+    def stop_after_one():
+        consumed["n"] += 1
+        return consumed["n"] > 1
+
+    list(iter_tag_results(_SerialOnly(), paths, stop_checker=stop_after_one, stats=stats))
+    assert stats["stopped_at"] == 1
+    # 停止しない再実行では stopped_at が消える。
+    list(iter_tag_results(_SerialOnly(), paths, stats=stats))
+    assert "stopped_at" not in stats
+    assert stats["stream_yielded"] == 3
+
+
+def test_sweep_cursor_starts_after_the_delivered_prefix(tmp_path):
+    """掃引 cursor は配送済み接頭辞の後ろから始まる（先頭を走査し直さない）。"""
+    total = 100
+    paths = [tmp_path / f"img-{index}.webp" for index in range(total)]
+    pipeline = _sweep_pipeline(_StreamTagger(), paths, stop_checker=lambda: True)
+    # 0..59 まで配送済み（完了順でも、接頭辞が埋まっていれば cursor は 60 へ）。
+    for index in range(60):
+        pipeline._emit(StreamItem(index=index, path=paths[index], status="success"))
+    pipeline._stop_and_sweep()
+    assert pipeline._sweep_cursor == 60
+    item = pipeline._next_sweep_item()
+    assert item is not None and item.index == 60 and item.status == "cancelled"

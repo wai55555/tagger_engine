@@ -215,9 +215,12 @@ may alter these names, their argument meanings/defaults, or their return values.
   calling `next()` later resumes where it stopped. `stats` is filled up to the
   items actually returned and adds `stream` / `stream_raw_scores` /
   `stream_yielded` / `stream_errors` / `stream_cancelled` / `stream_dropped`
-  plus the same effective-value keys as the batch path; the `stream_*` counters
-  are reset to 0 when iteration starts and finalised when the generator finishes
-  or is closed (while it is suspended they show 0, not per-item progress). `onnx_threads_setting` never rebuilds the
+  plus the same effective-value keys as the batch path; every streaming key
+  (the `stream_*` counters, the effective values, the mismatch detail keys and
+  `stopped_at`) is reset when `iter_tag_results` is called — so an unstarted
+  close or an input `TypeError` also leaves no previous values — and the
+  counters are finalised when the generator finishes or is closed (while it is
+  suspended they show 0, not per-item progress). `onnx_threads_setting` never rebuilds the
   session (the construction-time value stays); it is only the input to the
   automatic worker count, and a mismatch with the tagger is recorded as
   `stream_onnx_threads_mismatch` (with `onnx_threads_setting` /

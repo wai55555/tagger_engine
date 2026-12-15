@@ -154,7 +154,7 @@ NON_API_TOKENS = {
         # 能力判定のフォールバック名と、構築時スレッド数の属性（いずれも保証外）。
         "_postprocess_scores", "onnx_threads",
         # error 文字列の理由（cancelled）と、README の説明で使う型名。
-        "stopped", "bytes", "str",
+        "stopped", "bytes", "str", "stopped_at",
     }),
     "layer_b": frozenset({"base_dir", "models_root"}),
     "not_guaranteed": frozenset({"__all__"}),
@@ -539,21 +539,22 @@ def test_entry_point_signatures_are_frozen():
         for name, kind in stream_kinds.items() if name not in ("tagger", "image_paths")
     )
 
-    # 層A の 1 推論スコア入口のシグネチャも固定する。
+    # 層A の 1 推論スコア入口のシグネチャも固定する（引数の種類も含める）。
+    pos_or_kw = inspect.Parameter.POSITIONAL_OR_KEYWORD
     with_scores = inspect.signature(tagger_engine.OnnxTagger.infer_prepared_with_scores)
-    assert [(n, p.default) for n, p in with_scores.parameters.items()] == [
-        ("self", required),
-        ("prepared_list", required),
-        ("thresholds", None),
-        ("max_tags", None),
-        ("stats", None),
+    assert [(n, p.kind, p.default) for n, p in with_scores.parameters.items()] == [
+        ("self", pos_or_kw, required),
+        ("prepared_list", pos_or_kw, required),
+        ("thresholds", pos_or_kw, None),
+        ("max_tags", pos_or_kw, None),
+        ("stats", pos_or_kw, None),
     ]
 
     duplicates = inspect.signature(tagger_engine.duplicate_output_indices)
-    assert [(n, p.default) for n, p in duplicates.parameters.items()] == [
-        ("image_paths", required),
-        ("output_path_for", required),
-        ("casefold", True),
+    assert [(n, p.kind, p.default) for n, p in duplicates.parameters.items()] == [
+        ("image_paths", pos_or_kw, required),
+        ("output_path_for", pos_or_kw, required),
+        ("casefold", inspect.Parameter.KEYWORD_ONLY, True),
     ]
 
     missing = dataclasses.MISSING
