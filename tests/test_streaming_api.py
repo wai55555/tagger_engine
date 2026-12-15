@@ -956,14 +956,26 @@ def test_errorize_sweep_is_lazy_and_bounded(tmp_path):
 
 
 def test_stop_cancellation_holds_while_reading_cancelled_slowly(tmp_path):
-    """停止後の cancelled をゆっくり読む間も、未開始の前処理は実行されない。"""
+    """停止後の cancelled をゆっくり読む間も、未開始の前処理は実行されない。
+
+    停止フラグは最初のバッチの推論中に立てる（最初の yield と停止要求の間に
+    時間窓を作らないので、実行タイミングに依存しない）。
+    """
     paths = _paths(tmp_path, 8)
-    tagger = _StreamTagger(delays={index: 0.03 for index in range(8)})
     stop = {"on": False}
+
+    class _StopDuringInfer(_StreamTagger):
+        def infer_prepared(self, prepared_list, thresholds=None, max_tags=None,
+                           stats=None):
+            stop["on"] = True        # 最初のバッチ推論の完了時点で停止要求
+            return super().infer_prepared(prepared_list, thresholds=thresholds,
+                                          max_tags=max_tags, stats=stats)
+
+    tagger = _StopDuringInfer(delays={index: 0.03 for index in range(8)})
     iterator = iter_tag_results(tagger, paths, batch_setting=2, workers_setting=1,
                                 stop_checker=lambda: stop["on"])
     first = next(iterator)
-    stop["on"] = True
+    assert stop["on"] is True
     statuses = {first.index: first.status}
     for item in iterator:
         statuses[item.index] = item.status
@@ -1143,33 +1155,73 @@ def test_stop_harvest_still_keeps_classified_load_errors(tmp_path):
 
 
 def test_stats_are_reset_when_the_input_type_is_rejected(tmp_path):
-    """入力型の TypeError でも前回の stream_* を残さない（リセットは呼び出し時）。"""
+    """入力型の TypeError でも前回の stream_* を残さない（リセットは呼び出し時）。
+
+    入力型エラーでは総数が未定義なので、破棄件数は 0 のまま（未開始 close と
+    違って総数を確定できない）。
+    """
     paths = _paths(tmp_path, 2)
     stats = {}
     list(iter_tag_results(_StreamTagger(), paths, batch_setting=1, stats=stats))
     assert stats["stream_yielded"] == 2
+    stats["stream_errors"] = 4
+    stats["stream_cancelled"] = 4
+    stats["stream_dropped"] = 4
+    stats["onnx_threads_setting"] = 9
+    stats["onnx_threads_session"] = 8
+    stats["stopped_at"] = 1
     generator = iter_tag_results(_StreamTagger(), "not-a-sequence.webp", stats=stats)
     # 呼び出した時点で初期化され、次の next() で TypeError。
+    assert stats["stream"] is True
+    assert stats["stream_raw_scores"] is False
     assert stats["stream_yielded"] == 0
+    assert stats["stream_errors"] == 0
+    assert stats["stream_cancelled"] == 0
     assert stats["stream_dropped"] == 0
+    assert stats["stream_onnx_threads_mismatch"] is False
     assert stats["effective_batch"] == 0
+    assert stats["effective_workers"] == 0
+    assert stats["final_cap"] == 0
+    assert "onnx_threads_setting" not in stats
+    assert "onnx_threads_session" not in stats
+    assert "stopped_at" not in stats
     _raises(TypeError, "image_paths must be a sized sequence", next, generator)
 
 
+def test_unstarted_close_with_invalid_input_keeps_dropped_at_zero(tmp_path):
+    """総数が未定義の入力は、未開始 close でも破棄件数を確定できない。"""
+    stats = {}
+    generator = iter_tag_results(_StreamTagger(), "bad", stats=stats)
+    generator.close()
+    assert stats["stream_dropped"] == 0
+    assert stats["stream_yielded"] == 0
+
+
 def test_stats_are_reset_even_when_the_generator_is_closed_unstarted(tmp_path):
-    """未開始のまま close しても、前回の件数・詳細・stopped_at は残らない。"""
+    """未開始のまま close すると、全件が未配送なので破棄件数は総数で確定する。"""
     paths = _paths(tmp_path, 3)
     stats = {}
     list(iter_tag_results(_StreamTagger(), paths, batch_setting=1, stats=stats))
     assert stats["stream_yielded"] == 3
     stats["onnx_threads_setting"] = 9
     stats["stopped_at"] = 2
+    stats["stream_errors"] = 5
+    stats["stream_cancelled"] = 5
+    stats["stream_onnx_threads_mismatch"] = True
     generator = iter_tag_results(_StreamTagger(), paths, stats=stats)
     generator.close()                       # 一度も next() していない
+    assert stats["stream"] is True
+    assert stats["stream_raw_scores"] is False
     assert stats["stream_yielded"] == 0
-    assert stats["stream_dropped"] == 0
+    assert stats["stream_errors"] == 0
+    assert stats["stream_cancelled"] == 0
+    assert stats["stream_dropped"] == 3     # 総数（1 件も配送していない）
+    assert stats["stream_onnx_threads_mismatch"] is False
     assert stats["effective_batch"] == 0
+    assert stats["effective_workers"] == 0
+    assert stats["final_cap"] == 0
     assert "onnx_threads_setting" not in stats
+    assert "onnx_threads_session" not in stats
     assert "stopped_at" not in stats
 
 
@@ -1185,20 +1237,15 @@ def test_serial_stats_do_not_keep_stopped_at_from_a_previous_run(tmp_path):
         _new_image((4, 4), (index, 0, 0)).save(path)
         paths.append(path)
     stats = {}
-    stop = {"on": False}
-    listing = list(iter_tag_results(_SerialOnly(), paths,
-                                    stop_checker=lambda: stop["on"]))
-    assert len(listing) == 3
-    # 2 件目で止まる。
-    stop["on"] = False
     consumed = {"n": 0}
 
     def stop_after_one():
         consumed["n"] += 1
         return consumed["n"] > 1
 
-    list(iter_tag_results(_SerialOnly(), paths, stop_checker=stop_after_one, stats=stats))
-    assert stats["stopped_at"] == 1
+    stopped = list(iter_tag_results(_SerialOnly(), paths,
+                                    stop_checker=stop_after_one, stats=stats))
+    assert len(stopped) == 3 and stats["stopped_at"] == 1
     # 停止しない再実行では stopped_at が消える。
     list(iter_tag_results(_SerialOnly(), paths, stats=stats))
     assert "stopped_at" not in stats
@@ -1217,3 +1264,126 @@ def test_sweep_cursor_starts_after_the_delivered_prefix(tmp_path):
     assert pipeline._sweep_cursor == 60
     item = pipeline._next_sweep_item()
     assert item is not None and item.index == 60 and item.status == "cancelled"
+
+
+def test_pipeline_stop_records_stopped_at_in_stats(tmp_path):
+    """パイプライン停止でも stats に stopped_at を残す（直列経路と揃える）。"""
+    paths = _paths(tmp_path, 4)
+    stats = {}
+    items = list(iter_tag_results(_StreamTagger(), paths, batch_setting=1,
+                                  stop_checker=lambda: True, stats=stats))
+    assert len(items) == 4 and {item.status for item in items} == {"cancelled"}
+    assert stats["stopped_at"] == 0
+    # 停止しなかった run には stopped_at が無い。
+    stats2 = {}
+    list(iter_tag_results(_StreamTagger(), paths, stats=stats2))
+    assert "stopped_at" not in stats2
+
+
+def test_sweep_cursor_follows_the_delivered_prefix_with_holes(tmp_path):
+    """穴あり配送でも cursor は配送件数ではなく配送済み接頭辞から始まる。"""
+    paths = [tmp_path / f"img-{index}.webp" for index in range(6)]
+    pipeline = _sweep_pipeline(_StreamTagger(), paths, stop_checker=lambda: True)
+    # 0,1,3 を配送（index 2 が未配送）: 接頭辞は 2、配送件数は 3。
+    for index in (0, 1, 3):
+        pipeline._emit(StreamItem(index=index, path=paths[index], status="success"))
+    assert pipeline._prefix == 2
+    pipeline._stop_and_sweep()
+    assert pipeline._sweep_cursor == 2      # 配送件数 3 ではない
+    first = pipeline._next_sweep_item()
+    assert first is not None and first.index == 2
+    following = pipeline._next_sweep_item()
+    assert following is not None and following.index == 4   # 3 は配送済みなので飛ばす
+
+
+def test_sweep_cursor_follows_prefix_while_draining_after_errorize(tmp_path):
+    """errorize 後の掃引 cursor は、配送待ちの排出で伸びた接頭辞に追随する。"""
+    paths = [tmp_path / f"img-{index}.webp" for index in range(6)]
+    pipeline = _sweep_pipeline(_StreamTagger(), paths, stop_checker=lambda: True)
+    pipeline._emit(StreamItem(index=0, path=paths[0], status="success"))
+    pipeline._errorize_remaining([1, 2], RuntimeError("bad batch"), "bad batch")
+    assert pipeline._sweep_cursor == 1
+    assert {item.index for item in pipeline._ready} == {1, 2}
+    # 配送待ち 1,2 を排出すると接頭辞は 3 へ伸びる。
+    for index in (1, 2):
+        pipeline._emit(StreamItem(index=index, path=paths[index], status="error"))
+    assert pipeline._prefix == 3
+    # cursor が追随しているので、最初の掃引は配送済み区間を走査せず 3 を返す。
+    item = pipeline._next_sweep_item()
+    assert item is not None and item.index == 3 and item.status == "error"
+
+
+def test_stop_harvest_propagates_worker_exception_end_to_end(tmp_path):
+    """実タイミング経路: 推論中に前処理が例外で完了し、停止回収で伝播する。"""
+    paths = _paths(tmp_path, 4)
+    stop = {"on": False}
+
+    class _Tagger(_StreamTagger):
+        def __init__(self):
+            super().__init__(prepare_error={1: RuntimeError("worker failed")},
+                             delays={1: 0.05})
+
+        def infer_prepared(self, prepared_list, thresholds=None, max_tags=None,
+                           stats=None):
+            time.sleep(0.15)         # item1 の前処理（例外）がこの間に完了する
+            stop["on"] = True        # 回収より前に停止を立てる
+            return super().infer_prepared(prepared_list, thresholds=thresholds,
+                                          max_tags=max_tags, stats=stats)
+
+    tagger = _Tagger()
+    stats = {}
+    iterator = iter_tag_results(tagger, paths, batch_setting=1, workers_setting=2,
+                                stop_checker=lambda: stop["on"], stats=stats)
+    # 停止は最初の推論中に立つので、配送待ちの 1 件目を返す前の掃引で伝播する。
+    _raises(RuntimeError, "worker failed", next, iterator)
+    # 例外で抜けても stats は部分確定し、未配送は破棄件数になる。
+    assert stats["stream_yielded"] == 0
+    assert stats["stream_dropped"] == 4
+    assert stats["stream_errors"] == 0
+    # 投入は最初のウィンドウ（2 件）まで。停止後の追加投入は無い。
+    assert tagger.prepare_calls == 2
+
+
+def test_classified_corrupt_kept_once_on_stop_end_to_end(tmp_path):
+    """分類済みの読込失敗は停止後も corrupt のまま 1 回だけ返る（二重配送なし）。"""
+    paths = _paths(tmp_path, 4)
+    tagger = _StreamTagger(fail_load={0}, delays={1: 0.05})
+    stop = {"on": False}
+    iterator = iter_tag_results(tagger, paths, batch_setting=1, workers_setting=2,
+                                stop_checker=lambda: stop["on"])
+    first = next(iterator)
+    stop["on"] = True
+    rest = list(iterator)
+    items = [first] + rest
+    assert sorted(item.index for item in items) == [0, 1, 2, 3]
+    statuses = {item.index: item.status for item in items}
+    assert statuses[0] == "corrupt"
+    assert all(statuses[index] == "cancelled" for index in (1, 2, 3))
+
+
+def test_exception_path_tears_down_executor_and_releases_budget(tmp_path):
+    """致命的例外でも executor を閉じ、バジェットを解放し、stats を部分確定する。"""
+    from concurrent.futures import Future
+
+    from tagger_engine.budget import MemoryBudget
+
+    paths = _paths(tmp_path, 4)
+    stats = {}
+    pipeline = _sweep_pipeline(_StreamTagger(), paths, stop_checker=lambda: True,
+                               stats=stats)
+    pipeline._ensure_executor()
+    pipeline.budget = MemoryBudget(1 << 20)
+    acquired, _oversize = pipeline.budget.try_acquire(1024)
+    assert acquired is True
+    pipeline.budget_held[0] = 1024
+    failed = Future()
+    failed.set_exception(RuntimeError("worker failed"))
+    pipeline.futures[0] = failed
+    _raises(RuntimeError, "worker failed", list, pipeline.stream())
+    assert pipeline.executor is None
+    assert pipeline.budget_held == {}
+    assert pipeline.budget.reserved_bytes == 0
+    assert stats["stream_yielded"] == 0
+    assert stats["stream_dropped"] == 4
+    assert stats["stream_errors"] == 0
+    assert stats["stream_cancelled"] == 0

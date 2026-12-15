@@ -203,7 +203,9 @@ may alter these names, their argument meanings/defaults, or their return values.
   without the pipeline interface raises `TypeError`). Stopping
   (`stop_checker`) is checked before each delivered item and at each scheduling
   step; it stops new submission and inference, cancels unstarted preparations,
-  and yields the remaining items as `cancelled` — items already inferred or already
+  records the stop position in `stats` (`stopped_at`, on the pipeline path as
+  well as the serial fallback), and yields the remaining items as `cancelled` —
+  items already inferred or already
   classified (a load/inference error, including a preparation that finished
   while inference was running) keep their status, matching the ordered path; `close()`, `break` or an exception on the consumer side stops new
   submission, cancels unstarted preparations, waits for the running ones to
@@ -219,8 +221,11 @@ may alter these names, their argument meanings/defaults, or their return values.
   (the `stream_*` counters, the effective values, the mismatch detail keys and
   `stopped_at`) is reset when `iter_tag_results` is called — so an unstarted
   close or an input `TypeError` also leaves no previous values — and the
-  counters are finalised when the generator finishes or is closed (while it is
-  suspended they show 0, not per-item progress). `onnx_threads_setting` never rebuilds the
+  counters are finalised when the run finishes or is closed (while it is
+  suspended they show 0, not per-item progress). Closing before the first item
+  is requested records the input size as `stream_dropped` (nothing was
+  delivered); an input `TypeError` has no defined total and leaves
+  `stream_dropped` at 0. `onnx_threads_setting` never rebuilds the
   session (the construction-time value stays); it is only the input to the
   automatic worker count, and a mismatch with the tagger is recorded as
   `stream_onnx_threads_mismatch` (with `onnx_threads_setting` /

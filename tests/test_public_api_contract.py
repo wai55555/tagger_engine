@@ -486,6 +486,8 @@ def test_identity_values_match_the_same_named_public_values(tmp_path):
 
 def test_entry_point_signatures_are_frozen():
     required = inspect.Parameter.empty
+    pos_or_kw = inspect.Parameter.POSITIONAL_OR_KEYWORD
+    keyword_only = inspect.Parameter.KEYWORD_ONLY
     build = inspect.signature(tagger_engine.build_tagger)
     assert [(n, p.default) for n, p in build.parameters.items()] == [
         ("model_id", required),
@@ -496,6 +498,17 @@ def test_entry_point_signatures_are_frozen():
         ("fallback_model_path", None),
         ("get_string", None),
         ("base_dir", None),
+    ]
+    # 先頭 2 引数は位置でも渡せる（位置専用化・keyword-only 化を検出する）。
+    assert [(n, p.kind) for n, p in build.parameters.items()] == [
+        ("model_id", pos_or_kw),
+        ("models_root", pos_or_kw),
+        ("device", keyword_only),
+        ("onnx_threads", keyword_only),
+        ("resource_root", keyword_only),
+        ("fallback_model_path", keyword_only),
+        ("get_string", keyword_only),
+        ("base_dir", keyword_only),
     ]
 
     run = inspect.signature(tagger_engine.run_tagging)
@@ -515,10 +528,10 @@ def test_entry_point_signatures_are_frozen():
         ("unsupported_reason", None),
     ]
     kinds = {name: param.kind for name, param in run.parameters.items()}
-    assert all(
-        kind is inspect.Parameter.KEYWORD_ONLY
-        for name, kind in kinds.items() if name not in ("tagger", "image_paths")
-    )
+    assert [(name, kinds[name]) for name in ("tagger", "image_paths")] == [
+        ("tagger", pos_or_kw), ("image_paths", pos_or_kw)]
+    assert all(kind is keyword_only
+               for name, kind in kinds.items() if name not in ("tagger", "image_paths"))
 
     stream = inspect.signature(tagger_engine.iter_tag_results)
     assert [(n, p.default) for n, p in stream.parameters.items()] == [
@@ -534,13 +547,13 @@ def test_entry_point_signatures_are_frozen():
         ("stats", None),
     ]
     stream_kinds = {name: param.kind for name, param in stream.parameters.items()}
-    assert all(
-        kind is inspect.Parameter.KEYWORD_ONLY
-        for name, kind in stream_kinds.items() if name not in ("tagger", "image_paths")
-    )
+    assert [(name, stream_kinds[name]) for name in ("tagger", "image_paths")] == [
+        ("tagger", pos_or_kw), ("image_paths", pos_or_kw)]
+    assert all(kind is keyword_only
+               for name, kind in stream_kinds.items()
+               if name not in ("tagger", "image_paths"))
 
     # 層A の 1 推論スコア入口のシグネチャも固定する（引数の種類も含める）。
-    pos_or_kw = inspect.Parameter.POSITIONAL_OR_KEYWORD
     with_scores = inspect.signature(tagger_engine.OnnxTagger.infer_prepared_with_scores)
     assert [(n, p.kind, p.default) for n, p in with_scores.parameters.items()] == [
         ("self", pos_or_kw, required),
@@ -554,7 +567,7 @@ def test_entry_point_signatures_are_frozen():
     assert [(n, p.kind, p.default) for n, p in duplicates.parameters.items()] == [
         ("image_paths", pos_or_kw, required),
         ("output_path_for", pos_or_kw, required),
-        ("casefold", inspect.Parameter.KEYWORD_ONLY, True),
+        ("casefold", keyword_only, True),
     ]
 
     missing = dataclasses.MISSING
