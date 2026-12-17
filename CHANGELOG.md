@@ -17,10 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   are batch 2 for the GPU class (measured on CUDA) and batch 1 for CPU.
 - Validation of `inference.resampling`: the allowed names are exactly the
   `resampling_filter` table (`nearest` / `bilinear` / `bicubic` / `lanczos` /
-  `box` / `hamming`, with case and surrounding whitespace normalized). An
-  unknown value (or non-string) is reported through `unsupported_reason`
-  instead of silently falling back to `lanczos`; existing configs stay
-  supported.
+  `box` / `hamming`; case and surrounding whitespace are normalized for the
+  check, and valid values are still stored as written). An unknown value (or
+  non-string) is reported through `unsupported_reason` instead of silently
+  falling back to `lanczos`; existing configs stay supported.
 - README: a model × provider verification table (DirectML and small-VRAM
   behaviour unverified; CPU fallback speed and RSS guidance), the compatibility
   statement that adding a model is non-breaking with immutable published model
