@@ -619,16 +619,28 @@ CHANGELOG entry.
 #### Model × provider verification status
 
 Verification is per model × execution provider. "measured" means a recorded
-run in the environment below; "not verified" means no result is claimed.
-Figures are a single-environment sample (10 images at 1008 px, WSL2, RTX 4070
-12 GB, ONNX Runtime 1.23, 20 logical CPUs) and are guidance only, not
-guarantees for other hardware.
+run in the environment below; "not verified" means no result is claimed. The
+per-model rows use one image (`frame_f0025.png`, 520×420, from the existing
+verification images) and one call per provider; the two PixAI batch figures
+come from the earlier 10-image measurement. Timings are single samples in
+WSL2, RTX 4070 12 GB, ONNX Runtime 1.23 (20 logical CPUs) and are guidance
+only, not guarantees for other hardware. Every successful run used the
+requested effective provider (`CPUExecutionProvider` / `CUDAExecutionProvider`);
+no session fell back to CPU.
 
 | Model | CPU | CUDA | DirectML |
 |---|---|---|---|
-| PixAI Tagger v1.0 ONNX (community conversion by nocturna, not an official pixai-labs release; fp16 weights, fixed batch 1, float32 input/output, manifest bilinear) | not measured | measured, batch 1: pipeline ≈ 4.4 img/s, VRAM increase ≈ 2.2 GB | **not verified** |
-| PixAI Tagger v1.0 (Mexes FP16 community export, bicubic) | measured, batch 1: ≈ 0.05 img/s (≈ 17–19 s/image), peak RSS ≈ 6.7–8.5 GB | measured, batch 1: pipeline ≈ 4.7 img/s (raw ≈ 5.0), VRAM increase ≈ 6.3 GB; batch 2: ≈ +10.4 GB with no slowdown; **batch 4 exhausted 12 GB VRAM** | **not verified** |
-| other models (wd-14, wd-eva02, camie, cl_tagger, OppaiOracle, …) | not verified | not verified | **not verified** |
+| PixAI Tagger v1.0 ONNX (community conversion by nocturna, not an official pixai-labs release; fp16 weights, fixed batch 1, float32 input/output, manifest bilinear) | measured, 1 image: pass, 17.4 s raw / 19.0 s post-processed, output `[1, 30877]` | measured, 1 image: pass, 0.53 s raw / 0.23 s post-processed, output `[1, 30877]`; batch 1 pipeline (10 images) ≈ 4.4 img/s, VRAM increase ≈ 2.2 GB | **not verified** |
+| PixAI Tagger ONNX 0.9 (community conversion by deepghs from pixai-labs PixAI Tagger v0.9; 448 px, manifest default `lanczos`, pseudo-entry model) | measured, 1 image: pass, 1.70 s raw / 1.78 s post-processed, output `[1, 13461]` | measured, 1 image: pass, 0.17 s raw / 0.07 s post-processed, output `[1, 13461]` | **not verified** |
+| PixAI Tagger v1.0 (Mexes FP16 community export, bicubic) | measured, batch 1 (10 images): ≈ 0.05 img/s (≈ 17–19 s/image), peak RSS ≈ 6.7–8.5 GB | measured, batch 1 (10 images): pipeline ≈ 4.7 img/s (raw ≈ 5.0), VRAM increase ≈ 6.3 GB; batch 2: ≈ +10.4 GB with no slowdown; **batch 4 exhausted 12 GB VRAM** | **not verified** |
+| wd14_convnextv2 (wd-14, fixed batch 1) | measured, 1 image: pass, 0.41 s raw / 0.37 s post-processed, output `[1, 9083]` | measured, 1 image: pass, 0.97 s raw (first call incl. init) / 0.02 s post-processed, output `[1, 9083]` | **not verified** |
+| wd_eva02_large_v3 | measured, 1 image: pass, 1.59 s raw / 1.61 s post-processed, output `[1, 10861]` | measured, 1 image: pass, 0.15 s raw / 0.06 s post-processed, output `[1, 10861]` | **not verified** |
+| wd_eva02_2026_canary | measured, 1 image: pass, 1.60 s raw / 1.62 s post-processed, output `[1, 16473]` | measured, 1 image: pass, 0.17 s raw / 0.07 s post-processed, output `[1, 16473]` | **not verified** |
+| camie_tagger_v2 | measured, 1 image: pass, 0.54 s raw / 0.52 s post-processed, output `[1, 70527]` | measured, 1 image: pass, 0.14 s raw / 0.02 s post-processed, output `[1, 70527]` | **not verified** |
+| cl_tagger_1_02 | measured, 1 image: pass, 1.64 s raw / 1.69 s post-processed, output `[1, 51213]` | measured, 1 image: pass, 0.17 s raw / 0.07 s post-processed, output `[1, 51213]` | **not verified** |
+| oppaioracle_v1_1 (requires a `padding_mask` input; CUDA model) | **build error**: ONNX Runtime CPU 1.23 cannot implement its `MemcpyToHost` node (`NotImplemented: … Memcpy_token_68`), no inference | measured, 1 image: pass, 0.13 s raw / 0.04 s post-processed, output `[1, 19294]` | **not verified** |
+| cl_tagger_v2_01a | **not confirmed — assets absent** (`manual_download`; only `model_config.json` is present, build returns `unknown_model`) | **not confirmed — assets absent** (same) | **not verified** |
+| florence2_base_ft (captioner) | **not a tagger**: `build_tagger` returns `unsupported` (`model_type=captioner is not a tagger`) | **not a tagger** (same) | **not verified** |
 
 - DirectML is **unverified for every model** here, and small-VRAM behaviour is
   only known for the CUDA sample above. Do not assume a model fits a 4–8 GB
@@ -642,6 +654,49 @@ guarantees for other hardware.
   of `device` (the fallback contract above is unchanged): a failed GPU session
   falls back to CPU and records `last_runtime_fallback_reason()`; a declared
   `cpu` cap still applies after the fallback.
+- `oppaioracle_v1_1` is the one measured tagger that does not load on CPU at
+  all: its ONNX graph contains a `MemcpyToHost` node the CPU execution provider
+  does not implement; on CUDA it runs. Its DirectML behaviour is unverified.
+
+#### モデル×provider 検証状況（日本語）
+
+検証はモデル×実行プロバイダ単位です。「実測」は下記環境での記録あり、「未検証」は
+結果を主張しないことを表します。モデル別の行は既存の検証画像 1 枚
+（`frame_f0025.png`、520×420）で provider ごとに 1 回推論した結果で、PixAI の
+バッチ数値 2 件は以前の 10 枚計測の値です。所要時間は WSL2・RTX 4070 12 GB・
+ONNX Runtime 1.23（20 論理 CPU）での単発値であり、他ハードウェアの保証では
+ありません。成功した実行はすべて要求どおりの実効 provider
+（`CPUExecutionProvider` / `CUDAExecutionProvider`）で、CPU へのセッション
+フォールバックは発生していません。
+
+| モデル | CPU | CUDA | DirectML |
+|---|---|---|---|
+| PixAI Tagger v1.0 ONNX（nocturna によるコミュニティ変換。公式 pixai-labs 配布物ではない。fp16 重み、固定 batch 1、float32 入出力、manifest bilinear） | 実測・1 枚: 成功、raw 17.4 秒 / 後処理込み 19.0 秒、出力 `[1, 30877]` | 実測・1 枚: 成功、raw 0.53 秒 / 後処理込み 0.23 秒、出力 `[1, 30877]`。batch 1 pipeline（10 枚）≈ 4.4 枚/秒、VRAM 増加 ≈ 2.2 GB | **未検証** |
+| PixAI Tagger ONNX 0.9（deepghs による pixai-labs PixAI Tagger v0.9 のコミュニティ変換。448 px、manifest 既定 `lanczos`、疑似エントリのモデル） | 実測・1 枚: 成功、raw 1.70 秒 / 後処理込み 1.78 秒、出力 `[1, 13461]` | 実測・1 枚: 成功、raw 0.17 秒 / 後処理込み 0.07 秒、出力 `[1, 13461]` | **未検証** |
+| PixAI Tagger v1.0（Mexes FP16 コミュニティ版、bicubic） | 実測・batch 1（10 枚）: ≈ 0.05 枚/秒（≈ 17–19 秒/枚）、ピーク RSS ≈ 6.7–8.5 GB | 実測・batch 1（10 枚）: pipeline ≈ 4.7 枚/秒（raw ≈ 5.0）、VRAM 増加 ≈ 6.3 GB。batch 2: ≈ +10.4 GB で速度劣化なし、**batch 4 は 12 GB VRAM を使い切り失敗** | **未検証** |
+| wd14_convnextv2（wd-14、固定 batch 1） | 実測・1 枚: 成功、raw 0.41 秒 / 後処理込み 0.37 秒、出力 `[1, 9083]` | 実測・1 枚: 成功、raw 0.97 秒（初回・初期化込み）/ 後処理込み 0.02 秒、出力 `[1, 9083]` | **未検証** |
+| wd_eva02_large_v3 | 実測・1 枚: 成功、raw 1.59 秒 / 後処理込み 1.61 秒、出力 `[1, 10861]` | 実測・1 枚: 成功、raw 0.15 秒 / 後処理込み 0.06 秒、出力 `[1, 10861]` | **未検証** |
+| wd_eva02_2026_canary | 実測・1 枚: 成功、raw 1.60 秒 / 後処理込み 1.62 秒、出力 `[1, 16473]` | 実測・1 枚: 成功、raw 0.17 秒 / 後処理込み 0.07 秒、出力 `[1, 16473]` | **未検証** |
+| camie_tagger_v2 | 実測・1 枚: 成功、raw 0.54 秒 / 後処理込み 0.52 秒、出力 `[1, 70527]` | 実測・1 枚: 成功、raw 0.14 秒 / 後処理込み 0.02 秒、出力 `[1, 70527]` | **未検証** |
+| cl_tagger_1_02 | 実測・1 枚: 成功、raw 1.64 秒 / 後処理込み 1.69 秒、出力 `[1, 51213]` | 実測・1 枚: 成功、raw 0.17 秒 / 後処理込み 0.07 秒、出力 `[1, 51213]` | **未検証** |
+| oppaioracle_v1_1（`padding_mask` 入力必須の CUDA 向けモデル） | **構築エラー**: ONNX Runtime CPU 1.23 が `MemcpyToHost` ノードを実装しておらず（`NotImplemented: … Memcpy_token_68`）、推論不可 | 実測・1 枚: 成功、raw 0.13 秒 / 後処理込み 0.04 秒、出力 `[1, 19294]` | **未検証** |
+| cl_tagger_v2_01a | **未確認・資産なし**（`manual_download`。`model_config.json` のみ存在し、構築は `unknown_model`） | **未確認・資産なし**（同上） | **未検証** |
+| florence2_base_ft（キャプショナーモデル） | **タガーではない**: `build_tagger` は `unsupported`（`model_type=captioner is not a tagger`）を返す | **タガーではない**（同上） | **未検証** |
+
+- DirectML は**全モデルで未検証**で、小容量 VRAM の挙動も上記 CUDA 標本の範囲だけ
+  が既知です。4–8 GB のカードに収まるとは仮定しないでください（上記 fp16 版は
+  CUDA で batch 1 に約 6.3 GB、batch 2 に 10.4 GB が必要で、これが宣言例の
+  `gpu` = 2 の根拠です）。
+- CPU フォールバック時の目安: CPU の数値が適用されます。Mexes FP16 版の 1008 px
+  では batch 1 で約 0.05 枚/秒（17–19 秒/枚）、20 論理 CPU でピーク RSS 約
+  6.7–8.5 GB（batch 4 ≈ 17 GB、batch 8 ≈ 30 GB — 32 GB 機では OOM の恐れ）なの
+  で `cpu` = 1 を宣言してください。`build_tagger` は `device` 起因では失敗しません
+  （上記フォールバック契約は不変）: GPU セッションに失敗すると CPU へフォールバック
+  し `last_runtime_fallback_reason()` に記録します。宣言した `cpu` 上限は
+  フォールバック後も効きます。
+- `oppaioracle_v1_1` は実測したタガーの中で唯一 CPU で読み込めないモデルです:
+  ONNX グラフに CPU 実行プロバイダが実装していない `MemcpyToHost` ノードを含み、
+  CUDA では動作します。DirectML での挙動は未検証です。
 
 ### Versioning and compatibility policy
 
