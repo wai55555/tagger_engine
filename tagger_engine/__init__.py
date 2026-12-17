@@ -11,6 +11,13 @@ Qt 非依存。公開面は README の「Public API contract」節で宣言し�
   tagger=None」「構築済みだが推論不可で tagger 非None」の 2 形態、missing は
   モデルファイル欠落のほか構築時の FileNotFoundError（タグCSV欠落等。entry と
   model_path は None）も含む
+- captioner: ``build_captioner`` / ``CaptionerBuildResult`` /
+  ``CaptionerConfig`` / ``build_captioner_config`` / ``Florence2Captioner``。
+  ``build_captioner`` は CPU 専用（``CPUExecutionProvider`` 固定）で、manifest の
+  ``network.files`` から 4 ONNX と tokenizer を解決する。``kind`` は tagger と
+  同じ 5 語彙。``tokenizers`` は optional extra ``tagger_engine[captioner]``。
+  1 枚単位の入口は ``Florence2Captioner.generate``（戻り値 ``(text, cancelled)``）
+  で、画像列の反復・出力ファイル操作は利用側の責務
 - 一括: ``collect_tag_results`` / ``TaggingResults`` / ``run_tagging`` /
   ``PipelineHooks`` / ``PipelineResult`` / ``EngineItemContext`` / ``ItemStatus``
 - ストリーミング: ``iter_tag_results`` / ``StreamItem``（完了順・入力順は
@@ -69,6 +76,13 @@ from pathlib import Path
 from typing import Any
 
 from . import core as _core
+from .captioner import (
+    CaptionerBuildResult,
+    CaptionerConfig,
+    Florence2Captioner,
+    build_captioner,
+    build_captioner_config,
+)
 from .core import (
     InferenceConfig,
     OnnxTagger,
@@ -149,7 +163,10 @@ __all__ = [
     "GPU_PROVIDER_NAMES",
     "PREPROCESS_VERSION",
     "BuildResult",
+    "CaptionerBuildResult",
+    "CaptionerConfig",
     "EngineItemContext",
+    "Florence2Captioner",
     "InferenceConfig",
     "ItemStatus",
     "ModelEntry",
@@ -166,6 +183,8 @@ __all__ = [
     "__version__",
     "auto_batch_value",
     "auto_workers_value",
+    "build_captioner",
+    "build_captioner_config",
     "build_inference_config",
     "build_tagger",
     "classify_provider",

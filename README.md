@@ -1,9 +1,10 @@
 # tagger_engine
 
-ONNX tagger engine extracted from
+ONNX tagger and Florence-2 captioner engine extracted from
 [ImageTaggerGUI](https://github.com/wai55555/ImageTaggerGUI): model registry,
 inference-config validation, preprocessing, batched inference pipeline, ONNX
-Runtime provider resolution, and tag postprocessing.
+Runtime provider resolution, tag postprocessing, and single-image caption
+generation.
 
 - Qt-free: importing the engine never imports PySide6.
 - No import-time side effects: no file writes, no config reads, no probes.
@@ -16,9 +17,12 @@ Runtime provider resolution, and tag postprocessing.
 pip install "tagger_engine[cpu]"       # onnxruntime
 pip install "tagger_engine[gpu]"       # onnxruntime-gpu
 pip install "tagger_engine[directml]"  # onnxruntime-directml (Windows only)
+pip install "tagger_engine[cpu,captioner]"  # + tokenizers for the captioner
 ```
 
-All three extras pin ONNX Runtime to `1.23.0`. `requires-python = ">=3.10"`.
+The `cpu` / `gpu` / `directml` extras pin ONNX Runtime to `1.23.0`; the
+separate `captioner` extra adds `tokenizers==0.23.1` for `build_captioner` and
+is not part of the base install. `requires-python = ">=3.10"`.
 
 Consumers pin the release tag **and** the commit it points at (see
 [Versioning and compatibility policy](#versioning-and-compatibility-policy)):
@@ -117,8 +121,8 @@ fields are set:
 
 - `unsupported`, non-tagger model (`entry.model_type != "tagger"`): `tagger` is
   `None`, `entry` is set, `model_path` is `None`.
-- `unsupported`, built but unusable model (e.g. a captioner config or an
-  unsupported session shape): `tagger` is **not** `None` so the caller can
+- `unsupported`, built but unusable model (e.g. an unsupported session shape):
+  `tagger` is **not** `None` so the caller can
   read `tagger.effective_provider` / `tagger.unsupported_reason`, but it must
   not be used for inference.
 - `missing`: the model file is absent (`entry`/`model_path` may be set), **or**
@@ -135,6 +139,144 @@ Always branch on `kind` first and check `tagger is not None` before use.
 The guaranteed surface, the compatibility policy and the behaviour contracts
 are declared in [Public API contract](#public-api-contract). Anything not listed
 there is internal and may change without notice.
+
+## Captioner (Florence-2)
+
+`tagger_engine` also accepts the captioner model type (`model_config.json`
+`model_type: "captioner"`). The API is additive: `build_tagger` is unchanged
+and still rejects a captioner entry as `unsupported`
+(`model_type=captioner is not a tagger`).
+
+Install the optional tokenizer dependency and pass the model directory arranged
+by the consumer (model assets are **not** bundled and downloading them is the
+consumer's responsibility):
+
+```bash
+pip install "tagger_engine[cpu,captioner]"
+```
+
+```python
+from pathlib import Path
+
+from PIL import Image
+
+import tagger_engine
+
+built = tagger_engine.build_captioner("florence2_base_ft", Path("models"))
+if built.kind != "ok":
+    raise SystemExit(f"{built.kind}: {built.reason}")
+
+captioner = built.captioner
+cfg = captioner.config
+task_key = cfg.default_task
+prompt = cfg.tasks.get(task_key, "Describe with a paragraph what is shown in the image.")
+with Image.open(image_path) as opened:
+    image = opened.copy()
+text, cancelled = captioner.generate(image, prompt, stop_checker=lambda: False)
+if not cancelled:
+    ...  # the caller owns the image loop, writing and stop UI
+```
+
+- **Provider: CPU only.** `build_captioner` has no `device` argument and every
+  session is created with `CPUExecutionProvider` only. The provider table below
+  records the measured CUDA behaviour for reference (it runs, but is about 1.6×
+  slower than CPU, uses about 1.7 GB more VRAM, produces a different caption
+  text than CPU, and ONNX Runtime emits many `Memcpy` node warnings); DirectML
+  is **not verified**. No fallback to another provider is attempted.
+- **Model files and manifest resolution.** `build_captioner` connects the
+  registry's captioner entry to the manifest `network.files` entries. The four
+  required ONNX roles are `vision_encoder`, `embed_tokens`, `encoder_model` and
+  `decoder_model_merged` (matched by the role name in the file basename; a role
+  missing from the manifest falls back to the existing layout
+  `onnx/<role>_quantized.onnx`). The tokenizer entry is `tokenizer.json` (or the
+  manifest path whose basename is `tokenizer.json`). Config validation reads the
+  manifest `captioner` block and `preprocessor_config.json` exactly as the
+  existing application implementation did (`max_new_tokens` comes from the
+  manifest, the resampling value falls back to `bilinear` when missing,
+  unreadable or unknown, and an invalid decoder layout is rejected). The
+  remaining tokenizer files (`vocab.json`, `merges.txt`, `tokenizer_config.json`,
+  …) are not read by this engine.
+- **One image at a time.** `Florence2Captioner.generate(image, task_prompt,
+  stop_checker=None)` runs the four sessions with the KV-cache layout of
+  `decoder_model_merged` and returns `(text, cancelled)`. `stop_checker` is
+  polled once per decoded token; `cancelled=True` returns a truncated fragment
+  that must not be written over an existing caption. Iterating an image list,
+  existing-file decisions, writing/placement and progress/stop UI stay in the
+  caller.
+- **Build result.** `build_captioner` returns `CaptionerBuildResult` with
+  `captioner`, `entry`, `reason`, `model_dir` and `kind` (`ok` / `missing` /
+  `unknown_model` / `unsupported` / `error`; same vocabulary as `BuildResult`).
+  `captioner` is usable only when `kind == "ok"`. `unsupported` covers a
+  non-captioner model (`captioner`/`model_dir` are `None`, `entry` set) and an
+  invalid captioner config (`entry`/`model_dir` set); `missing` sets `entry` and
+  `model_dir`; `unknown_model` has `entry`/`model_dir` `None`. Failures are
+  returned through `kind`/`reason` (a missing `tokenizers` extra is reported as
+  `error` with `ImportError` in `reason`).
+- **Synthetic fixture gate.** Real-model golden outputs are not run in CI
+  (assets are not bundled); the captioner construction and generation path is
+  covered by a synthetic four-ONNX / minimal-tokenizer fixture
+  (`tests/test_captioner.py`), and the library-responsibility captioner tests
+  (config validation, preprocessor resampling fallback, alpha flattening, EXIF
+  orientation, resampling selection) are included there. There is **no
+  real-model golden gate** in CI.
+
+### キャプショナー（Florence-2、日本語）
+
+`tagger_engine` は captioner モデル種別（`model_config.json` の
+`model_type: "captioner"`）も受け入れます。API は追加型で、`build_tagger` の
+契約は変わりません（captioner エントリは従来どおり `unsupported`、
+`model_type=captioner is not a tagger` を返します）。
+
+`tokenizers` は optional extra です。モデル資産は同梱せず、利用側が配置した
+モデルディレクトリを読みます（ダウンロードは利用側の責務）。
+
+```bash
+pip install "tagger_engine[cpu,captioner]"
+```
+
+```python
+import tagger_engine
+
+built = tagger_engine.build_captioner("florence2_base_ft", "models")
+if built.kind != "ok":
+    raise SystemExit(f"{built.kind}: {built.reason}")
+captioner = built.captioner
+text, cancelled = captioner.generate(image, prompt, stop_checker=None)
+```
+
+- **provider は CPU のみ**: `build_captioner` に `device` 引数は無く、全セッションを
+  `CPUExecutionProvider` だけで構築します。CUDA での実測は対応表のとおりです
+  （動作はするが CPU より約 1.6 倍遅い、VRAM が約 1.7 GB 増える、caption の内容が
+  CPU と異なる、Memcpy 警告が多数出る）。DirectML は**未検証**です。他の provider
+  へのフォールバックは行いません。
+- **モデルファイルと manifest 解決**: レジストリの captioner エントリから
+  `network.files` を解決します。必要な 4 つの ONNX は役割名
+  `vision_encoder` / `embed_tokens` / `encoder_model` / `decoder_model_merged`
+  （ファイル名 basename に役割名を含むもので判定。manifest に無い役割は従来の
+  `onnx/<role>_quantized.onnx` へフォールバック）と tokenizer（basename が
+  `tokenizer.json` のエントリ、無ければモデル直下の `tokenizer.json`）です。
+  設定検証は既存アプリ実装と同じで、manifest の `captioner` 節と
+  `preprocessor_config.json` を読みます（`max_new_tokens` は manifest が正本、
+  resampling はファイルが無い・読めない・未知のとき `bilinear` にフォールバック、
+  不正な decoder レイアウトは拒否）。
+- **1 枚単位の入口**: `Florence2Captioner.generate(image, task_prompt,
+  stop_checker=None)` が 4 セッションを KV-cache 契約どおりに実行し
+  `(text, cancelled)` を返します。`stop_checker` は 1 トークンごとに 1 回呼ばれ、
+  `cancelled=True` の `text` は途中断片なので既存 caption へ上書きしてはなりません。
+  画像列の反復・既存ファイル判定・書き込み/配置・進捗/停止 UI は利用側に残ります。
+- **結果**: `build_captioner` は `CaptionerBuildResult`（`captioner` / `entry` /
+  `reason` / `model_dir` / `kind`）を返します。`kind` は `BuildResult` と同じ
+  `ok` / `missing` / `unknown_model` / `unsupported` / `error` で、`captioner` を
+  使えるのは `ok` のときだけです。非 captioner モデルと不正設定は `unsupported`
+  （前者は `captioner`/`model_dir` が `None`、後者は `entry`/`model_dir` 設定）、
+  ファイル欠落は `missing`（`entry`/`model_dir` 設定）、未知 ID は
+  `unknown_model`（`entry`/`model_dir` は `None`）。`tokenizers` 不足は `error`
+  として `reason` に `ImportError` を返します。
+- **ゲート**: 実モデル資産は同梱しないため CI に**実モデル golden ゲートは
+  ありません**。captioner の構築・実行経路は合成 4 ONNX＋極小 tokenizer の
+  fixture（`tests/test_captioner.py`）で検証し、ライブラリ責務分のアプリ側
+  caption テスト（設定検証・resampling フォールバック・alpha 合成・EXIF 回転・
+  resampling 選択）もここへ移しました。
 
 ## Model configuration (`model_config.json`)
 
@@ -216,6 +358,28 @@ may alter these names, their argument meanings/defaults, or their return values.
   [Usage](#usage) for the full per-kind field matrix). `missing` covers both a
   missing model file and a construction-time `FileNotFoundError` such as a
   missing tag CSV, where `entry` / `model_path` stay `None`.
+- Captioner: `build_captioner`, `CaptionerBuildResult`, `CaptionerConfig`,
+  `build_captioner_config`, `Florence2Captioner`, and `Florence2Captioner`'s
+  method `generate` and public attribute `config`. `build_captioner` builds a
+  captioner on CPU only (`CPUExecutionProvider`; no `device` argument) and
+  resolves the four ONNX roles and `tokenizer.json` from the manifest
+  `network.files` (a role missing from the manifest falls back to the existing
+  fixed layout). `CaptionerBuildResult` carries `captioner`, `entry`, `reason`,
+  `model_dir`, `kind`; `kind` uses the same `ok` / `missing` / `unknown_model` /
+  `unsupported` / `error` vocabulary, where `unsupported` covers a non-captioner
+  model (`captioner` and `model_dir` are `None`) and an invalid captioner config
+  (`entry` and `model_dir` are set), `missing` sets `entry` and `model_dir`, and
+  `captioner` is usable only when `kind == "ok"`. `build_captioner_config`
+  validates the manifest `captioner` block (raising `ValueError` on an invalid
+  decoder layout) and reads the resampling name from `preprocessor_config.json`
+  (missing/unreadable/unknown falls back to `bilinear`). `Florence2Captioner`'s
+  `generate(image, task_prompt, stop_checker=None)` is the single-image entry
+  returning `(text, cancelled)` and polling `stop_checker` once per decoded
+  token; `cancelled=True` means `text` is a truncated fragment. Image loops,
+  file writes and stop UI remain in the caller. The `tokenizers` dependency is
+  only in the optional `captioner` extra (not the base install), and importing
+  the package loads neither `tokenizers` nor ONNX Runtime. Model assets are not
+  bundled.
 - Batch: `collect_tag_results`, `TaggingResults`, `run_tagging`,
   `PipelineHooks`, `PipelineResult`, `EngineItemContext`, `ItemStatus`.
   Results keep input order and correspondence; a failed, corrupt or cancelled
@@ -364,14 +528,16 @@ CHANGELOG entry.
   re-exporting them at the package root); import them from the submodule that
   defines them (`tagger_engine.core`, `tagger_engine.registry`) if needed.
   They stay unguaranteed there — the submodule itself may change. `__all__`
-  now holds 50 names: the layer A and layer B surface only.
+  now holds 55 names: the layer A and layer B surface only.
 
 ### Behaviour contract
 
 - Importing the package has no side effects: no file writes, no config reads,
   no device probes. The engine is Qt-free and never imports PySide6. No model
-  assets (weights, tag CSVs, translation data) are bundled; model, label-CSV,
-  output and base directories are supplied by the caller. `base_dir` is
+  assets (weights, tag CSVs, translation data, captioner ONNX/tokenizer files)
+  are bundled; model, label-CSV, output and base directories are supplied by
+  the caller. The captioner's `tokenizers` dependency is an optional extra and
+  importing the package loads neither `tokenizers` nor ONNX Runtime. `base_dir` is
   optional: when it is omitted the engine uses the `set_default_base_dir`
   callable if one was injected, and otherwise the parent of the package
   directory (never the current working directory). The engine never reads the
@@ -626,11 +792,13 @@ order — a raw score call (`infer_prepared_scores`) followed by a post-processe
 call (`infer_prepared`). The second call runs warmed (after initialization and
 kernel setup), so its time is not directly comparable with the raw call's time
 (the first call may include initialization; this holds for every model). The
-PixAI batch figures come from the earlier 10-image measurements. Timings are
-single samples in WSL2, RTX 4070 12 GB, ONNX Runtime 1.23 (20 logical CPUs) and
-are guidance only, not guarantees for other hardware. Every successful run
-used the requested effective provider (`CPUExecutionProvider` /
-`CUDAExecutionProvider`); no session fell back to CPU.
+PixAI batch figures come from the earlier 10-image measurements. The captioner
+row is measured separately: two `Florence2Captioner.generate` calls on the same
+image with the documented task prompt (first call and warmed second call, no
+raw/post split). Timings are single samples in WSL2, RTX 4070 12 GB, ONNX
+Runtime 1.23 (20 logical CPUs) and are guidance only, not guarantees for other
+hardware. Every successful run used the requested effective provider
+(`CPUExecutionProvider` / `CUDAExecutionProvider`); no session fell back to CPU.
 
 | Model | CPU | CUDA | DirectML |
 |---|---|---|---|
@@ -644,7 +812,7 @@ used the requested effective provider (`CPUExecutionProvider` /
 | cl_tagger_1_02 | measured, 1 image: pass, 1.64 s raw / 1.69 s post-processed, output `[1, 51213]` | measured, 1 image: pass, 0.17 s raw / 0.07 s post-processed, output `[1, 51213]` | **not verified** |
 | oppaioracle_v1_1 (requires a `padding_mask` input; CUDA model) | **build error**: ONNX Runtime CPU 1.23 cannot implement its `MemcpyToHost` node (`NotImplemented: … Memcpy_token_68`), no inference | measured, 1 image: pass, 0.13 s raw / 0.04 s post-processed, output `[1, 19294]` | **not verified** |
 | cl_tagger_v2_01a | **not confirmed — assets absent** (`manual_download`; in this measurement environment only `model_config.json` is present, build returns `unknown_model`) | **not confirmed — assets absent** (same) | **not verified** |
-| florence2_base_ft (captioner) | **not a tagger**: `build_tagger` returns `unsupported` (`model_type=captioner is not a tagger`) | **not a tagger** (same) | **not verified** |
+| florence2_base_ft (captioner; CPU only through `build_captioner`) | measured, 1 image: pass, CPU session load 1.36 s, generate 1.65 s first / 1.52 s warmed, caption generated (`CPUExecutionProvider`) | **not supported by the captioner API (CPU only)**; measured through ONNX Runtime CUDA EP: runs without fallback, 2.57 s first / 2.39 s warmed (≈1.6× slower than CPU), VRAM increase ≈1.1–1.7 GB (≈1.7 GB), caption text differs from CPU, ONNX Runtime emits many Memcpy warnings (455/90/148/135 nodes across the 4 graphs) | **not verified** |
 
 - DirectML is **unverified for every model** here, and small-VRAM behaviour is
   only known for the CUDA sample above. Do not assume a model fits a 4–8 GB
@@ -662,6 +830,9 @@ used the requested effective provider (`CPUExecutionProvider` /
   CPU execution provider of the tested ONNX Runtime 1.23 build: its ONNX graph
   contains a `MemcpyToHost` node that CPU execution provider does not
   implement; on CUDA it runs. Its DirectML behaviour is unverified.
+- For the captioner, `build_captioner` exposes CPU only; its CUDA column is a
+  reference measurement (not selectable through the API) and DirectML is
+  unverified.
 
 #### モデル×provider 検証状況（日本語）
 
@@ -690,7 +861,7 @@ ONNX Runtime 1.23（20 論理 CPU）での単発値であり、他ハードウ�
 | cl_tagger_1_02 | 実測・1 枚: 成功、raw 1.64 秒 / 後処理込み 1.69 秒、出力 `[1, 51213]` | 実測・1 枚: 成功、raw 0.17 秒 / 後処理込み 0.07 秒、出力 `[1, 51213]` | **未検証** |
 | oppaioracle_v1_1（`padding_mask` 入力必須の CUDA 向けモデル） | **構築エラー**: ONNX Runtime CPU 1.23 が `MemcpyToHost` ノードを実装しておらず（`NotImplemented: … Memcpy_token_68`）、推論不可 | 実測・1 枚: 成功、raw 0.13 秒 / 後処理込み 0.04 秒、出力 `[1, 19294]` | **未検証** |
 | cl_tagger_v2_01a | **未確認・資産なし**（`manual_download`。この計測環境には `model_config.json` のみ存在し、構築は `unknown_model`） | **未確認・資産なし**（同上） | **未検証** |
-| florence2_base_ft（キャプショナーモデル） | **タガーではない**: `build_tagger` は `unsupported`（`model_type=captioner is not a tagger`）を返す | **タガーではない**（同上） | **未検証** |
+| florence2_base_ft（キャプショナー。`build_captioner` では CPU のみ対応） | 実測・1 枚: 成功、CPU セッション読込 1.36 秒、生成 1.65 秒（初回）/ 1.52 秒（温）、caption 生成（`CPUExecutionProvider`） | **captioner API では非対応（CPU のみ）**; ONNX Runtime CUDA EP での実測: フォールバックなしで動作、2.57 秒（初回）/ 2.39 秒（温）で CPU より約 1.6 倍遅い、VRAM 増加 約 1.1–1.7 GB（約 1.7 GB）、caption の内容が CPU と異なる、ONNX Runtime が Memcpy 警告を多数出力（4 グラフ合計 455/90/148/135 ノード） | **未検証** |
 
 - DirectML は**全モデルで未検証**で、小容量 VRAM の挙動も上記 CUDA 標本の範囲だけ
   が既知です。4–8 GB のカードに収まるとは仮定しないでください（上記 fp16 版は
@@ -707,6 +878,8 @@ ONNX Runtime 1.23（20 論理 CPU）での単発値であり、他ハードウ�
   CPU 実行プロバイダで構築に失敗するモデルです: ONNX グラフに CPU 実行プロバイダが
   実装していない `MemcpyToHost` ノードを含み、CUDA では動作します。DirectML での
   挙動は未検証です。
+- captioner は `build_captioner` では CPU のみ対応です。CUDA 列は参考計測であり
+  API からは選択できません。DirectML は未検証です。
 
 ### Versioning and compatibility policy
 
@@ -741,7 +914,7 @@ ONNX Runtime 1.23（20 論理 CPU）での単発値であり、他ハードウ�
 ## Development
 
 ```bash
-pip install -e ".[cpu]" ruff pyright pytest
+pip install -e ".[cpu,captioner]" ruff pyright pytest
 python -m pytest -q
 python tools/ci_gate.py ruff
 python tools/ci_gate.py pyright
@@ -767,9 +940,13 @@ channel-order, padding and resize regressions change the scores) and freezes
 model enumeration and display order (default selection), the fixture's
 preprocessing outputs (golden scores for a bilinear config, a config with the
 resampling key omitted and a normalised `" Box "` config) and the automatic
-batch/worker defaults. It covers the fixture configurations only, not every
-real model configuration, and is not a substitute for real-model verification,
-which is done outside CI with the actual assets.
+batch/worker defaults. For the captioner, `tests/test_captioner.py` builds four
+tiny synthetic ONNX sessions and a minimal WordLevel tokenizer and exercises
+`build_captioner`, CPU session creation, manifest file resolution, config
+validation, the KV-cache decoder contract, greedy decoding and cancellation.
+Both cover the fixture configurations only, not every real model configuration,
+and are not a substitute for real-model verification, which is done outside CI
+with the actual assets.
 
 ## Engine bench (S0 measurement infrastructure)
 

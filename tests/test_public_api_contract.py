@@ -19,7 +19,10 @@ ROOT = Path(__file__).resolve().parent.parent
 # 層A: 公開API契約として保証する名前（モジュール直下）。
 LAYER_A = frozenset({
     "BuildResult",
+    "CaptionerBuildResult",
+    "CaptionerConfig",
     "EngineItemContext",
+    "Florence2Captioner",
     "InferenceConfig",
     "ItemStatus",
     "ModelEntry",
@@ -37,6 +40,8 @@ LAYER_A = frozenset({
     "__version__",
     "auto_batch_value",
     "auto_workers_value",
+    "build_captioner",
+    "build_captioner_config",
     "build_inference_config",
     "build_tagger",
     "collect_tag_results",
@@ -79,6 +84,15 @@ LAYER_A_TAGGER_ATTRIBUTES = frozenset({
     "session_providers",
     "tags",
     "unsupported_reason",
+})
+
+# 層A のうち Florence2Captioner のメソッド／公開属性として保証する名前。
+LAYER_A_CAPTIONER_METHODS = frozenset({
+    "generate",
+})
+
+LAYER_A_CAPTIONER_ATTRIBUTES = frozenset({
+    "config",
 })
 
 # 層B: 配布統合API（モジュール直下）。
@@ -157,12 +171,17 @@ NON_API_TOKENS = {
         "stopped", "bytes", "str", "stopped_at",
         # resolve_batch_workers の任意引数と batch_setting の語（引数名）。
         "max_batch", "batch_setting",
+        # captioner の語彙・引数名・フィールド名（API 名ではない）。
+        "ValueError", "CPUExecutionProvider", "bilinear", "captioner",
+        "device", "model_dir", "text", "tokenizers",
     }),
     "layer_b": frozenset({"base_dir", "models_root"}),
     "not_guaranteed": frozenset({"__all__"}),
 }
 
-LAYER_A_SECTION_NAMES = LAYER_A | LAYER_A_TAGGER_METHODS | LAYER_A_TAGGER_ATTRIBUTES | IDENTITY_KEYS
+LAYER_A_SECTION_NAMES = (LAYER_A | LAYER_A_TAGGER_METHODS | LAYER_A_TAGGER_ATTRIBUTES
+                         | LAYER_A_CAPTIONER_METHODS | LAYER_A_CAPTIONER_ATTRIBUTES
+                         | IDENTITY_KEYS)
 LAYER_B_SECTION_NAMES = LAYER_B | LAYER_B_PROVIDERS
 
 _CONTRACT_HEADING = "## Public API contract"
@@ -215,10 +234,18 @@ def _tagger_member_exists(name: str) -> bool:
     return name in getattr(tagger_engine.OnnxTagger, "__annotations__", {})
 
 
+def _captioner_member_exists(name: str) -> bool:
+    """Florence2Captioner のメソッド実体、または __init__ で設定する公開属性。"""
+    if callable(getattr(tagger_engine.Florence2Captioner, name, None)):
+        return True
+    init_source = inspect.getsource(tagger_engine.Florence2Captioner.__init__)
+    return re.search(rf"self\.{re.escape(name)}\b", init_source) is not None
+
+
 def test_all_matches_the_declared_name_set():
     assert set(tagger_engine.__all__) == EXPECTED_ALL
     # 重複が混じると集合比較が通ってしまうため、並びの長さでも固定する。
-    assert len(tagger_engine.__all__) == len(EXPECTED_ALL) == 50
+    assert len(tagger_engine.__all__) == len(EXPECTED_ALL) == 55
     # 保証外名は __all__ に入らない（0.2.0 の整理）。
     assert sorted(UNGUARANTEED_BUT_IMPORTABLE & set(tagger_engine.__all__)) == []
 
@@ -265,8 +292,10 @@ def test_layer_a_names_are_declared_and_importable():
         "the layer A section and the declared layer A surface disagree"
     )
     missing_in_code = sorted(
-        n for n in LAYER_A | LAYER_A_TAGGER_METHODS | LAYER_A_TAGGER_ATTRIBUTES
+        n for n in (LAYER_A | LAYER_A_TAGGER_METHODS | LAYER_A_TAGGER_ATTRIBUTES
+                    | LAYER_A_CAPTIONER_METHODS | LAYER_A_CAPTIONER_ATTRIBUTES)
         if not _module_value_exists(n) and not _tagger_member_exists(n)
+        and not _captioner_member_exists(n)
     )
     assert missing_in_code == [], f"layer A names not reachable in code: {missing_in_code}"
     # tagger_identity() のキーは層A節に列挙されていること。
@@ -323,6 +352,8 @@ REQUIRED_LAYER_A_TOKENS = frozenset({
     "stream_cancelled", "stream_dropped", "stream_onnx_threads_mismatch",
     "onnx_threads_setting", "onnx_threads_session",
     "infer_prepared_with_scores",
+    "build_captioner", "CaptionerBuildResult", "CaptionerConfig",
+    "build_captioner_config", "Florence2Captioner", "generate", "config",
 })
 
 
@@ -338,6 +369,18 @@ def test_layer_sections_are_disjoint():
     layer_b = _code_spans(_section(sections, _LAYER_B_PREFIX))
     assert sorted(LAYER_A & layer_b) == [], "layer A names leaked into the layer B list"
     assert sorted(LAYER_B & layer_a) == [], "layer B names leaked into the layer A list"
+
+
+def test_guaranteed_captioner_members_exist():
+    problems = []
+    for name in sorted(LAYER_A_CAPTIONER_METHODS):
+        if not callable(getattr(tagger_engine.Florence2Captioner, name, None)):
+            problems.append(f"{name} is not a callable method")
+    init_source = inspect.getsource(tagger_engine.Florence2Captioner.__init__)
+    for name in sorted(LAYER_A_CAPTIONER_ATTRIBUTES):
+        if re.search(rf"self\.{re.escape(name)}\b", init_source) is None:
+            problems.append(f"{name} is not assigned in Florence2Captioner.__init__")
+    assert problems == [], problems
 
 
 def test_guaranteed_tagger_members_exist():
@@ -384,6 +427,22 @@ def test_build_result_kind_vocabulary_matches_code():
     assert fields["kind"].default == "error"
 
 
+def test_captioner_build_result_kind_vocabulary_matches_code():
+    """CaptionerBuildResult の kind 語彙が README・docstring・生成箇所で一致すること。"""
+    kinds = ("ok", "missing", "unknown_model", "unsupported", "error")
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    docstring = tagger_engine.CaptionerBuildResult.__doc__ or ""
+    source = inspect.getsource(tagger_engine.build_captioner)
+    for kind in kinds:
+        assert kind in readme, kind
+        assert kind in docstring, kind
+    produced = set(re.findall(r'kind="([a-z_]+)"', source))
+    assert produced == set(kinds), f"build_captioner produces unexpected kinds: {sorted(produced)}"
+    fields = {field.name: field for field in dataclasses.fields(tagger_engine.CaptionerBuildResult)}
+    assert set(fields) == {"captioner", "entry", "reason", "model_dir", "kind"}
+    assert fields["kind"].default == "error"
+
+
 def test_metadata_matches_pyproject():
     text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
     project = text.split("[project]", 1)[1].split("\n[", 1)[0]
@@ -394,6 +453,8 @@ def test_metadata_matches_pyproject():
     assert 'requires-python = ">=3.10"' in project
     assert text.count('"numpy>=1.26,<3"') == 1
     assert text.count('"Pillow>=10,<14"') == 1
+    # tokenizers は captioner 用の optional extra のみ（本体依存に増やさない）。
+    assert "tokenizers" not in project
     expected_pins = {
         'cpu = ["onnxruntime==1.23.0"]',
         'gpu = ["onnxruntime-gpu==1.23.0"]',
@@ -410,6 +471,8 @@ def test_metadata_matches_pyproject():
     extras_section = text.split("[project.optional-dependencies]", 1)[1].split("\n[", 1)[0]
     for pin in expected_pins:
         assert pin in extras_section, f"{pin!r} is not in [project.optional-dependencies]"
+    assert text.count('captioner = ["tokenizers==0.23.1"]') == 1
+    assert text.count("tokenizers==0.23.1") == 1
 
 
 def test_declared_constants_keep_their_values():
@@ -585,6 +648,34 @@ def test_entry_point_signatures_are_frozen():
         ("localize", None),
         ("on_accounted", None),
         ("duplicate_casefold", True),
+    ]
+
+    caption_build = inspect.signature(tagger_engine.build_captioner)
+    assert [(n, p.default) for n, p in caption_build.parameters.items()] == [
+        ("model_id", required),
+        ("models_root", required),
+        ("onnx_threads", 0),
+        ("resource_root", None),
+        ("get_string", None),
+    ]
+    assert [(n, p.kind) for n, p in caption_build.parameters.items()] == [
+        ("model_id", pos_or_kw),
+        ("models_root", pos_or_kw),
+        ("onnx_threads", keyword_only),
+        ("resource_root", keyword_only),
+        ("get_string", keyword_only),
+    ]
+    cap_config = inspect.signature(tagger_engine.build_captioner_config)
+    assert [(n, p.kind, p.default) for n, p in cap_config.parameters.items()] == [
+        ("model_dir", pos_or_kw, required),
+        ("model_config", pos_or_kw, required),
+    ]
+    cap_generate = inspect.signature(tagger_engine.Florence2Captioner.generate)
+    assert [(n, p.kind, p.default) for n, p in cap_generate.parameters.items()] == [
+        ("self", pos_or_kw, required),
+        ("image", pos_or_kw, required),
+        ("task_prompt", pos_or_kw, required),
+        ("stop_checker", pos_or_kw, None),
     ]
 
     hints = typing.get_type_hints(provider_module.resolve_providers)
