@@ -167,10 +167,12 @@ manifests written for earlier releases keep working unchanged.
 
 - `inference.resampling` (optional, default `lanczos`) accepts the same names
   as `resampling_filter`: `nearest`, `bilinear`, `bicubic`, `lanczos`, `box`,
-  `hamming`. Surrounding whitespace and letter case are normalized. A missing
-  key keeps the default; any other value (including non-strings) is not
-  silently mapped to `lanczos` — it is reported through `unsupported_reason`
-  and the model is treated as unsupported. Existing manifests are unaffected.
+  `hamming`. Surrounding whitespace and letter case are normalized for the
+  check, but the configured string is kept as written (so valid values, even
+  with case or whitespace, behave exactly as before). A missing key keeps the
+  default; any other value (including non-strings) is not silently mapped to
+  `lanczos` — it is reported through `unsupported_reason` and the model is
+  treated as unsupported. Existing manifests are unaffected.
 
 ## Public API contract
 

@@ -227,12 +227,14 @@ def test_resampling_values_validated_against_the_shared_enumeration():
         cfg = build_inference_config({"inference": {"resampling": name}})
         assert cfg.resampling == name
         assert cfg.unsupported_reason is None
-    # 大文字・前後空白は正規化して受け付け、正規化後の値を保持する。
-    for raw, normalized in ((" BiCuBiC ", "bicubic"), ("\tHAMMING\n", "hamming"),
-                            (" Box ", "box")):
+    # 大文字・前後空白は正規化して検証するが、保持する値は従来どおり設定の生の
+    # 文字列のまま（有効値の挙動を変えない）。実効フィルタは同じものになる。
+    for raw, filter_name in ((" BiCuBiC ", "BICUBIC"), ("\tHAMMING\n", "HAMMING"),
+                             (" Box ", "BOX")):
         cfg = build_inference_config({"inference": {"resampling": raw}})
-        assert cfg.resampling == normalized, raw
+        assert cfg.resampling == raw, raw
         assert cfg.unsupported_reason is None
+        assert resampling_filter(cfg.resampling).name == filter_name
     # キー省略は従来どおり lanczos で非対応なし。
     cfg = build_inference_config({"inference": {}})
     assert cfg.resampling == "lanczos"
@@ -460,3 +462,88 @@ def test_unknown_resampling_reaches_build_tagger_as_unsupported(tmp_path):
     assert built.tagger.unsupported_reason == "inference.resampling が未知の値です"
     assert built.reason == "inference.resampling が未知の値です"
     assert built.tagger.inference_config.resampling == "lanczos"
+
+
+# --- 現行 noaione 版 config の挙動不変（補足ゲート） -------------------------------
+
+
+def test_existing_manifest_and_defaults_are_pinned_without_a_cap_key():
+    """現行 v1.0 ONNX の manifest 相当・InferenceConfig 既定値が不変であることを固定する。"""
+    from tagger_engine.core import InferenceConfig
+    from tagger_engine.registry import _MODEL_DISPLAY_ORDER
+
+    # 既定値（新フィールド max_batch だけが空タプルで追加）。
+    default = InferenceConfig()
+    assert (
+        default.input_size, default.layout, default.channel_order,
+        default.rescale_to_unit, default.pad_color_rgb,
+        default.normalize_mean, default.normalize_std, default.extra_inputs,
+        default.output_name_hint, default.output_activation,
+        default.tags_csv_format, default.resampling,
+        default.alpha_background_rgb, default.unsupported_reason,
+        default.max_batch,
+    ) == (
+        448, "nchw", "rgb", True, (0, 0, 0),
+        (0.485, 0.456, 0.406), (0.229, 0.224, 0.225), (),
+        None, "sigmoid", "pixai6col", "lanczos", (255, 255, 255), None, (),
+    )
+
+    # 現行の既定モデル PixAI Tagger v1.0 (ONNX) の manifest 相当（キー追加なし）。
+    manifest = {
+        "model_id": "pixai-tagger-v1.0", "model_type": "tagger",
+        "inference": {
+            "input_size": 1008, "layout": "nchw", "channel_order": "rgb",
+            "rescale_to_unit": True, "pad_color_rgb": [0, 0, 0],
+            "resampling": "bilinear", "alpha_background_rgb": [255, 255, 255],
+            "normalize_mean": [0.5, 0.5, 0.5], "normalize_std": [0.5, 0.5, 0.5],
+            "extra_inputs": [], "output_name": "probs", "output_activation": "none",
+        },
+        "tags_csv": {"format": "pixai_v1_config", "file_name": "config.json",
+                     "default_category": "general"},
+    }
+    cfg = build_inference_config(manifest)
+    assert cfg.unsupported_reason is None
+    assert cfg.max_batch == ()
+    assert (cfg.input_size, cfg.layout, cfg.channel_order, cfg.resampling,
+            cfg.output_name_hint, cfg.output_activation, cfg.tags_csv_format) == (
+        1008, "nchw", "rgb", "bilinear", "probs", "none", "pixai_v1_config")
+    # resampling キーが無い既存 manifest は従来どおり lanczos で非対応なし。
+    no_resampling = build_inference_config({"inference": {"input_size": 448}})
+    assert no_resampling.resampling == "lanczos"
+    assert no_resampling.unsupported_reason is None
+    assert no_resampling.max_batch == ()
+
+    # 列挙・既定選択の表示順（先頭 = pixai-tagger-v1.0）を固定する。
+    assert _MODEL_DISPLAY_ORDER == (
+        "pixai-tagger-v1.0", "pixai-tagger-v0.9", "wd_eva02_large_v3",
+        "oppaioracle_v1_1", "camie_tagger_v2", "cl_tagger_1_02",
+        "cl_tagger_v2_01a", "wd14_convnextv2", "wd_eva02_2026_canary",
+        "florence2_base_ft",
+    )
+
+
+def test_explicit_batch_clamping_only_applies_to_models_with_a_cap():
+    """上限キーが無い config では auto/明示とも従来どおり（64 切り下げも従来どおり）。"""
+    # 上限なし: 明示 100 は従来の 64 上限だけが効く（新しい切り下げは起きない）。
+    assert resolve_batch_workers(provider_class="gpu", input_size=1008, batch_setting=100,
+                                 workers_setting=0, logical_cores=16,
+                                 max_batch=None) == (64, 4)
+    assert resolve_batch_workers(provider_class="gpu", input_size=1008, batch_setting=100,
+                                 workers_setting=0, logical_cores=16,
+                                 max_batch=2) == (2, 4)
+    assert resolve_batch_workers(provider_class="cpu", input_size=448, batch_setting=100,
+                                 workers_setting=0, logical_cores=16,
+                                 max_batch=None) == (64, 2)
+
+    # パイプライン: 上限キー無し（max_batch 空タプル）では明示 16/100 がそのまま。
+    for requested, expected in ((16, 16), (100, 64)):
+        tagger = _FakePipelineTagger(provider="CUDAExecutionProvider", input_size=1008,
+                                     max_batch=())
+        collected = collect_tag_results(tagger, [], batch_setting=requested,
+                                        workers_setting=1)
+        assert collected.effective_batch == expected
+    # 上限キーあり（gpu=2）のときだけ明示 100 が 2 へ切り下げられる。
+    capped = _FakePipelineTagger(provider="CUDAExecutionProvider", input_size=1008,
+                                 max_batch=(("gpu", 2),))
+    assert collect_tag_results(capped, [], batch_setting=100,
+                               workers_setting=1).effective_batch == 2

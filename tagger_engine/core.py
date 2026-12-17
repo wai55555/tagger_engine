@@ -1617,7 +1617,8 @@ def build_inference_config(model_config: dict[str, Any]) -> InferenceConfig:
 
     - ``resampling`` は ``resampling_filter`` の表と同じ許容集合
       （nearest / bilinear / bicubic / lanczos / box / hamming、大小文字と前後空白は
-      正規化）だけを受け付ける。未知の値は黙って lanczos に倒さず理由を残す。
+      正規化して検証）だけを受け付ける。有効値は設定の生の文字列のまま保持する。
+      未知の値は黙って lanczos に倒さず理由を残す。
     - ``max_batch`` は正の整数（全 provider 分類に適用）または
       ``{"gpu": n, "cpu": n}`` の対応表（指定した分類だけ上限）。値は
       ``InferenceConfig.max_batch`` へ正規化タプルで入る。キー省略時は上限なし
@@ -1694,7 +1695,9 @@ def build_inference_config(model_config: dict[str, Any]) -> InferenceConfig:
 
     raw_resampling = inference.get("resampling", defaults.resampling)
     if isinstance(raw_resampling, str) and raw_resampling.strip().lower() in _RESAMPLING_NAMES:
-        resampling = raw_resampling.strip().lower()
+        # 検証は正規化した名前で行うが、保持する値は設定の生の文字列のまま
+        # （大文字・前後空白付きの有効値でも、従来どおり値と挙動は変わらない）。
+        resampling = raw_resampling
     else:
         resampling = defaults.resampling
         reasons.append("inference.resampling が未知の値です")
