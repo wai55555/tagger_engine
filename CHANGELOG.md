@@ -31,6 +31,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   statement that adding a model is non-breaking with immutable published model
   IDs, and the note that CI has a synthetic ONNX fixture gate but no real-model
   golden gate.
+- Florence-2 captioner support in the library: `build_captioner` /
+  `CaptionerBuildResult` / `CaptionerConfig` / `build_captioner_config` /
+  `Florence2Captioner` (with `generate`), moving the captioner implementation
+  from the application's `caption_core.py`. Provider is CPU only
+  (`CPUExecutionProvider`); the four ONNX files and tokenizer are resolved from
+  the manifest `network.files` (multiple ONNX roles with the existing
+  fixed-layout fallback), config validation and the KV-cache decoder contract
+  are preserved, and image loops / file writes / stop UI stay in the caller.
+  Existing tagger models, defaults, display order and the `build_tagger`
+  contract are unchanged (`build_tagger` still rejects a captioner entry as
+  `unsupported`).
+- Optional `captioner` extra (`tokenizers==0.23.1`); base dependencies are
+  unchanged and importing the package loads neither `tokenizers` nor ONNX
+  Runtime. Synthetic four-ONNX + minimal-tokenizer fixture tests cover captioner
+  construction and generation (no real-model golden gate in CI);
+  library-responsibility captioner tests from the application are migrated.
+- README: bilingual captioner section and provider table row (CPU supported;
+  CUDA reference measurement about 1.6× slower, about 1.7 GB more VRAM,
+  different caption text, many Memcpy warnings; DirectML unverified), and the
+  Usage example no longer describes a captioner config as an unusable tagger.
+- Florence-2 captioner をライブラリへ受け入れ: `build_captioner` /
+  `CaptionerBuildResult` / `CaptionerConfig` / `build_captioner_config` /
+  `Florence2Captioner`（`generate`）を追加し、アプリ側 `caption_core.py` の
+  captioner 実装を移した。provider は CPU のみ（`CPUExecutionProvider`）で、
+  4 つの ONNX と tokenizer は manifest の `network.files` から解決（複数 ONNX
+  の役割解決と従来固定配置へのフォールバック）、設定検証と KV-cache デコード
+  契約は維持し、画像列の反復・ファイル書き込み・停止 UI は利用側に残す。既存
+  tagger モデルの挙動・既定・表示順と `build_tagger` の契約は不変（captioner
+  エントリは従来どおり `unsupported`）。
+- `captioner` optional extra（`tokenizers==0.23.1`）を追加。本体依存は増やさず、
+  パッケージ import 時に `tokenizers` も ONNX Runtime も読み込まない。合成
+  4 ONNX＋極小 tokenizer の fixture テストで captioner の構築・実行経路を検証し
+  （CI に実モデル golden ゲートは無し）、アプリ側のライブラリ責務分 caption
+  テストを移行した。
+- README に英日併記の captioner 節と provider 対応表の行（CPU 対応、CUDA 実測
+  参考: 約 1.6 倍遅い / VRAM 約 1.7 GB 増 / caption 内容が CPU と異なる /
+  Memcpy 警告多数、DirectML 未検証）を追加し、Usage 例の captioner 表記不整合を
+  修正した。
 
 ### Changed
 
