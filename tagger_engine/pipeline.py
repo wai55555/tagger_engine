@@ -22,6 +22,7 @@ from .budget import MemoryBudget, budget_capable, resolve_budget_bytes
 from .core import (
     PreparedItem,
     TagResult,
+    _max_batch_for_provider,
     _normalize_onnx_threads,
     _tensor_bytes_estimate,
     log_dbg,
@@ -380,6 +381,10 @@ class _TaggingPipeline:
 
         provider_class = classify_provider(str(getattr(tagger, "effective_provider", "") or ""))
         self.provider_class = provider_class
+        # モデルが宣言した batch 上限（inference.max_batch の正規化タプルから
+        # 現在の provider 分類ぶんを引く。宣言が無ければ None で従来どおり）。
+        self.model_max_batch = _max_batch_for_provider(
+            getattr(cfg, "max_batch", ()), provider_class)
         onnx_threads = _normalize_onnx_threads(onnx_threads_setting)
         self.onnx_threads_setting = onnx_threads
         # 入力順の先頭閉塞を計測するか（ストリーミング版は False）。
@@ -395,6 +400,7 @@ class _TaggingPipeline:
                 batch_setting=batch_setting,
                 workers_setting=workers_setting,
                 onnx_threads=onnx_threads,
+                max_batch=self.model_max_batch,
             )
         self.base_batch = self.fixed_dim if self.fixed_dim else resolved_batch
         self.workers = resolved_workers

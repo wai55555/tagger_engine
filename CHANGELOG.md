@@ -6,6 +6,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Per-model batch upper bound: `model_config.json` may declare
+  `inference.max_batch` as a positive integer (all provider classes) or an
+  object mapping the provider classes `gpu` / `cpu` to positive integers. It is
+  carried as `InferenceConfig.max_batch` (normalized tuple) and accepted by
+  `resolve_batch_workers(..., max_batch=None)`; configs without the key behave
+  exactly as before. The README documents a declaration example whose limits
+  are batch 2 for the GPU class (measured on CUDA) and batch 1 for CPU.
+- Validation of `inference.resampling`: the allowed names are exactly the
+  `resampling_filter` table (`nearest` / `bilinear` / `bicubic` / `lanczos` /
+  `box` / `hamming`, with case and surrounding whitespace normalized). An
+  unknown value (or non-string) is reported through `unsupported_reason`
+  instead of silently falling back to `lanczos`; existing configs stay
+  supported.
+- README: a model × provider verification table (DirectML and small-VRAM
+  behaviour unverified; CPU fallback speed and RSS guidance), the compatibility
+  statement that adding a model is non-breaking with immutable published model
+  IDs, and the note that CI has a synthetic ONNX fixture gate but no real-model
+  golden gate.
+
+### Changed
+
+- When a model declares `inference.max_batch`, both the automatic batch value
+  and an explicit `batch_setting` are clamped to that cap (a request above the
+  cap uses the cap instead of being rejected); `effective_batch`,
+  `stats["batch_hist"]` and `stats["final_cap"]` reflect the clamped value.
+  Existing models without the key and fixed-ONNX-batch models are unchanged.
+
 ## [0.3.0] - 2026-12-15
 
 ### Added
