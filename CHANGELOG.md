@@ -13,14 +13,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   object mapping the provider classes `gpu` / `cpu` to positive integers. It is
   carried as `InferenceConfig.max_batch` (normalized tuple) and accepted by
   `resolve_batch_workers(..., max_batch=None)`; configs without the key behave
-  exactly as before. The README documents a declaration example whose limits
-  are batch 2 for the GPU class (measured on CUDA) and batch 1 for CPU.
+  exactly as before. Omitting the key means no cap; an explicit `null` is
+  invalid (`unsupported_reason`), an empty object `{}` is accepted as no cap,
+  and a one-class map caps only that class. The README documents a declaration
+  example whose limits are batch 2 for the GPU class (measured on CUDA, not a
+  DirectML-verified limit) and batch 1 for CPU.
 - Validation of `inference.resampling`: the allowed names are exactly the
   `resampling_filter` table (`nearest` / `bilinear` / `bicubic` / `lanczos` /
   `box` / `hamming`; case and surrounding whitespace are normalized for the
-  check, and valid values are still stored as written). An unknown value (or
-  non-string) is reported through `unsupported_reason` instead of silently
-  falling back to `lanczos`; existing configs stay supported.
+  check, and valid values are still stored as written). An unknown value,
+  `null`, an empty string or a non-string is reported through
+  `unsupported_reason` instead of silently falling back to `lanczos` (see
+  Breaking). Configs using one of the six allowed names, or omitting the key,
+  are unaffected.
 - README: a model × provider verification table (DirectML and small-VRAM
   behaviour unverified; CPU fallback speed and RSS guidance), the compatibility
   statement that adding a model is non-breaking with immutable published model
@@ -31,9 +36,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - When a model declares `inference.max_batch`, both the automatic batch value
   and an explicit `batch_setting` are clamped to that cap (a request above the
-  cap uses the cap instead of being rejected); `effective_batch`,
-  `stats["batch_hist"]` and `stats["final_cap"]` reflect the clamped value.
-  Existing models without the key and fixed-ONNX-batch models are unchanged.
+  cap uses the cap instead of being rejected); `effective_batch` and
+  `stats["final_cap"]` reflect the value after the declared cap (it can drop
+  further when an inference failure halves the cap) and `stats["batch_hist"]`
+  records the batch sizes actually inferred. Existing models without the key
+  and fixed-ONNX-batch models are unchanged.
+
+### Breaking
+
+- `inference.resampling`: a manifest value outside the allowed enumeration
+  (`nearest` / `bilinear` / `bicubic` / `lanczos` / `box` / `hamming`) —
+  including an unknown name, `null`, an empty string or a non-string — was
+  previously accepted and silently treated as `lanczos`; the model is now
+  reported as unsupported through `unsupported_reason`
+  (`inference.resampling が未知の値です`). Existing manifests without the key
+  and manifests using one of the allowed names (any letter case or surrounding
+  whitespace) are unchanged. To migrate, set `inference.resampling` to one of
+  the six allowed names, or remove the key to keep the `lanczos` default.
 
 ## [0.3.0] - 2026-12-15
 

@@ -1622,7 +1622,8 @@ def build_inference_config(model_config: dict[str, Any]) -> InferenceConfig:
     - ``max_batch`` は正の整数（全 provider 分類に適用）または
       ``{"gpu": n, "cpu": n}`` の対応表（指定した分類だけ上限）。値は
       ``InferenceConfig.max_batch`` へ正規化タプルで入る。キー省略時は上限なし
-      （既存 config は従来挙動のまま）。
+      （既存 config は従来挙動のまま）。空の対応表 ``{}`` も上限なしとして受理する。
+      キーが存在して値が null の場合は不正として理由を残す（省略とは区別する）。
     """
     inference = config_mapping(model_config, "inference")
     tags_csv = config_mapping(model_config, "tags_csv")
@@ -1702,11 +1703,12 @@ def build_inference_config(model_config: dict[str, Any]) -> InferenceConfig:
         resampling = defaults.resampling
         reasons.append("inference.resampling が未知の値です")
 
-    raw_max_batch = inference.get("max_batch")
-    if raw_max_batch is None:
+    if "max_batch" not in inference:
+        # キー省略 = 上限なし（既存 config の挙動）。
         max_batch: tuple[tuple[str, int], ...] = ()
     else:
-        parsed_max_batch = _validated_max_batch(raw_max_batch)
+        # キーが存在する場合は値も検証する（明示的な null は不正。省略と区別する）。
+        parsed_max_batch = _validated_max_batch(inference.get("max_batch"))
         if parsed_max_batch is None:
             max_batch = ()
             reasons.append(
@@ -1751,6 +1753,7 @@ def _validated_max_batch(raw: Any) -> tuple[tuple[str, int], ...] | None:
     - 正の整数（bool を除く）: すべての provider 分類へ同じ上限を適用。
     - Mapping: キーは ``"gpu"`` / ``"cpu"`` のみ、値は正の整数。指定した分類だけ上限。
     - 空の Mapping は「上限なし」（空タプル）。
+    - None を含むその他の型は不正（None を返す。理由は呼び出し側が残す）。
     """
     def _cap(value: Any) -> int | None:
         if isinstance(value, bool) or not isinstance(value, int) or value <= 0:

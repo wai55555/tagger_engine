@@ -140,22 +140,36 @@ there is internal and may change without notice.
 
 Each model directory carries a `model_config.json`; `build_inference_config`
 reads its `inference` / `tags_csv` blocks. Omitted keys keep their defaults, so
-manifests written for earlier releases keep working unchanged.
+manifests that use only documented values keep working unchanged; the
+resampling validation below is a breaking change for a manifest that relied on
+an unrecognised value being silently accepted.
 
 - `inference.max_batch` (optional) declares the model's batch upper bound:
   - a positive integer applies to every provider class;
   - an object maps provider classes to positive integers: `"gpu"` (the GPU
-    execution providers, CUDA / DirectML) and `"cpu"`
-    (`CPUExecutionProvider`). Unknown keys and non-positive or non-integer
-    values (booleans included) make the value invalid (`unsupported_reason`).
+    execution providers: CUDA, DirectML and TensorRT) and `"cpu"`
+    (`CPUExecutionProvider`). Per-EP keys are not supported: one cap covers
+    the whole `gpu` class.
+  - Omitting the key means no cap. The key's presence is what is validated: an
+    explicit `null`, unknown keys, and non-positive or non-integer values
+    (booleans included) are invalid and reported through `unsupported_reason`.
+    An empty object `{}` is accepted and means no cap; a map that lists only
+    one class (for example `{"gpu": 2}`) caps only that class — the other class
+    has no declared cap.
 
   The declared cap applies to the automatic batch value **and** to an explicit
   `batch_setting`: a request above the cap is clamped down to the cap (not
   rejected). Workers are not affected. A model whose ONNX graph declares a
-  fixed batch dimension keeps that dimension, as before. Models without the
-  key are unchanged (no cap). Declaration example — the measured limits for
-  the Mexes PixAI Tagger v1.0 FP16 export (`gpu` = 2, measured on CUDA with a
-  12 GB card where batch 4 exhausted VRAM; `cpu` = 1):
+  fixed batch dimension keeps that dimension even when it exceeds the declared
+  cap (the fixed dimension takes precedence without a warning, as before).
+  Models without the key are unchanged (no cap). The cap is applied by the
+  pipeline entry points (`run_tagging`, `collect_tag_results`,
+  `iter_tag_results`); direct low-level calls (`infer_prepared`,
+  `infer_prepared_scores`, `infer_batch`) run the batch the caller passes and
+  are not clamped. Declaration example — the measured limits for the Mexes
+  PixAI Tagger v1.0 FP16 export (`gpu` = 2, measured on CUDA with a 12 GB card
+  where batch 4 exhausted VRAM; this is **not** a DirectML-verified limit —
+  DirectML is unverified; `cpu` = 1):
 
   ```json
   {
@@ -170,9 +184,13 @@ manifests written for earlier releases keep working unchanged.
   `hamming`. Surrounding whitespace and letter case are normalized for the
   check, but the configured string is kept as written (so valid values, even
   with case or whitespace, behave exactly as before). A missing key keeps the
-  default; any other value (including non-strings) is not silently mapped to
-  `lanczos` — it is reported through `unsupported_reason` and the model is
-  treated as unsupported. Existing manifests are unaffected.
+  default. Any other value — an unknown name, `null`, an empty string or a
+  non-string — is no longer silently mapped to `lanczos`: it is reported
+  through `unsupported_reason` and the model is treated as unsupported. This is
+  a breaking change for a manifest that relied on that silent fallback; no
+  such manifest is known in the bundled model set. To migrate, set
+  `inference.resampling` to one of the six allowed names or remove the key.
+  Valid values and manifests without the key are unaffected.
 
 ## Public API contract
 
@@ -372,10 +390,15 @@ CHANGELOG entry.
   [Model configuration](#model-configuration-model_configjson)), the automatic
   batch value and an explicit `batch_setting` are both clamped to the cap for
   the effective provider class (`gpu` / `cpu`); a request above the cap is
-  clamped, not rejected. `effective_batch`, the batch sizes actually inferred
-  (`stats["batch_hist"]`) and `stats["final_cap"]` report the clamped value.
-  Configs without the key keep the previous behaviour, and a fixed ONNX batch
-  dimension (`input_batch_dim`) still takes precedence over both.
+  clamped, not rejected. `effective_batch` and `stats["final_cap"]` report the
+  value after the declared cap (`final_cap` can be lowered further when an
+  inference failure halves the batch cap, as before), and `stats["batch_hist"]`
+  records the batch sizes actually inferred. Configs without the key keep the
+  previous behaviour. A fixed ONNX batch dimension (`input_batch_dim`) still
+  takes precedence over the automatic and explicit choice, even when it
+  exceeds a declared cap. The cap is applied by the pipeline entry points
+  only; direct low-level calls (`infer_prepared`, `infer_prepared_scores`,
+  `infer_batch`) are not clamped.
 - Hook exceptions are not uniform — the contract depends on the hook and, for
   a few hooks, on which path and which phase is running:
   - `write_fn`: an ordinary exception (or an unknown return kind) becomes that
@@ -603,8 +626,8 @@ guarantees for other hardware.
 
 | Model | CPU | CUDA | DirectML |
 |---|---|---|---|
-| PixAI Tagger v1.0 ONNX (official, fp32, bilinear) | not measured | measured, batch 1: pipeline ≈ 4.4 img/s, VRAM increase ≈ 2.2 GB | **not verified** |
-| PixAI Tagger v1.0 (Mexes FP16, bicubic) | measured, batch 1: ≈ 0.05 img/s (≈ 17–19 s/image), peak RSS ≈ 6.7–8.5 GB | measured, batch 1: pipeline ≈ 4.7 img/s (raw ≈ 5.0), VRAM increase ≈ 6.3 GB; batch 2: ≈ +10.4 GB with no slowdown; **batch 4 exhausted 12 GB VRAM** | **not verified** |
+| PixAI Tagger v1.0 ONNX (community conversion by nocturna, not an official pixai-labs release; fp16 weights, fixed batch 1, float32 input/output, manifest bilinear) | not measured | measured, batch 1: pipeline ≈ 4.4 img/s, VRAM increase ≈ 2.2 GB | **not verified** |
+| PixAI Tagger v1.0 (Mexes FP16 community export, bicubic) | measured, batch 1: ≈ 0.05 img/s (≈ 17–19 s/image), peak RSS ≈ 6.7–8.5 GB | measured, batch 1: pipeline ≈ 4.7 img/s (raw ≈ 5.0), VRAM increase ≈ 6.3 GB; batch 2: ≈ +10.4 GB with no slowdown; **batch 4 exhausted 12 GB VRAM** | **not verified** |
 | other models (wd-14, wd-eva02, camie, cl_tagger, OppaiOracle, …) | not verified | not verified | **not verified** |
 
 - DirectML is **unverified for every model** here, and small-VRAM behaviour is
@@ -630,8 +653,10 @@ guarantees for other hardware.
 - Breaking changes: removing or renaming a layer A name; changing the meaning
   or default of an argument; changing a return value or the `kind` / status
   vocabulary; weakening the error, threading or cancellation contracts;
-  incompatibly changing the model layout or the manifest format; raising the
-  Python floor (currently `>=3.10`); changing the pinned ONNX Runtime version.
+  incompatibly changing the model layout or the manifest format (including
+  tightening manifest validation so a value that was previously accepted
+  silently becomes `unsupported_reason`); raising the Python floor (currently
+  `>=3.10`); changing the pinned ONNX Runtime version.
 - Changing the semantics of preprocessing (resize, padding, normalisation,
   channel order, extra inputs) bumps `PREPROCESS_VERSION` and is treated as a
   breaking change even though no signature changes: a minor bump while the
@@ -639,8 +664,11 @@ guarantees for other hardware.
 - The CHANGELOG separates Added / Changed / Breaking / Fixed per release, and
   every breaking entry states how to migrate.
 - Adding a model (a new model directory/manifest with a new `model_id`) is a
-  non-breaking addition: existing model IDs, the default model selection,
-  display order and behaviour are unchanged.
+  non-breaking addition: existing model IDs, the default model selection
+  (`pixai-tagger-v1.0`) and behaviour are unchanged. Display order is stable
+  for the listed model IDs; models not in the display-order list sort after
+  the listed ones alphabetically by `model_id`, so the relative order among
+  unlisted models can change when another one is added.
 - Model IDs are published identifiers: once a model ID has been released it is
   never renamed or reused for different weights or preprocessing; a new variant
   gets a new ID.
@@ -669,10 +697,14 @@ python -c "import tagger_engine; print(tagger_engine.__version__)"
 Real-model golden outputs cannot run in CI because the model assets are not
 in this repository: there is **no real-model golden gate** in CI. Instead
 `tests/test_model_batch_limits.py` builds a tiny synthetic ONNX model (pure
-Python protobuf bytes, CPU ONNX Runtime) and freezes model enumeration and
-display order (default selection), preprocessing outputs (golden scores for
-representative preprocessing configs) and the automatic batch/worker defaults.
-Real-model behaviour is verified outside CI with the actual model assets.
+Python protobuf bytes, CPU ONNX Runtime; a spatially sensitive Conv so layout,
+channel-order, padding and resize regressions change the scores) and freezes
+model enumeration and display order (default selection), the fixture's
+preprocessing outputs (golden scores for a bilinear config, a config with the
+resampling key omitted and a normalised `" Box "` config) and the automatic
+batch/worker defaults. It covers the fixture configurations only, not every
+real model configuration, and is not a substitute for real-model verification,
+which is done outside CI with the actual assets.
 
 ## Engine bench (S0 measurement infrastructure)
 
