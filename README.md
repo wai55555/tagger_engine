@@ -136,6 +136,42 @@ The guaranteed surface, the compatibility policy and the behaviour contracts
 are declared in [Public API contract](#public-api-contract). Anything not listed
 there is internal and may change without notice.
 
+## Model configuration (`model_config.json`)
+
+Each model directory carries a `model_config.json`; `build_inference_config`
+reads its `inference` / `tags_csv` blocks. Omitted keys keep their defaults, so
+manifests written for earlier releases keep working unchanged.
+
+- `inference.max_batch` (optional) declares the model's batch upper bound:
+  - a positive integer applies to every provider class;
+  - an object maps provider classes to positive integers: `"gpu"` (the GPU
+    execution providers, CUDA / DirectML) and `"cpu"`
+    (`CPUExecutionProvider`). Unknown keys and non-positive or non-integer
+    values (booleans included) make the value invalid (`unsupported_reason`).
+
+  The declared cap applies to the automatic batch value **and** to an explicit
+  `batch_setting`: a request above the cap is clamped down to the cap (not
+  rejected). Workers are not affected. A model whose ONNX graph declares a
+  fixed batch dimension keeps that dimension, as before. Models without the
+  key are unchanged (no cap). Declaration example — the measured limits for
+  the Mexes PixAI Tagger v1.0 FP16 export (`gpu` = 2, measured on CUDA with a
+  12 GB card where batch 4 exhausted VRAM; `cpu` = 1):
+
+  ```json
+  {
+    "inference": {
+      "max_batch": {"gpu": 2, "cpu": 1}
+    }
+  }
+  ```
+
+- `inference.resampling` (optional, default `lanczos`) accepts the same names
+  as `resampling_filter`: `nearest`, `bilinear`, `bicubic`, `lanczos`, `box`,
+  `hamming`. Surrounding whitespace and letter case are normalized. A missing
+  key keeps the default; any other value (including non-strings) is not
+  silently mapped to `lanczos` — it is reported through `unsupported_reason`
+  and the model is treated as unsupported. Existing manifests are unaffected.
+
 ## Public API contract
 
 This section is the contract. It is enforced by
@@ -256,7 +292,10 @@ may alter these names, their argument meanings/defaults, or their return values.
 - Thresholds and automatic values: `seed_thresholds_limits`,
   `thresholds_limits_for_tagger`, `model_default_threshold`,
   `model_default_limit`, `resolve_batch_workers`, `auto_batch_value`,
-  `auto_workers_value`.
+  `auto_workers_value`. `resolve_batch_workers(..., max_batch=None)` accepts an
+  optional model-declared batch upper bound: a positive integer caps the
+  returned batch (both the automatic value and an explicit `batch_setting` are
+  clamped to it, never rejected); omitting it keeps the previous results.
 - Version and effective values: `__version__`, `engine_version()`,
   `ort_version()`, `preprocess_version()`, `PREPROCESS_VERSION`,
   `tagger_identity()`. `tagger_identity()` returns a flat dict whose keys are
@@ -327,6 +366,14 @@ CHANGELOG entry.
   dimension (that dimension is used), `stats["final_cap"]` is set to 0 only when
   a stats dict was passed, and every eligible item is reported as `error` with
   `reason` **empty** (the unsupported reason is not copied into the item).
+- Effective batch size: when the model declares `inference.max_batch` (see
+  [Model configuration](#model-configuration-model_configjson)), the automatic
+  batch value and an explicit `batch_setting` are both clamped to the cap for
+  the effective provider class (`gpu` / `cpu`); a request above the cap is
+  clamped, not rejected. `effective_batch`, the batch sizes actually inferred
+  (`stats["batch_hist"]`) and `stats["final_cap"]` report the clamped value.
+  Configs without the key keep the previous behaviour, and a fixed ONNX batch
+  dimension (`input_batch_dim`) still takes precedence over both.
 - Hook exceptions are not uniform — the contract depends on the hook and, for
   a few hooks, on which path and which phase is running:
   - `write_fn`: an ordinary exception (or an unknown return kind) becomes that
@@ -544,6 +591,33 @@ CHANGELOG entry.
   high-performance adapter is best effort: whether a discrete GPU is actually
   chosen on a machine with both an iGPU and a dGPU has not been verified.
 
+#### Model × provider verification status
+
+Verification is per model × execution provider. "measured" means a recorded
+run in the environment below; "not verified" means no result is claimed.
+Figures are a single-environment sample (10 images at 1008 px, WSL2, RTX 4070
+12 GB, ONNX Runtime 1.23, 20 logical CPUs) and are guidance only, not
+guarantees for other hardware.
+
+| Model | CPU | CUDA | DirectML |
+|---|---|---|---|
+| PixAI Tagger v1.0 ONNX (official, fp32, bilinear) | not measured | measured, batch 1: pipeline ≈ 4.4 img/s, VRAM increase ≈ 2.2 GB | **not verified** |
+| PixAI Tagger v1.0 (Mexes FP16, bicubic) | measured, batch 1: ≈ 0.05 img/s (≈ 17–19 s/image), peak RSS ≈ 6.7–8.5 GB | measured, batch 1: pipeline ≈ 4.7 img/s (raw ≈ 5.0), VRAM increase ≈ 6.3 GB; batch 2: ≈ +10.4 GB with no slowdown; **batch 4 exhausted 12 GB VRAM** | **not verified** |
+| other models (wd-14, wd-eva02, camie, cl_tagger, OppaiOracle, …) | not verified | not verified | **not verified** |
+
+- DirectML is **unverified for every model** here, and small-VRAM behaviour is
+  only known for the CUDA sample above. Do not assume a model fits a 4–8 GB
+  card: the fp16 export above needs about 6.3 GB at batch 1 and 10.4 GB at
+  batch 2 on CUDA (which is why its example declaration caps `gpu` at 2).
+- CPU fallback guidance (for example when a GPU request falls back to CPU): the
+  CPU figures apply. For the Mexes FP16 export at 1008 px that is about
+  0.05 img/s (17–19 s per image) at batch 1 with a peak RSS of roughly
+  6.7–8.5 GB on 20 logical CPUs (batch 4 ≈ 17 GB, batch 8 ≈ 30 GB — OOM risk on
+  a 32 GB machine), so declare `cpu` = 1. `build_tagger` does not fail because
+  of `device` (the fallback contract above is unchanged): a failed GPU session
+  falls back to CPU and records `last_runtime_fallback_reason()`; a declared
+  `cpu` cap still applies after the fallback.
+
 ### Versioning and compatibility policy
 
 - First release `0.1.0`, tag `v0.1.0`. Consumers pin the tag plus the commit
@@ -562,6 +636,12 @@ CHANGELOG entry.
   major version is 0, and a `Breaking` entry in the CHANGELOG.
 - The CHANGELOG separates Added / Changed / Breaking / Fixed per release, and
   every breaking entry states how to migrate.
+- Adding a model (a new model directory/manifest with a new `model_id`) is a
+  non-breaking addition: existing model IDs, the default model selection,
+  display order and behaviour are unchanged.
+- Model IDs are published identifiers: once a model ID has been released it is
+  never renamed or reused for different weights or preprocessing; a new variant
+  gets a new ID.
 
 ## Development
 
@@ -581,6 +661,16 @@ does):
 ```bash
 python -c "import tagger_engine; print(tagger_engine.__version__)"
 ```
+
+### Synthetic ONNX fixture gate
+
+Real-model golden outputs cannot run in CI because the model assets are not
+in this repository: there is **no real-model golden gate** in CI. Instead
+`tests/test_model_batch_limits.py` builds a tiny synthetic ONNX model (pure
+Python protobuf bytes, CPU ONNX Runtime) and freezes model enumeration and
+display order (default selection), preprocessing outputs (golden scores for
+representative preprocessing configs) and the automatic batch/worker defaults.
+Real-model behaviour is verified outside CI with the actual model assets.
 
 ## Engine bench (S0 measurement infrastructure)
 
