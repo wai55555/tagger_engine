@@ -155,6 +155,8 @@ NON_API_TOKENS = {
         "_postprocess_scores", "onnx_threads",
         # error 文字列の理由（cancelled）と、README の説明で使う型名。
         "stopped", "bytes", "str", "stopped_at",
+        # resolve_batch_workers の任意引数と batch_setting の語（引数名）。
+        "max_batch", "batch_setting",
     }),
     "layer_b": frozenset({"base_dir", "models_root"}),
     "not_guaranteed": frozenset({"__all__"}),

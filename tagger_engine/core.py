@@ -513,21 +513,22 @@ def _normalize_np_chw(x: NDArray[np.float32], mean, std) -> NDArray[np.float32]:
     return x
 
 
+# 許容する resampling 名（公開 resampling_filter の表と同一）。
+# build_inference_config の検証もこの表を使い、名前の二重管理を避ける。
+_RESAMPLING_NAMES: tuple[str, ...] = (
+    "nearest", "bilinear", "bicubic", "lanczos", "box", "hamming",
+)
+
+
 def resampling_filter(name: str, default: str = "lanczos") -> Image.Resampling:
     """設定値のリサンプリング方式名を PIL のフィルタへ変換する。
 
     未知の名前は `default` に倒す（従来どおり黙って LANCZOS / BILINEAR で動く）。
     タガーの `inference.resampling` と Florence の preprocessor_config.json の
     `resample` が同じ表を使うように、変換をここへ一本化する。
+    名前は ``str(name).strip().lower()`` で正規化する（大文字・前後空白を許す）。
     """
-    filters = {
-        "nearest": Image.Resampling.NEAREST,
-        "bilinear": Image.Resampling.BILINEAR,
-        "bicubic": Image.Resampling.BICUBIC,
-        "lanczos": Image.Resampling.LANCZOS,
-        "box": Image.Resampling.BOX,
-        "hamming": Image.Resampling.HAMMING,
-    }
+    filters = {key: getattr(Image.Resampling, key.upper()) for key in _RESAMPLING_NAMES}
     key = str(name).strip().lower()
     if key in filters:
         return filters[key]
@@ -597,6 +598,10 @@ class InferenceConfig:
     # 設定構築時に検出した非対応理由（None は対応）。理由がある設定値は安全な既定値へ
     # 置き換えて保持する。タガー構築時にタガー属性へ複写され、正本はタガー属性。
     unsupported_reason: str | None = None
+    # モデルが宣言した provider 分類（"gpu" / "cpu"）ごとの batch 上限。正規化済みの
+    # 昇順タプル（例: (("cpu", 1), ("gpu", 2))）。空タプルは上限なし宣言（既存 config
+    # はこの既定のまま）。model_config.json の inference.max_batch から構築する。
+    max_batch: tuple[tuple[str, int], ...] = ()
 
 # --- ONNX パイプラインの自動値表と算出式 -----------------------------------
 # バッチ表は provider 分類×入力サイズ帯（512px以下／513px以上）。
@@ -670,10 +675,19 @@ def resolve_batch_workers(
     workers_setting,
     onnx_threads: int = 0,
     logical_cores: int | None = None,
+    max_batch: int | None = None,
 ) -> tuple[int, int]:
-    """隠し設定（0=自動）と自動値から実効バッチ／実効ワーカー数を決める。"""
+    """隠し設定（0=自動）と自動値から実効バッチ／実効ワーカー数を決める。
+
+    ``max_batch`` はモデルが宣言した batch 上限（``InferenceConfig.max_batch`` から
+    provider 分類で引いた値）。省略時（None）は上限なしで従来どおり。指定した場合は
+    自動値・明示設定のどちらも ``min(batch, max_batch)`` へ切り下げる（明示値が
+    上限を超えても拒否せず上限を使う）。作業者数には影響しない。
+    """
     batch = normalize_hidden_onnx_value(batch_setting, _AUTO_BATCH_MAX) or auto_batch_value(provider_class, input_size)
     workers = normalize_hidden_onnx_value(workers_setting, _AUTO_WORKER_MAX) or auto_workers_value(provider_class, logical_cores, onnx_threads)
+    if isinstance(max_batch, int) and not isinstance(max_batch, bool) and max_batch > 0:
+        batch = min(batch, int(max_batch))
     return batch, workers
 
 
@@ -1595,10 +1609,21 @@ def build_inference_config(model_config: dict[str, Any]) -> InferenceConfig:
 
     パイプライン対応の検証は tuple() 変換前に行う。対象項目
     （input_size / extra_inputs / pad_color_rgb / alpha_background_rgb /
-    normalize_mean / normalize_std / rescale_to_unit / output_name_hint）が
-    不正な場合は例外にせず、安全な既定値へ置き換えて unsupported_reason へ
-    最初の理由だけを保持する（非対応モデルとして扱う）。要素数不正や
-    型・bool 不正など現行どおり例外にする項目は従来の検証をそのまま通す。
+    normalize_mean / normalize_std / rescale_to_unit / output_name_hint /
+    resampling / max_batch）が不正な場合は例外にせず、安全な既定値へ
+    置き換えて unsupported_reason へ最初の理由だけを保持する
+    （非対応モデルとして扱う）。要素数不正や型・bool 不正など現行どおり
+    例外にする項目は従来の検証をそのまま通す。
+
+    - ``resampling`` は ``resampling_filter`` の表と同じ許容集合
+      （nearest / bilinear / bicubic / lanczos / box / hamming、大小文字と前後空白は
+      正規化して検証）だけを受け付ける。有効値は設定の生の文字列のまま保持する。
+      未知の値は黙って lanczos に倒さず理由を残す。
+    - ``max_batch`` は正の整数（全 provider 分類に適用）または
+      ``{"gpu": n, "cpu": n}`` の対応表（指定した分類だけ上限）。値は
+      ``InferenceConfig.max_batch`` へ正規化タプルで入る。キー省略時は上限なし
+      （既存 config は従来挙動のまま）。空の対応表 ``{}`` も上限なしとして受理する。
+      キーが存在して値が null の場合は不正として理由を残す（省略とは区別する）。
     """
     inference = config_mapping(model_config, "inference")
     tags_csv = config_mapping(model_config, "tags_csv")
@@ -1669,6 +1694,28 @@ def build_inference_config(model_config: dict[str, Any]) -> InferenceConfig:
     else:
         output_name_hint = raw_hint
 
+    raw_resampling = inference.get("resampling", defaults.resampling)
+    if isinstance(raw_resampling, str) and raw_resampling.strip().lower() in _RESAMPLING_NAMES:
+        # 検証は正規化した名前で行うが、保持する値は設定の生の文字列のまま
+        # （大文字・前後空白付きの有効値でも、従来どおり値と挙動は変わらない）。
+        resampling = raw_resampling
+    else:
+        resampling = defaults.resampling
+        reasons.append("inference.resampling が未知の値です")
+
+    if "max_batch" not in inference:
+        # キー省略 = 上限なし（既存 config の挙動）。
+        max_batch: tuple[tuple[str, int], ...] = ()
+    else:
+        # キーが存在する場合は値も検証する（明示的な null は不正。省略と区別する）。
+        parsed_max_batch = _validated_max_batch(inference.get("max_batch"))
+        if parsed_max_batch is None:
+            max_batch = ()
+            reasons.append(
+                'inference.max_batch が正の整数または {"gpu": n, "cpu": n} ではありません')
+        else:
+            max_batch = parsed_max_batch
+
     return InferenceConfig(
         input_size=input_size,
         layout=_validated_choice(inference.get("layout", defaults.layout), _INFERENCE_LAYOUTS, key="layout"),
@@ -1679,7 +1726,7 @@ def build_inference_config(model_config: dict[str, Any]) -> InferenceConfig:
         ),
         rescale_to_unit=rescale_to_unit,
         pad_color_rgb=pad_color,  # type: ignore[arg-type]
-        resampling=inference.get("resampling", defaults.resampling),
+        resampling=resampling,
         alpha_background_rgb=alpha_background,  # type: ignore[arg-type]
         normalize_mean=normalize_mean,
         normalize_std=normalize_std,
@@ -1692,7 +1739,57 @@ def build_inference_config(model_config: dict[str, Any]) -> InferenceConfig:
         ),
         tags_csv_format=tags_csv.get("format", defaults.tags_csv_format),
         unsupported_reason=reasons[0] if reasons else None,
+        max_batch=max_batch,
     )
+
+
+# inference.max_batch が取り得る provider 分類（classify_provider の戻り値と同一）。
+_MAX_BATCH_CLASSES: tuple[str, ...] = ("gpu", "cpu")
+
+
+def _validated_max_batch(raw: Any) -> tuple[tuple[str, int], ...] | None:
+    """inference.max_batch を正規化する（不正なら None。理由は呼び出し側が残す）。
+
+    - 正の整数（bool を除く）: すべての provider 分類へ同じ上限を適用。
+    - Mapping: キーは ``"gpu"`` / ``"cpu"`` のみ、値は正の整数。指定した分類だけ上限。
+    - 空の Mapping は「上限なし」（空タプル）。
+    - None を含むその他の型は不正（None を返す。理由は呼び出し側が残す）。
+    """
+    def _cap(value: Any) -> int | None:
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            return None
+        return value
+
+    if isinstance(raw, Mapping):
+        pairs: list[tuple[str, int]] = []
+        for key, value in raw.items():
+            if not isinstance(key, str) or key not in _MAX_BATCH_CLASSES:
+                return None
+            cap = _cap(value)
+            if cap is None:
+                return None
+            pairs.append((key, cap))
+        return tuple(sorted(pairs))
+    cap = _cap(raw)
+    if cap is None:
+        return None
+    return tuple((name, cap) for name in sorted(_MAX_BATCH_CLASSES))
+
+
+def _max_batch_for_provider(max_batch: Any, provider_class: str) -> int | None:
+    """InferenceConfig.max_batch から provider 分類に該当する上限を引く（無ければ None）。"""
+    if not isinstance(max_batch, (tuple, list)):
+        return None
+    for item in max_batch:
+        try:
+            name, cap = item
+        except (TypeError, ValueError):
+            continue
+        if (name == provider_class and isinstance(cap, int)
+                and not isinstance(cap, bool) and cap > 0):
+            return cap
+    return None
+
 
 # モデル切替時のカテゴリ別シード規則（旧 ModelModeController の純粋部）。
 # GUI コントローラと計測スクリプトで共有するため、Qt や設定オブジェクトに
