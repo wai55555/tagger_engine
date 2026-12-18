@@ -627,6 +627,9 @@ def _fake_capi_env(tmp_path, monkeypatch):
     monkeypatch.setattr(prov, "_installed_ort_version", lambda *a, **k: "1.23.0")
     monkeypatch.setattr(prov, "_directml_core_prepared", False)
     monkeypatch.setattr(prov, "_prepared_device", None)
+    monkeypatch.setattr(prov, "_prepared_kind", None)
+    monkeypatch.setattr(prov, "_prepared_ok", False)
+    monkeypatch.setattr(prov, "_prepared_safe", False)
     return capi
 
 
@@ -649,6 +652,24 @@ def test_prepare_switches_target_kind_and_restores_core(tmp_path, monkeypatch):
     assert (capi / "onnxruntime_providers_shared.dll").read_bytes() == b"orig-shared"
     assert (capi / "onnxruntime_providers_cuda.dll").read_bytes() == b"cuda-prov"
     assert prov.prepare_failure_reason() is None
+
+
+def test_prepare_cuda_success_sets_prepared_ok(tmp_path, monkeypatch):
+    _two_kind_manifest(tmp_path)
+    _fake_capi_env(tmp_path, monkeypatch)
+    assert prov.prepared_ok() is False
+    assert prov.prepare_runtime(tmp_path, device="cuda") is True
+    assert prov.prepared_ok() is True
+    assert prov.prepared_safe() is True
+
+
+def test_prepare_directml_success_sets_prepared_ok(tmp_path, monkeypatch):
+    _two_kind_manifest(tmp_path)
+    _fake_capi_env(tmp_path, monkeypatch)
+    assert prov.prepared_ok() is False
+    assert prov.prepare_runtime(tmp_path, device="directml") is True
+    assert prov.prepared_ok() is True
+    assert prov.prepared_safe() is True
 
 
 def test_prepare_version_lock_blocks_old_core_before_import(tmp_path, monkeypatch):

@@ -121,10 +121,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Florence-2 captioner hardening follow-up: decoder KV layer indices are
   compared against `decoder_layers` in both directions (extra and missing
   layers are errors, diagnostics are capped for huge values); runtime
-  preparation success is tracked in `prepared_ok()` so a successful CPU
-  preparation (including device-omitted) is reused across `base_dir` while a
-  failed preparation is retried and aborts construction with the preparation
-  failure reason; `d_model` / `decoder_head_dim` must agree when both are set
+  preparation success is tracked internally so a successful CPU preparation
+  (including device-omitted) is reused across `base_dir` while a failed
+  preparation is retried and aborts construction with the preparation failure
+  reason; `d_model` / `decoder_head_dim` must agree when both are set
   and explicit nulls are rejected; `model_files` rejects duplicate resolved
   paths and all four sessions' required input names are checked at
   construction; installed-but-broken `tokenizers` preserves the original
@@ -134,13 +134,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   (English and Japanese) and tests are updated.
 - Florence-2 captioner の更なる強化: decoder の KV 層インデックスを
   `decoder_layers` と両方向で照合し（余分・欠落を error、巨大値でも診断を短縮）、
-  `prepared_ok()` でランタイム準備の成功を記録して `device` 省略の CPU 準備も
-  成功として別 `base_dir` で再利用し、失敗した準備は再試行して失敗理由付きで
-  構築を中止する。`d_model` と `decoder_head_dim` の併記時は一致を要求し明示
+  ランタイム準備の成功を内部状態で記録して `device` 省略の CPU 準備も成功と
+  して別 `base_dir` で再利用し、失敗した準備は再試行して失敗理由付きで構築を
+  中止する。`d_model` と `decoder_head_dim` の併記時は一致を要求し明示
   null を拒否、`model_files` の同一解決先重複を拒否し 4 セッション全ての必須
   入力名を構築時に照合、導入済み破損 `tokenizers` は元の import 例外を保持し、
   空 task prompt・語彙外 token id・0 トークン生成 prompt・直接構築の未知
   `resampling` を拒否する。英日 README とテストを更新した。
+- Florence-2 captioner hardening round 4: a GPU-unavailable preparation that
+  safely restored the core is reused by captioner construction without
+  overwriting the caller's device selection or failure reason, while an
+  unknown/unsafe core failure is still retried; a preparation that leaves the
+  core known-safe clears the ONNX Runtime import-failure cache; decoder KV
+  layer names must use canonical ASCII decimal indices (no leading zeros, at
+  most 6 digits) and malformed names are diagnostic errors; `preprocessor_config.json`
+  is read with a 64 KiB limit and any parse failure (including deep nesting and
+  long integer literals) falls back to `bilinear`; consumed numeric fields get
+  practical upper bounds and unknown keys in the manifest `captioner` block are
+  rejected; ambiguous candidate errors are capped; the resampling name table is
+  imported from the core definition; tokenizer lazy attribute/from_file failures
+  and non-`ImportError` ONNX Runtime import failures preserve their original
+  error; zero-token prompts are rejected before the vision encoder runs; the
+  session input check is documented as required-name presence (extra inputs are
+  not rejected). English/Japanese README and tests are updated.
+- Florence-2 captioner の第4回強化: GPU 未整備でコア復元済みの安全な準備失敗は
+  captioner 構築で再利用し利用側の device 選択と失敗理由を保持し、コア状態不明の
+  失敗のみ再試行する。コアが安全な状態に戻る準備は ONNX Runtime の import 失敗
+  キャッシュを解除する。decoder KV 層名は正規の ASCII 10進表記（先行ゼロなし・6桁
+  以下）を要求し不正名は診断エラーにし、`preprocessor_config.json` は 64 KiB 上限
+  で読み解析不能（深いネスト・長い整数リテラルを含む）は `bilinear` にフォール
+  バックする。消費する数値フィールドに実用上限を設け、manifest の `captioner` 節
+  の未知キーを拒否し、曖昧候補の error を上限化し、resampling 名は core の単一
+  定義を import する。tokenizer の遅延属性/from_file 失敗と `ImportError` 以外の
+  ONNX Runtime import 失敗も元のエラーを保持し、0 トークン prompt は vision
+  encoder 実行前に拒否する。セッション入力検証は必須名の存在確認（余剰入力は
+  拒否しない）として明記した。英日 README とテストを更新した。
 - README に英日併記の captioner 節と provider 対応表の行（CPU 対応、CUDA 実測
   参考: 約 1.6 倍遅い / VRAM 約 1.7 GB 増 / caption 内容が CPU と異なる /
   Memcpy 警告多数、DirectML 未検証）を追加し、Usage 例の captioner 表記不整合を
