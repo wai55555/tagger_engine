@@ -176,6 +176,8 @@ NON_API_TOKENS = {
         "device", "model_dir", "text", "tokenizers",
         "base_dir", "get_string", "intra_op_num_threads", "model_files",
         "models_root", "resource_root", "tasks", "tokenizer_path",
+        "ImportError", "d_model", "decoder_head_dim", "decoder_layers",
+        "onnxruntime",
     }),
     "layer_b": frozenset({"base_dir", "models_root"}),
     "not_guaranteed": frozenset({"__all__"}),

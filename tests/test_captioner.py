@@ -371,6 +371,12 @@ def test_captioner_config_validation_errors(tmp_path):
         ({"decoder_attention_heads": 0}, "must be positive"),
         ({"decoder_attention_heads": 2, "d_model": 0}, "d_model must be positive"),
         ({"decoder_attention_heads": 2, "d_model": 3}, "divisible by decoder_attention_heads"),
+        ({"decoder_attention_heads": 2, "d_model": 0, "decoder_head_dim": 8},
+         "d_model must be positive"),
+        ({"decoder_attention_heads": 2, "d_model": 3, "decoder_head_dim": 8},
+         "divisible by decoder_attention_heads"),
+        ({"decoder_attention_heads": 2, "d_model": 6.5, "decoder_head_dim": 8},
+         "d_model must be an integer"),
         ({"decoder_head_dim": 0}, "decoder_head_dim must be positive"),
         ({"decoder_head_dim": -4}, "decoder_head_dim must be positive"),
         # bool・float の無言切り捨てを拒否する。
@@ -399,14 +405,21 @@ def test_captioner_config_validation_errors(tmp_path):
         ({"normalize_std": [0.5, 0.0, 0.5]}, "normalize_std values must be non-zero"),
         ({"normalize_std": [0.5, float("inf"), 0.5]}, "normalize_std"),
         ({"normalize_std": [0.5, False, 0.5]}, "normalize_std"),
+        ({"normalize_mean": [0.5, 1e39, 0.5]}, "normalize_mean must remain finite in float32"),
+        ({"normalize_std": [0.5, 1e-50, 0.5]}, "normalize_std values must be non-zero"),
+        ({"normalize_std": [0.5, 1e39, 0.5]}, "normalize_std must remain finite in float32"),
         ({"tasks": ["CAPTION"]}, "tasks must be an object mapping task names to prompt strings"),
         ({"tasks": {"CAPTION": 1}}, "tasks must be an object"),
         ({"tasks": "CAPTION"}, "tasks must be an object"),
+        ({"tasks": None}, "tasks must be an object"),
         ({"eos_token_id": -1}, "eos_token_id must be non-negative"),
         ({"eos_token_id": True}, "eos_token_id must be an integer"),
         ({"eos_token_id": 2.0}, "eos_token_id must be an integer"),
+        ({"eos_token_id": 1 << 63}, "eos_token_id must fit in a signed 64-bit integer"),
         ({"decoder_start_token_id": -1}, "decoder_start_token_id must be non-negative"),
         ({"decoder_start_token_id": 1.5}, "decoder_start_token_id must be an integer"),
+        ({"decoder_start_token_id": 1 << 63},
+         "decoder_start_token_id must fit in a signed 64-bit integer"),
         ({"default_task": 1}, "default_task must be a string"),
     ]
     for cap, snippet in cases:
@@ -416,6 +429,14 @@ def test_captioner_config_validation_errors(tmp_path):
             assert snippet in str(e), (cap, str(e))
         else:
             raise AssertionError(f"expected ValueError for {cap}")
+
+    for bad_section in ([], "captioner", None, 1):
+        try:
+            build_captioner_config(tmp_path, {"captioner": bad_section})
+        except ValueError as e:
+            assert "captioner section must be an object" in str(e), (bad_section, str(e))
+        else:
+            raise AssertionError(f"expected ValueError for captioner section {bad_section!r}")
 
 
 def test_captioner_preprocessor_resampling_cases(tmp_path):
@@ -721,8 +742,12 @@ def test_build_captioner_rejects_invalid_captioner_settings(tmp_path):
         ({"max_new_tokens": 0}, "max_new_tokens must be positive"),
         ({"image_size": 0}, "image_size must be positive"),
         ({"normalize_std": [0.5, 0.0, 0.5]}, "normalize_std"),
+        ({"normalize_mean": [0.5, 1e39, 0.5]}, "float32"),
+        ({"normalize_std": [0.5, 1e-50, 0.5]}, "normalize_std"),
         ({"tasks": ["CAPTION"]}, "tasks must be an object"),
+        ({"tasks": None}, "tasks must be an object"),
         ({"decoder_layers": True}, "decoder_layers must be an integer"),
+        ({"eos_token_id": 1 << 63}, "64-bit"),
     ]
     for index, (config_extra, snippet) in enumerate(invalid_cases):
         model_id = f"fixture-bad-setting-{index}"
@@ -732,6 +757,19 @@ def test_build_captioner_rejects_invalid_captioner_settings(tmp_path):
         assert res.captioner is None
         assert res.entry is not None and res.model_dir == fixture_dir
         assert snippet in (res.reason or ""), (model_id, res.reason)
+
+
+def test_build_captioner_rejects_non_object_captioner_section(tmp_path):
+    root = tmp_path / "models"
+    fixture_dir = _write_captioner_fixture(root, "fixture-bad-section", layers=1)
+    cfg = json.loads((fixture_dir / "model_config.json").read_text(encoding="utf-8"))
+    cfg["captioner"] = []
+    (fixture_dir / "model_config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    res = build_captioner("fixture-bad-section", root)
+    assert res.kind == "unsupported"
+    assert res.captioner is None
+    assert res.entry is not None and res.model_dir == fixture_dir
+    assert "captioner section must be an object" in (res.reason or "")
 
 
 def test_build_captioner_ignores_non_onnx_auxiliary_manifest_entries(tmp_path):
@@ -801,6 +839,73 @@ def test_build_captioner_ambiguous_role_candidates_are_an_error(tmp_path):
     assert res.captioner is None
     assert res.entry is not None and res.model_dir == fixture_dir
     assert "ambiguous captioner file name for vision_encoder" in (res.reason or "")
+
+
+def test_build_captioner_excludes_multi_role_basenames(tmp_path):
+    root = tmp_path / "models"
+    fixture_dir = _write_captioner_fixture(root, "fixture-multi-role", layers=1)
+    onnx_dir = fixture_dir / "onnx"
+    encoder_src = onnx_dir / "encoder_model_quantized.onnx"
+    decoder_src = onnx_dir / "decoder_model_merged_quantized.onnx"
+    encoder_custom = onnx_dir / "encoder_model_custom.onnx"
+    decoder_custom = onnx_dir / "decoder_model_merged_custom.onnx"
+    integrated = onnx_dir / "encoder_model_decoder_model_merged.onnx"
+    encoder_custom.write_bytes(encoder_src.read_bytes())
+    decoder_custom.write_bytes(decoder_src.read_bytes())
+    integrated.write_bytes(decoder_src.read_bytes())
+    files = _manifest_files(fixture_dir)
+    files.pop("onnx/encoder_model_quantized.onnx")
+    files.pop("onnx/decoder_model_merged_quantized.onnx")
+    files = {
+        "onnx/encoder_model_decoder_model_merged.onnx": "https://example.invalid/integrated.onnx",
+        "onnx/encoder_model_custom.onnx": "https://example.invalid/encoder.onnx",
+        "onnx/decoder_model_merged_custom.onnx": "https://example.invalid/decoder.onnx",
+        **files,
+    }
+    _rewrite_manifest_files(fixture_dir, files)
+    res = build_captioner("fixture-multi-role", root)
+    assert res.kind == "ok", res.reason
+    captioner = res.captioner
+    assert captioner is not None
+    image = Image.new("RGB", (8, 8))
+    assert captioner.generate(image, "describe") == ("cap", False)
+    from tagger_engine.captioner import _resolve_captioner_files
+    from tagger_engine.registry import get_model_entry
+
+    entry = get_model_entry("fixture-multi-role", [root], root / "pixai-tagger-v0.9")
+    assert entry is not None
+    paths, _ = _resolve_captioner_files(entry)
+    assert paths["encoder_model"] == encoder_custom
+    assert paths["decoder_model_merged"] == decoder_custom
+    assert len(set(paths.values())) == 4
+    assert integrated not in paths.values()
+
+
+def test_build_captioner_multi_role_only_file_never_fills_two_roles(tmp_path):
+    root = tmp_path / "models"
+    fixture_dir = _write_captioner_fixture(root, "fixture-integrated-only", layers=1)
+    onnx_dir = fixture_dir / "onnx"
+    integrated = onnx_dir / "encoder_model_decoder_model_merged.onnx"
+    integrated.write_bytes((onnx_dir / "decoder_model_merged_quantized.onnx").read_bytes())
+    files = {"onnx/encoder_model_decoder_model_merged.onnx": "https://example.invalid/integrated.onnx"}
+    files.update(_manifest_files(fixture_dir))
+    _rewrite_manifest_files(fixture_dir, files)
+    from tagger_engine.captioner import _resolve_captioner_files
+    from tagger_engine.registry import get_model_entry
+
+    entry = get_model_entry("fixture-integrated-only", [root], root / "pixai-tagger-v0.9")
+    assert entry is not None
+    paths, _ = _resolve_captioner_files(entry)
+    assert paths["encoder_model"] == onnx_dir / "encoder_model_quantized.onnx"
+    assert paths["decoder_model_merged"] == onnx_dir / "decoder_model_merged_quantized.onnx"
+    assert integrated not in paths.values()
+    assert len(set(paths.values())) == 4
+    (onnx_dir / "encoder_model_quantized.onnx").unlink()
+    (onnx_dir / "decoder_model_merged_quantized.onnx").unlink()
+    res = build_captioner("fixture-integrated-only", root)
+    assert res.kind == "missing"
+    assert res.captioner is None
+    assert res.entry is not None and res.model_dir == fixture_dir
 
 
 def test_build_captioner_tokenizer_resolution_prefers_root_and_rejects_ambiguity(tmp_path):
@@ -930,37 +1035,154 @@ def test_captioner_prepares_runtime_before_loading_ort(tmp_path, monkeypatch):
     _write_captioner_fixture(root, "fixture-prepare", layers=1)
     base_dir = tmp_path / "base"
     calls: list[tuple[Any, Any]] = []
+    events: list[str] = []
+    original_load_ort = captioner_module._load_ort
 
     def _fake_prepare(base_dir=None, *, device=None):
+        events.append("prepare")
         calls.append((base_dir, device))
         return True
+
+    def _spy_load_ort():
+        events.append("load_ort")
+        return original_load_ort()
 
     monkeypatch.setattr(captioner_module, "_ort_loaded", lambda: False)
     monkeypatch.setattr(captioner_module, "prepared_kind", lambda: None)
+    monkeypatch.setattr(captioner_module, "prepared_device", lambda: None)
     monkeypatch.setattr(captioner_module, "prepare_runtime", _fake_prepare)
+    monkeypatch.setattr(captioner_module, "_load_ort", _spy_load_ort)
     res = build_captioner("fixture-prepare", root, base_dir=base_dir)
     assert res.kind == "ok", res.reason
     assert calls == [(base_dir, "cpu")]
+    assert events == ["prepare", "load_ort"]
 
 
-def test_captioner_keeps_prior_prepared_device_for_later_directml(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "prepared_kind_value,prepared_device_value",
+    [("directml", None), ("directml", "directml"), ("cuda", "cuda"), (None, "cpu")],
+)
+def test_captioner_reuses_existing_preparation_without_reprepare(
+    tmp_path, monkeypatch, prepared_kind_value, prepared_device_value,
+):
     from tagger_engine import captioner as captioner_module
 
     root = tmp_path / "models"
-    _write_captioner_fixture(root, "fixture-prior-prepare", layers=1)
-    base_dir = tmp_path / "base"
+    _write_captioner_fixture(root, f"fixture-prior-{prepared_kind_value}-{prepared_device_value}", layers=1)
+    base_dir = tmp_path / "captioner-base"
     calls: list[tuple[Any, Any]] = []
+    events: list[str] = []
+    original_load_ort = captioner_module._load_ort
 
     def _fake_prepare(base_dir=None, *, device=None):
+        events.append("prepare")
         calls.append((base_dir, device))
         return True
 
+    def _spy_load_ort():
+        events.append("load_ort")
+        return original_load_ort()
+
     monkeypatch.setattr(captioner_module, "_ort_loaded", lambda: False)
-    monkeypatch.setattr(captioner_module, "prepared_kind", lambda: "directml")
+    monkeypatch.setattr(captioner_module, "prepared_kind", lambda: prepared_kind_value)
+    monkeypatch.setattr(captioner_module, "prepared_device", lambda: prepared_device_value)
     monkeypatch.setattr(captioner_module, "prepare_runtime", _fake_prepare)
-    res = build_captioner("fixture-prior-prepare", root, base_dir=base_dir)
+    monkeypatch.setattr(captioner_module, "_load_ort", _spy_load_ort)
+    model_id = f"fixture-prior-{prepared_kind_value}-{prepared_device_value}"
+    res = build_captioner(model_id, root, base_dir=base_dir)
     assert res.kind == "ok", res.reason
-    assert calls == [(base_dir, None)]
+    assert calls == []
+    assert events == ["load_ort"]
+
+
+def test_captioner_installed_ort_import_failure_preserves_original_error(tmp_path, monkeypatch):
+    from tagger_engine import captioner as captioner_module
+
+    root = tmp_path / "models"
+    fixture_dir = _write_captioner_fixture(root, "fixture-broken-ort", layers=1)
+    monkeypatch.setattr(captioner_module, "_ort_loaded", lambda: False)
+    monkeypatch.setattr(captioner_module, "_module_installed", lambda name: True)
+    monkeypatch.setattr(captioner_module, "prepared_kind", lambda: None)
+    monkeypatch.setattr(captioner_module, "prepared_device", lambda: None)
+    monkeypatch.setattr(captioner_module, "prepare_runtime", lambda *a, **k: True)
+    monkeypatch.setattr(captioner_module, "_load_ort", lambda: None)
+    monkeypatch.setattr(
+        captioner_module, "_ort_import_failure", lambda: "OSError: DLL load failed")
+    res = build_captioner("fixture-broken-ort", root)
+    assert res.kind == "error"
+    assert res.captioner is None
+    assert res.entry is not None and res.model_dir == fixture_dir
+    reason = res.reason or ""
+    assert "failed to import: OSError: DLL load failed" in reason
+    assert "provider extras" not in reason
+
+
+def test_captioner_missing_onnxruntime_mentions_provider_extras(tmp_path, monkeypatch):
+    from tagger_engine import captioner as captioner_module
+
+    root = tmp_path / "models"
+    fixture_dir = _write_captioner_fixture(root, "fixture-no-ort", layers=1)
+    monkeypatch.setattr(captioner_module, "_ort_loaded", lambda: False)
+    monkeypatch.setattr(captioner_module, "_module_installed", lambda name: False)
+    monkeypatch.setattr(
+        captioner_module, "_load_ort",
+        lambda: (_ for _ in ()).throw(AssertionError("onnxruntime must not be imported")))
+    res = build_captioner("fixture-no-ort", root)
+    assert res.kind == "error"
+    assert res.entry is not None and res.model_dir == fixture_dir
+    reason = res.reason or ""
+    assert "onnxruntime" in reason
+    assert "provider extras" in reason
+    assert "tagger_engine[cpu]" in reason
+    assert "tagger_engine[cpu,captioner]" in reason
+
+
+def test_captioner_config_direct_construction_validates_values(tmp_path):
+    invalid_kwargs = [
+        {"max_new_tokens": 0},
+        {"image_size": 0},
+        {"tasks": ["CAPTION"]},
+        {"tasks": None},
+        {"normalize_std": [0.5, 0.0, 0.5]},
+        {"normalize_mean": [0.5, 1e39, 0.5]},
+        {"eos_token_id": 1 << 63},
+        {"decoder_layers": True},
+    ]
+    for kwargs in invalid_kwargs:
+        with pytest.raises(ValueError):
+            CaptionerConfig(model_dir=tmp_path, **kwargs)
+
+
+def test_captioner_rejects_unknown_model_files_keys(tmp_path):
+    root = tmp_path / "models"
+    fixture_dir = _write_captioner_fixture(root, "fixture-unknown-key", layers=1)
+    manifest = json.loads((fixture_dir / "model_config.json").read_text(encoding="utf-8"))
+    cfg = build_captioner_config(fixture_dir, manifest)
+    with pytest.raises(ValueError, match="unknown captioner model_files keys: vision_encode"):
+        Florence2Captioner(
+            cfg,
+            model_files={
+                "vision_encode": fixture_dir / "onnx" / "vision_encoder_quantized.onnx",
+            },
+        )
+
+
+def test_build_captioner_rejects_decoder_layers_mismatch_at_construction(tmp_path):
+    root = tmp_path / "models"
+    fixture_dir = _write_captioner_fixture(
+        root, "fixture-decoder-mismatch", layers=2,
+        config_extra={"decoder_layers": 3})
+    res = build_captioner("fixture-decoder-mismatch", root)
+    assert res.kind == "error"
+    assert res.captioner is None
+    assert res.entry is not None and res.model_dir == fixture_dir
+    reason = res.reason or ""
+    assert "decoder_model_merged" in reason
+    assert "decoder_layers=3" in reason
+    manifest = json.loads((fixture_dir / "model_config.json").read_text(encoding="utf-8"))
+    cfg = build_captioner_config(fixture_dir, manifest)
+    with pytest.raises(ValueError, match="decoder_layers=3"):
+        Florence2Captioner(cfg)
 
 
 def test_package_import_does_not_load_captioner_dependencies(tmp_path):

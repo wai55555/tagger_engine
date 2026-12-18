@@ -162,6 +162,7 @@ from PIL import Image
 
 import tagger_engine
 
+image_path = Path("image.png")
 built = tagger_engine.build_captioner("florence2_base_ft", Path("models"))
 if built.kind != "ok":
     raise SystemExit(f"{built.kind}: {built.reason}")
@@ -184,46 +185,55 @@ if not cancelled:
   text than CPU, and ONNX Runtime emits many `Memcpy` node warnings); DirectML
   is **not verified**. No fallback to another provider is attempted.
 - **Runtime preparation and DirectML.** When ONNX Runtime is not loaded yet,
-  the captioner prepares the runtime before importing it: with no prior
-  preparation in the process it calls
-  `prepare_runtime(base_dir, device="cpu")`, restoring the original CPU core
-  if a previous launch left a swapped DirectML core in place (`base_dir`
-  selects the `gpu_runtime/` root and follows the same default as the tagger).
-  If a tagger in the same process will use DirectML, call
-  `prepare_runtime(base_dir, device="directml")` **before** building the
-  captioner: ONNX Runtime is imported during captioner construction and a core
-  swap requested afterwards cannot take effect (the later `build_tagger` falls
-  back to CPU). When a DirectML/CUDA preparation has already happened in the
-  process, the captioner keeps that prepared kind instead of restoring the CPU
-  core, so captioner construction does not undo it.
+  the captioner prepares the runtime before importing it: with no preparation
+  yet in the process it calls `prepare_runtime(base_dir, device="cpu")`,
+  restoring the original CPU core if a previous launch left a swapped DirectML
+  core in place (`base_dir` selects the `gpu_runtime/` root and follows the same
+  default as the tagger). If any preparation has already happened in the
+  process (DirectML, CUDA, or CPU), the captioner reuses that state and does
+  not call `prepare_runtime` again, so it does not re-evaluate another
+  `base_dir` or overwrite the prepared state. If a tagger in the same process
+  will use DirectML — `build_tagger(device="directml")` or `device="auto"`
+  resolving to DirectML — call `prepare_runtime(base_dir, device=...)` **before**
+  building the captioner with the device the tagger will use (`"auto"` or
+  explicit `"directml"`): ONNX Runtime is imported during captioner
+  construction and a core swap requested afterwards cannot take effect (the
+  later `build_tagger` falls back to CPU).
 - **Model files and manifest resolution.** `build_captioner` connects the
   registry's captioner entry to the manifest `network.files` entries. A role
-  candidate must have a basename ending in `.onnx`, so auxiliary entries such
-  as `.onnx.data` or `*_config.json` are ignored even when they contain a role
-  name. The four required ONNX roles are `vision_encoder`, `embed_tokens`,
-  `encoder_model` and `decoder_model_merged` (matched by the role name in the
-  file basename). If a role has several candidates, the default basename
-  `<role>_quantized.onnx` is chosen when exactly one candidate has it; otherwise
-  the manifest is rejected as ambiguous (`kind="error"`). A role missing from
-  the manifest falls back to the existing layout `onnx/<role>_quantized.onnx`.
-  The tokenizer candidates are manifest entries whose basename is
-  `tokenizer.json`; when several are declared, the root-level `tokenizer.json`
-  (no path separator) wins if it is unique, otherwise the manifest is rejected
-  as ambiguous; with no candidate the layout falls back to `tokenizer.json` at
-  the model root. Unsafe role or tokenizer candidate paths (absolute, `..`,
-  backslash, drive/colon) are rejected as `error`. Config validation reads the
-  manifest `captioner` block and `preprocessor_config.json`: `max_new_tokens`
-  comes from the manifest, the
-  resampling value falls back to `bilinear` when missing, unreadable or unknown,
-  and consumed values are validated with `ValueError` (reported as
-  `unsupported`): `decoder_layers`, `decoder_attention_heads`,
-  `decoder_head_dim`, `image_size` and `max_new_tokens` must be positive
-  integers (booleans and floats are rejected, not truncated); `d_model`, when
-  present, must be a positive integer divisible by `decoder_attention_heads`;
+  candidate must have a basename ending in `.onnx` and contain exactly one
+  role name; auxiliary entries such as `.onnx.data` or `*_config.json` are
+  ignored even when they contain a role name, and basenames containing two or
+  more role names (for example an integrated
+  `encoder_model_decoder_model_merged.onnx`) are not role candidates. The four
+  required ONNX roles are `vision_encoder`, `embed_tokens`, `encoder_model` and
+  `decoder_model_merged` (matched by the role name in the file basename). If a
+  role has several candidates, the default basename `<role>_quantized.onnx` is
+  chosen when exactly one candidate has it; otherwise the manifest is rejected
+  as ambiguous (`kind="error"`). A role missing from the manifest falls back to
+  the existing layout `onnx/<role>_quantized.onnx`. A file selected for two
+  roles is also rejected as `error`. The tokenizer candidates are manifest
+  entries whose basename is `tokenizer.json`; when several are declared, the
+  root-level `tokenizer.json` (no path separator) wins if it is unique,
+  otherwise the manifest is rejected as ambiguous; with no candidate the layout
+  falls back to `tokenizer.json` at the model root. Unsafe role or tokenizer
+  candidate paths (absolute, `..`, backslash, drive/colon) are rejected as
+  `error`. Config validation reads the manifest `captioner` block (which must
+  be an object when present) and `preprocessor_config.json`: `max_new_tokens`
+  comes from the manifest, the resampling value falls back to `bilinear` when
+  missing, unreadable or unknown, and consumed values are validated with
+  `ValueError` (reported as `unsupported`): `decoder_layers`,
+  `decoder_attention_heads`, `decoder_head_dim`, `image_size` and
+  `max_new_tokens` must be positive integers (booleans and floats are rejected,
+  not truncated); `d_model`, when present, is always validated as a positive
+  integer divisible by `decoder_attention_heads` even if `decoder_head_dim` is
+  also set (`decoder_head_dim` determines the head size when both are present);
   `normalize_mean` and `normalize_std` must be lists of three finite numbers
-  (`normalize_std` non-zero); `eos_token_id` and `decoder_start_token_id` must
-  be non-negative integers; `tasks` must be an object mapping task names to
-  prompt strings; `default_task` must be a string. The unused fields
+  that remain finite after float32 conversion (`normalize_std` must be non-zero
+  in float32); `eos_token_id` and `decoder_start_token_id` must be non-negative
+  signed 64-bit integers; `tasks`, when present, must be an object mapping task
+  names to prompt strings (`null` is rejected; omit it or use `{}` for no
+  tasks); `default_task` must be a string. The unused fields
   `image_seq_length`, `bos_token_id` and `pad_token_id` are not validated. The
   remaining tokenizer files (`vocab.json`, `merges.txt`, `tokenizer_config.json`,
   …) are not read by this engine.
@@ -237,10 +247,17 @@ if not cancelled:
   model_files=None, tokenizer_path=None, base_dir=None)` constructs directly
   from a `CaptionerConfig`; `model_files` overrides per-role ONNX paths,
   `tokenizer_path` the tokenizer path, and omitted values use the fixed layout
-  under `config.model_dir`. The four ONNX sessions are built after
-  `tokenizer.json` is parsed, so a corrupt or missing tokenizer fails before
-  session construction. `CaptionerConfig`'s field names and defaults are part
-  of the guaranteed Layer A surface (listed under Public API contract).
+  under `config.model_dir`. `CaptionerConfig` validates the same consumed
+  fields at construction (`ValueError` for example on `max_new_tokens <= 0`,
+  `image_size <= 0`, a non-object `tasks`, or out-of-range ids), so direct
+  construction rejects values the manifest path rejects. `model_files` accepts
+  only the four role keys; an unknown key is a `ValueError`, not silently
+  ignored. The four ONNX sessions are built after `tokenizer.json` is parsed,
+  so a corrupt or missing tokenizer fails before session construction; the
+  decoder session's input and output names are then checked against
+  `decoder_layers`, and a mismatch raises `ValueError` (which `build_captioner`
+  reports as `kind="error"`). `CaptionerConfig`'s field names and defaults are
+  part of the guaranteed Layer A surface (listed under Public API contract).
 - **One image at a time.** `Florence2Captioner.generate(image, task_prompt,
   stop_checker=None)` runs the four sessions with the KV-cache layout of
   `decoder_model_merged` and returns `(text, cancelled)`. `stop_checker` is
@@ -259,9 +276,14 @@ if not cancelled:
   `missing` and `error` keep both `entry` and `model_dir` set (missing model
   files, unsafe or ambiguous manifest names, missing dependencies, and
   construction-time exceptions such as corrupt ONNX or tokenizer files).
-  Failures are returned through `kind`/`reason`; a missing `tokenizers` extra is
-  reported as `error` with `ImportError` in `reason`, naming the missing
-  dependency and the `tagger_engine[captioner]` extra.
+  Failures are returned through `kind`/`reason`; a missing dependency is
+  reported as `error` with `ImportError` in `reason` naming what is missing:
+  `tokenizers` points to the `tagger_engine[captioner]` extra, and a missing
+  `onnxruntime` points to the pinned provider extras (`tagger_engine[cpu]`,
+  `tagger_engine[gpu]`, or `tagger_engine[directml]`, for example
+  `tagger_engine[cpu,captioner]`). If `onnxruntime` is installed but fails to
+  import, the original exception text is preserved instead of suggesting an
+  extra reinstall.
 - **Synthetic fixture gate.** Real-model golden outputs are not run in CI
   (assets are not bundled); the captioner construction and generation path is
   covered by a synthetic four-ONNX / minimal-tokenizer fixture
@@ -292,6 +314,7 @@ from PIL import Image
 import tagger_engine
 
 models = Path("models")
+image_path = Path("image.png")
 built = tagger_engine.build_captioner("florence2_base_ft", models)
 if built.kind != "ok":
     raise SystemExit(f"{built.kind}: {built.reason}")
@@ -315,36 +338,43 @@ if not cancelled:
   import の前にランタイムを準備します。プロセス内で未準備なら
   `prepare_runtime(base_dir, device="cpu")` を呼び、前回起動で差し替えた
   DirectML コアが残っていれば元の CPU コアへ復元します（`base_dir` は tagger と
-  同じ既定に従う `gpu_runtime/` の基準ディレクトリ）。
-  同じプロセスでタガーに DirectML を使う場合は、captioner を構築する**前に**
-  `prepare_runtime(base_dir, device="directml")` を呼んでください。captioner の
-  構築時に ONNX Runtime が import され、それ以降のコア差し替えは効かないため、
-  後から `build_tagger(device="directml")` を呼ぶと CPU へフォールバックします。
-  既に DirectML/CUDA 向けの準備が済んでいる場合、captioner は CPU 復元を
-  行わずその準備済み種別を引き継ぎます。
+  同じ既定に従う `gpu_runtime/` の基準ディレクトリ）。既に DirectML/CUDA/CPU の
+  いずれかで準備が済んでいる場合は、その状態を再利用して `prepare_runtime` を
+  再実行しません（別の `base_dir` で再判定せず、準備状態も上書きしません）。
+  同じプロセスでタガーに DirectML を使う場合——`build_tagger(device="directml")`
+  または `device="auto"` が DirectML に解決される場合——は、captioner を
+  構築する**前に**タガーと同じ device（`"auto"` または明示 `"directml"`）で
+  `prepare_runtime(base_dir, device=...)` を呼んでください。captioner の構築時に
+  ONNX Runtime が import され、それ以降のコア差し替えは効かないため、後から
+  `build_tagger` を呼ぶと CPU へフォールバックします。
 - **モデルファイルと manifest 解決**: レジストリの captioner エントリから
-  `network.files` を解決します。役割候補は basename が `.onnx` で終わるものだけに
-  限定するため、`.onnx.data` や `*_config.json` は役割名を含んでいても無視します。
-  必要な 4 つの ONNX は役割名 `vision_encoder` / `embed_tokens` / `encoder_model` /
+  `network.files` を解決します。役割候補は basename が `.onnx` で終わり、役割名を
+  ちょうど 1 つだけ含むものに限定します。`.onnx.data` や `*_config.json` は役割名を
+  含んでいても無視し、役割名を 2 つ以上含む basename（統合版の
+  `encoder_model_decoder_model_merged.onnx` 等）も役割候補にしません。必要な 4 つの
+  ONNX は役割名 `vision_encoder` / `embed_tokens` / `encoder_model` /
   `decoder_model_merged`（basename に役割名を含むもので判定）で、同一役割に候補が
   複数ある場合は既定名 `<role>_quantized.onnx` がちょうど 1 件ならそれを選び、
   それ以外は曖昧として error にします。manifest に無い役割は従来の
-  `onnx/<role>_quantized.onnx` へフォールバックします。tokenizer は basename が
-  `tokenizer.json` の候補からモデル直下（パス区切りなし）の 1 件を優先し、
-  複数候補が残る場合は曖昧として error、候補が無ければモデル直下の
-  `tokenizer.json` へフォールバックします。安全でない役割・tokenizer 候補パス
-  （絶対パス・`..`・バックスラッシュ・ドライブ/コロン）は `error` にします。
-  設定検証は manifest の
-  `captioner` 節と `preprocessor_config.json` を読み、`max_new_tokens` は manifest
-  を正本とし、resampling はファイルが無い・読めない・未知のとき `bilinear` に
-  フォールバックします。消費される値は `ValueError`（`unsupported` として報告）で
-  検証します: `decoder_layers` / `decoder_attention_heads` / `decoder_head_dim` /
-  `image_size` / `max_new_tokens` は正の整数（bool・float は切り捨てず拒否）、
-  `d_model` を指定する場合は正の整数で `decoder_attention_heads` で割り切れること、
-  `normalize_mean` / `normalize_std` は長さ 3 の有限数（std は 0 以外）、
-  `eos_token_id` / `decoder_start_token_id` は非負整数、`tasks` は文字列から
-  文字列への dict、`default_task` は文字列。未使用の `image_seq_length` /
-  `bos_token_id` / `pad_token_id` は検証しません。
+  `onnx/<role>_quantized.onnx` へフォールバックします。同じファイルが 2 役割に
+  選ばれた場合も error です。tokenizer は basename が `tokenizer.json` の候補から
+  モデル直下（パス区切りなし）の 1 件を優先し、複数候補が残る場合は曖昧として
+  error、候補が無ければモデル直下の `tokenizer.json` へフォールバックします。
+  安全でない役割・tokenizer 候補パス（絶対パス・`..`・バックスラッシュ・
+  ドライブ/コロン）は `error` にします。設定検証は manifest の `captioner` 節
+  （ある場合は dict 必須）と `preprocessor_config.json` を読み、`max_new_tokens`
+  は manifest を正本とし、resampling はファイルが無い・読めない・未知のとき
+  `bilinear` にフォールバックします。消費される値は `ValueError`（`unsupported`
+  として報告）で検証します: `decoder_layers` / `decoder_attention_heads` /
+  `decoder_head_dim` / `image_size` / `max_new_tokens` は正の整数（bool・float は
+  切り捨てず拒否）、`d_model` を指定する場合は `decoder_head_dim` 併記時も
+  正の整数で `decoder_attention_heads` で割り切れることを検証（両方ある場合の
+  head サイズは `decoder_head_dim`）、`normalize_mean` / `normalize_std` は
+  長さ 3 の有限数で float32 変換後も有限（std は float32 で 0 以外）、
+  `eos_token_id` / `decoder_start_token_id` は非負の符号付き 64-bit 整数、
+  `tasks` はある場合に文字列から文字列への dict（`null` は拒否、無指定か `{}` が
+  空）、`default_task` は文字列。未使用の `image_seq_length` / `bos_token_id` /
+  `pad_token_id` は検証しません。
 - **引数と直接構築**: `build_captioner(model_id, models_root, *, onnx_threads=0,
   resource_root=None, get_string=None, base_dir=None)` の `onnx_threads` は 4
   セッションの `intra_op_num_threads` 上限（0 は ORT 既定）、`resource_root` は
@@ -354,9 +384,15 @@ if not cancelled:
   model_files=None, tokenizer_path=None, base_dir=None)` は `CaptionerConfig` から
   直接構築します（`model_files` は役割ごとの ONNX パス、`tokenizer_path` は
   tokenizer パスの上書きで、省略時は `config.model_dir` 配下の固定配置）。
+  `CaptionerConfig` は構築時に同じ消費フィールドを検証し（`max_new_tokens <= 0`、
+  `image_size <= 0`、dict でない `tasks`、範囲外の token id 等は `ValueError`）、
+  直接構築でも manifest 経路と同じ不正値を拒否します。`model_files` のキーは
+  4 役割名のみを受け付け、未知キーは無言で無視せず `ValueError` にします。
   4 セッションは `tokenizer.json` を解析した後に構築するため、破損・欠落した
-  tokenizer はセッション構築前に失敗します。`CaptionerConfig` のフィールド名と
-  既定値は層A の保証対象です（Public API contract を参照）。
+  tokenizer はセッション構築前に失敗します。続いて decoder セッションの入出力名を
+  `decoder_layers` と照合し、不一致は `ValueError`（`build_captioner` では
+  `kind="error"`）にします。`CaptionerConfig` のフィールド名と既定値は層A の
+  保証対象です（Public API contract を参照）。
 - **1 枚単位の入口**: `Florence2Captioner.generate(image, task_prompt,
   stop_checker=None)` が 4 セッションを KV-cache 契約どおりに実行し
   `(text, cancelled)` を返します。`stop_checker` は 1 トークンごとに 1 回呼ばれ、
@@ -372,8 +408,12 @@ if not cancelled:
   `None`、後者は `entry`/`model_dir` 設定）、captioner エントリ確定後の
   ファイル欠落・依存不足・安全でない/曖昧なファイル名・構築時例外（破損 ONNX /
   tokenizer 等）は `missing` または `error` として `entry`/`model_dir` を保持します。
-  `tokenizers` 不足は `error` として `reason` に `ImportError` と不足依存名および
-  `tagger_engine[captioner]` extra を返します。
+  不足依存は `error` として `reason` に `ImportError` と不足依存名を返します:
+  `tokenizers` は `tagger_engine[captioner]` extra、`onnxruntime` は固定版の
+  provider extra（`tagger_engine[cpu]` / `tagger_engine[gpu]` /
+  `tagger_engine[directml]`、例 `tagger_engine[cpu,captioner]`）を案内します。
+  `onnxruntime` が導入済みで import に失敗した場合は、extra 再導入ではなく
+  元の例外内容を残します。
 - **ゲート**: 実モデル資産は同梱しないため CI に**実モデル golden ゲートは
   ありません**。captioner の構築・実行経路は合成 4 ONNX＋極小 tokenizer の
   fixture（`tests/test_captioner.py`）で検証し、ライブラリ責務分のアプリ側
@@ -467,11 +507,14 @@ may alter these names, their argument meanings/defaults, or their return values.
   model_files=None, tokenizer_path=None, base_dir=None)`; its `get_string`,
   `intra_op_num_threads`, and keyword-only `model_files`, `tokenizer_path` and
   `base_dir` arguments are guaranteed (`model_files` maps a role to its ONNX
-  path and `tokenizer_path` overrides the tokenizer path). `CaptionerConfig`'s
+  path and accepts only the four role keys, rejecting an unknown key with
+  `ValueError`; `tokenizer_path` overrides the tokenizer path). `CaptionerConfig`'s
   field names and defaults are fixed (model_dir, image_size, normalize_mean,
   normalize_std, image_seq_length, bos_token_id, eos_token_id, pad_token_id,
   decoder_start_token_id, max_new_tokens, decoder_layers,
-  decoder_attention_heads, decoder_head_dim, tasks, default_task, resampling).
+  decoder_attention_heads, decoder_head_dim, tasks, default_task, resampling),
+  and direct construction validates the consumed fields with `ValueError` just
+  like the manifest path.
   `build_captioner(model_id, models_root, *, onnx_threads=0, resource_root=None,
   get_string=None, base_dir=None)` builds a captioner on CPU only
   (`CPUExecutionProvider`; no `device` argument): `onnx_threads` caps the
@@ -479,13 +522,16 @@ may alter these names, their argument meanings/defaults, or their return values.
   config-only bundled entries, `get_string` supplies localized messages, and
   `base_dir` is passed to runtime preparation. It resolves the four ONNX roles
   and `tokenizer.json` from the manifest `network.files`: role candidates must
-  end in `.onnx` and contain the role name, multiple candidates prefer the
-  default `<role>_quantized.onnx` when unique and are otherwise rejected as
-  ambiguous, tokenizer candidates prefer the root-level `tokenizer.json` when
+  end in `.onnx` and contain exactly one role name (multi-role basenames are
+  ignored), multiple candidates prefer the default `<role>_quantized.onnx` when
+  unique and are otherwise rejected as ambiguous, a file selected for two roles
+  is rejected, tokenizer candidates prefer the root-level `tokenizer.json` when
   unique and are otherwise rejected as ambiguous, and a role or tokenizer
   missing from the manifest falls back to the fixed layout. Runtime preparation
-  runs before ONNX Runtime is imported (see Layer B); a DirectML core intended
-  for a tagger in the same process must be prepared before building the
+  runs before ONNX Runtime is imported (see Layer B); if a preparation already
+  happened in the process it is reused without running preparation again, and
+  a DirectML core intended for a tagger in the same process (including
+  `device="auto"` resolving to DirectML) must be prepared before building the
   captioner. `CaptionerBuildResult` carries `captioner`, `entry`, `reason`,
   `model_dir`, `kind`; `kind` uses the same `ok` / `missing` / `unknown_model` /
   `unsupported` / `error` vocabulary, where `unsupported` covers a non-captioner
@@ -494,11 +540,15 @@ may alter these names, their argument meanings/defaults, or their return values.
   `None`; once a captioner entry is resolved, `missing` and `error` keep
   `entry` and `model_dir` set; and `captioner` is usable only when `kind ==
   "ok"`. `build_captioner_config` validates the consumed manifest `captioner`
-  fields with `ValueError` (positive integers reject booleans and floats,
-  normalize triples are length-3 finite numbers with non-zero std, `tasks` is a
-  string-to-string object, token ids are non-negative integers) and reads the
-  resampling name from `preprocessor_config.json` (missing/unreadable/unknown
-  falls back to `bilinear`). `Florence2Captioner`'s
+  fields with `ValueError` (the `captioner` block must be an object when
+  present, positive integers reject booleans and floats, `d_model` is validated
+  even when `decoder_head_dim` is also present, normalize triples are length-3
+  finite numbers that remain finite in float32 with non-zero std, `tasks` is a
+  string-to-string object when present, token ids are non-negative signed
+  64-bit integers) and reads the resampling name from
+  `preprocessor_config.json` (missing/unreadable/unknown falls back to
+  `bilinear`). The decoder session's input and output names are checked against
+  `decoder_layers` during construction (a mismatch is an error). `Florence2Captioner`'s
   `generate(image, task_prompt, stop_checker=None)` is the single-image entry
   returning `(text, cancelled)` and polling `stop_checker` once per decoded
   token; `cancelled=True` means `text` is a truncated fragment. Image loops,
@@ -506,7 +556,9 @@ may alter these names, their argument meanings/defaults, or their return values.
   captioner instance are not guaranteed. The `tokenizers` dependency is only in
   the optional `captioner` extra (not the base install), and importing the
   package loads neither `tokenizers` nor ONNX Runtime. Model assets are not
-  bundled.
+  bundled. A missing `onnxruntime` names the pinned provider extras in the
+  `ImportError` reason, while an installed `onnxruntime` that fails to import
+  preserves the original exception.
 - Batch: `collect_tag_results`, `TaggingResults`, `run_tagging`,
   `PipelineHooks`, `PipelineResult`, `EngineItemContext`, `ItemStatus`.
   Results keep input order and correspondence; a failed, corrupt or cancelled
@@ -635,14 +687,18 @@ CHANGELOG entry.
   Without injection the default is the parent of the package directory
   (`tagger_engine/..`), never the current working directory. When ONNX Runtime
   is not yet loaded, construction of a tagger or captioner prepares the runtime
-  before importing it: captioner construction asks for CPU preparation
-  (restoring a swapped core) unless a DirectML/CUDA preparation already happened
-  in the process, in which case it keeps that prepared kind. To use a DirectML
-  tagger in the same process as a captioner, call
-  `prepare_runtime(base_dir, device="directml")` before building the captioner;
-  a swap requested after the captioner has imported ONNX Runtime cannot take
-  effect and the tagger falls back to CPU. The captioner builder and
-  constructor accept `base_dir` for this purpose.
+  before importing it. Captioner construction runs the CPU preparation
+  (restoring a swapped core) only when no preparation has happened yet in the
+  process; when a DirectML, CUDA, or CPU preparation already happened it reuses
+  that state and does not call `prepare_runtime` again (so a different
+  `base_dir` does not re-evaluate or overwrite the prepared state). To use a
+  DirectML tagger in the same process as a captioner — including a tagger
+  using device="auto" that resolves to DirectML — call
+  `prepare_runtime(base_dir, device=...)` with the tagger's device ("auto" or
+  explicit "directml") before building the captioner; a swap requested after
+  the captioner has imported ONNX Runtime cannot take effect and the tagger
+  falls back to CPU. The captioner builder and constructor accept `base_dir`
+  for this purpose.
 - `make_session`, `resolve_providers`, `classify_provider`,
   `GPU_PROVIDER_NAMES`, `last_runtime_fallback_reason`. The return type of
   `resolve_providers` is `list[str | tuple[str, dict]]`.

@@ -486,6 +486,11 @@ def prepared_kind() -> str | None:
     return _prepared_kind
 
 
+def prepared_device() -> str | None:
+    """直近の prepare に渡された device（未実行は None）。"""
+    return _prepared_device
+
+
 def last_runtime_fallback_reason() -> str | None:
     """直近に GPU 要求が CPU へ落ちた理由（無ければ None）。GUI 表示用。"""
     return _last_fallback_reason

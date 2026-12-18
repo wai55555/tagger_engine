@@ -93,6 +93,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   README の extras 列挙を合わせ、日本語の captioner 例も英語例と同じく画像を
   読み込んで prompt を求める形にした。同一 captioner インスタンスの並行
   `generate` 呼び出しが保証外であることを明記した。
+- Florence-2 captioner follow-up hardening: ONNX role resolution excludes
+  basenames containing two or more role names and rejects a file selected for
+  two roles; captioner construction reuses an existing runtime preparation
+  without calling `prepare_runtime` again (including across different
+  `base_dir` values), including CPU-prepared state; `CaptionerConfig` validates
+  directly constructed values, `model_files` rejects unknown role keys, the
+  `captioner` manifest block must be an object, `d_model` is validated even with
+  `decoder_head_dim`, `tasks` must be an object when present, normalize values
+  are checked after float32 conversion, token ids are bounded to signed 64-bit
+  range, decoder session input/output names are checked against `decoder_layers`
+  at construction, and missing/import-failed `onnxruntime` reasons name the
+  pinned provider extras or preserve the original import error. README (English
+  and Japanese) documents the rules, including `device="auto"` DirectML order
+  and defined example variables.
+- Florence-2 captioner の追加強化: ONNX 役割解決で複数役割名を含む basename を
+  候補から外し、同一ファイルが 2 役割に選ばれた場合も拒否した。captioner 構築は
+  既存のランタイム準備（CPU 準備済みを含む）があれば別 `base_dir` でも
+  `prepare_runtime` を再実行せず再利用する。`CaptionerConfig` は直接構築時も
+  値を検証し、`model_files` の未知キーを拒否し、manifest の `captioner` 節は
+  dict 必須、`d_model` は `decoder_head_dim` 併記時も検証、`tasks` はある場合に
+  dict 必須、normalize は float32 変換後も検証、token id は符号付き 64-bit 範囲に
+  制限し、decoder セッションの入出力名を構築時に `decoder_layers` と照合する。
+  依存不足/import 失敗の `onnxruntime` reason は固定版 provider extra の案内か
+  元の import 例外を残す。英日 README に規則と `device="auto"` の DirectML 順序、
+  例の変数定義を反映した。
 - README に英日併記の captioner 節と provider 対応表の行（CPU 対応、CUDA 実測
   参考: 約 1.6 倍遅い / VRAM 約 1.7 GB 増 / caption 内容が CPU と異なる /
   Memcpy 警告多数、DirectML 未検証）を追加し、Usage 例の captioner 表記不整合を
