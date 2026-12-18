@@ -48,7 +48,8 @@ def log_dbg(message, *args, **kwargs) -> None:
 
 # onnxruntime はモジュール読込時には import しない。
 # DirectML のコアDLL差し替えは import 前でないと効かないため、
-# 初めて必要になったときに遅延ロードする（失敗は覚えて再試行しない）。
+# 初めて必要になったときに遅延ロードする。失敗後も外部修復に備えて
+# 再試行できるよう、試行済みフラグで恒久的に塞がない。
 _ort_cache = None
 _ort_load_attempted = False
 # 欠けると onnxruntime を import できなくなる capi ファイル。使える .bak が
@@ -69,8 +70,10 @@ def _load_ort():
     global _ort_cache, _ort_load_attempted
     if _ort_cache is not None:
         return _ort_cache
-    if _ort_load_attempted:
-        return None
+    module = sys.modules.get("onnxruntime")
+    if module is not None:
+        _ort_cache = module
+        return _ort_cache
     _ort_load_attempted = True
     try:
         import onnxruntime as _ort_module
@@ -490,24 +493,39 @@ def prepare_failure_reason() -> str | None:
     return _prepare_failure_reason
 
 
-def prepared_kind() -> str | None:
+def _prepared_kind_state() -> str | None:
     """直近の prepare が対象とした種別（cuda/directml。cpu時・未実行は None）。"""
     return _prepared_kind
 
 
-def prepared_device() -> str | None:
+def _prepared_device_state() -> str | None:
     """直近の prepare に渡された device（未実行は None）。"""
     return _prepared_device
 
 
-def prepared_ok() -> bool:
+def _prepared_ok_state() -> bool:
     """直近の prepare_runtime が成功したか（未実行・失敗は False）。"""
     return _prepared_ok
 
 
-def prepared_safe() -> bool:
+def _prepared_safe_state() -> bool:
     """直近の prepare_runtime がコア安全な状態で終わったか（成功または GPU 未整備）。"""
     return _prepared_safe
+
+
+def _capture_prepare_identity() -> tuple[str | None, str | None, str | None]:
+    """利用側の prepare 選択（device/kind）と失敗理由を退避する。"""
+    return _prepared_device, _prepared_kind, _prepare_failure_reason
+
+
+def _restore_prepare_identity(
+    device: str | None, kind: str | None, failure_reason: str | None,
+) -> None:
+    """退避した prepare 選択と失敗理由を復元する（成功状態フラグは変えない）。"""
+    global _prepared_device, _prepared_kind, _prepare_failure_reason
+    _prepared_device = device
+    _prepared_kind = kind
+    _prepare_failure_reason = failure_reason
 
 
 def last_runtime_fallback_reason() -> str | None:

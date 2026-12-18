@@ -169,6 +169,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   ONNX Runtime import 失敗も元のエラーを保持し、0 トークン prompt は vision
   encoder 実行前に拒否する。セッション入力検証は必須名の存在確認（余剰入力は
   拒否しない）として明記した。英日 README とテストを更新した。
+- Florence-2 captioner hardening round 5: GPU-selection identity and failure
+  reason are preserved across captioner CPU retries after unsafe GPU
+  preparation failures (mirror/capi/pending-uninstall); ONNX Runtime loading
+  adopts an already-imported `sys.modules` module and retries after external
+  repair instead of caching failure permanently; `preprocessor_config.json`
+  must be a regular file and is read with a real 64 KiB cap (cap+1 bytes);
+  internal runtime-preparation state helpers are private; decoder output-only
+  noncanonical KV names are covered; comparable static shape/type contracts
+  are checked (symbolic dims skipped); combined decoder limits and
+  normalization quotient finiteness for x in [0,1] are enforced; error name
+  diagnostics are truncated and capped including `model_files`; invalid
+  `tokenizer.from_file` results/exceptions are normalized to `ImportError` and
+  non-string/blank prompts are rejected before image preprocessing.
+  English/Japanese README and tests are updated.
+- Florence-2 captioner の第5回強化: mirror/capi/保留アンインストール等のコア安全でない
+  GPU 準備失敗後に captioner が CPU 再準備しても、GPU の device/種別選択と失敗理由を
+  退避・復元して保持する; ONNX Runtime ローダーは `sys.modules` に既にあるモジュールを
+  採用し、外部修復後の import を再試行して失敗を恒久キャッシュしない;
+  `preprocessor_config.json` は通常ファイル必須で実読込 64 KiB 上限（cap+1 バイト）;
+  ランタイム準備状態ヘルパーは私有化; decoder 出力側のみの非正規 KV 名をテスト固定;
+  比較可能な静的 shape/type 契約を照合（symbolic は素通し）; decoder の組合せ上限と
+  x∈[0,1] の正規化商の有限性を検証; `model_files` を含むエラー診断の名前を切り詰め
+  件数上限化; 不正な `tokenizer.from_file` 戻り値・例外を `ImportError` に正規化し、
+  非文字列・空 prompt を画像前処理前に拒否する。英日 README とテストを更新した。
 - README に英日併記の captioner 節と provider 対応表の行（CPU 対応、CUDA 実測
   参考: 約 1.6 倍遅い / VRAM 約 1.7 GB 増 / caption 内容が CPU と異なる /
   Memcpy 警告多数、DirectML 未検証）を追加し、Usage 例の captioner 表記不整合を

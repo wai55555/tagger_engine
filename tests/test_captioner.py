@@ -125,7 +125,8 @@ def _onnx_model(nodes: list[bytes], inits: list[bytes],
 
 def _captioner_onnx_graphs(layers: int, never_eos: bool,
                            immediate_eos: bool = False,
-                           kv_index_formatter=None) -> dict[str, bytes]:
+                           kv_index_formatter=None,
+                           kv_output_formatter=None) -> dict[str, bytes]:
     """4 セッション分の極小 ONNX を返す。
 
     vision_encoder / embed_tokens / encoder_model は固定の微小テンソルを返し、
@@ -191,10 +192,12 @@ def _captioner_onnx_graphs(layers: int, never_eos: bool,
     ]
     dec_outputs = [_value_info("logits", 1, [_dim(1), _dim(1), _dim(6)])]
     for i in range(layers):
-        index_label = str(i) if kv_index_formatter is None else kv_index_formatter(i)
+        input_label = str(i) if kv_index_formatter is None else kv_index_formatter(i)
+        output_label = (
+            input_label if kv_output_formatter is None else kv_output_formatter(i))
         for suffix in ("decoder.key", "decoder.value", "encoder.key", "encoder.value"):
-            past_name = f"past_key_values.{index_label}.{suffix}"
-            present_name = f"present.{index_label}.{suffix}"
+            past_name = f"past_key_values.{input_label}.{suffix}"
+            present_name = f"present.{output_label}.{suffix}"
             dec_inputs.append(_value_info(past_name, 1, past_dims))
             dec_nodes.append(_node("Identity", [past_name], [present_name],
                                    f"id_{i}_{suffix.replace('.', '_')}"))
@@ -225,11 +228,14 @@ def _write_captioner_fixture(
     config_extra: dict | None = None,
     preprocessor_resampling=None,
     kv_index_formatter=None,
+    kv_output_formatter=None,
 ) -> Path:
     d = root / model_id
     d.mkdir(parents=True, exist_ok=True)
     graphs = _captioner_onnx_graphs(
-        layers, never_eos, immediate_eos, kv_index_formatter=kv_index_formatter)
+        layers, never_eos, immediate_eos,
+        kv_index_formatter=kv_index_formatter,
+        kv_output_formatter=kv_output_formatter)
     files: dict[str, str] = {}
     if unsafe_role_name is not None:
         files[unsafe_role_name] = "https://example.invalid/unsafe.onnx"
@@ -423,7 +429,7 @@ def test_captioner_config_validation_errors(tmp_path):
         # 実際に推論で消費されるフィールドの検証。
         ({"image_size": 0}, "image_size must be positive"),
         ({"image_size": -1}, "image_size must be positive"),
-        ({"image_size": 10**9}, "image_size must be at most 8192"),
+        ({"image_size": 10**9}, "image_size must be at most 2048"),
         ({"max_new_tokens": 10**18}, "max_new_tokens must be at most 4096"),
         ({"decoder_layers": 10**12}, "decoder_layers must be at most 1000000"),
         ({"decoder_attention_heads": 10**12},
@@ -448,6 +454,14 @@ def test_captioner_config_validation_errors(tmp_path):
         ({"normalize_mean": [0.5, 1e39, 0.5]}, "normalize_mean must remain finite in float32"),
         ({"normalize_std": [0.5, 1e-50, 0.5]}, "normalize_std values must be non-zero"),
         ({"normalize_std": [0.5, 1e39, 0.5]}, "normalize_std must remain finite in float32"),
+        ({"normalize_std": [1e-45, 1.0, 1.0]},
+         "normalize_mean/normalize_std would produce non-finite float32 output"),
+        ({"normalize_mean": [3e38, 0.0, 0.0], "normalize_std": [1e-30, 1.0, 1.0]},
+         "normalize_mean/normalize_std would produce non-finite float32 output"),
+        ({"decoder_attention_heads": 4096, "decoder_head_dim": 4096},
+         "decoder_attention_heads * decoder_head_dim must be at most 16384"),
+        ({"decoder_layers": 100000, "decoder_attention_heads": 12, "decoder_head_dim": 64},
+         "decoder_layers * decoder_attention_heads * decoder_head_dim must be at most 4194304"),
         ({"tasks": ["CAPTION"]}, "tasks must be an object mapping task names to prompt strings"),
         ({"tasks": {"CAPTION": 1}}, "tasks must be an object"),
         ({"tasks": "CAPTION"}, "tasks must be an object"),
@@ -795,11 +809,14 @@ def test_build_captioner_rejects_invalid_captioner_settings(tmp_path):
         ({"decoder_attention_heads": 12, "d_model": 768, "decoder_head_dim": 8},
          "decoder_head_dim must equal"),
         ({"eos_token_id": 1 << 63}, "64-bit"),
-        ({"image_size": 10**9}, "at most 8192"),
+        ({"image_size": 10**9}, "at most 2048"),
         ({"max_new_tokens": 10**18}, "at most 4096"),
         ({"decoder_attention_heads": 10**12}, "at most 4096"),
         ({"decoder_head_dim": 10**12}, "at most 4096"),
         ({"decoder_layer": 6}, "unknown captioner config keys: decoder_layer"),
+        ({"normalize_std": [1e-45, 1.0, 1.0]}, "non-finite float32 output"),
+        ({"decoder_attention_heads": 4096, "decoder_head_dim": 4096},
+         "decoder_attention_heads * decoder_head_dim must be at most 16384"),
     ]
     for index, (config_extra, snippet) in enumerate(invalid_cases):
         model_id = f"fixture-bad-setting-{index}"
@@ -1100,8 +1117,8 @@ def test_captioner_prepares_runtime_before_loading_ort(tmp_path, monkeypatch):
         return original_load_ort()
 
     monkeypatch.setattr(captioner_module, "_ort_loaded", lambda: False)
-    monkeypatch.setattr(captioner_module, "prepared_ok", lambda: False)
-    monkeypatch.setattr(captioner_module, "prepared_safe", lambda: False)
+    monkeypatch.setattr(captioner_module, "_prepared_ok_state", lambda: False)
+    monkeypatch.setattr(captioner_module, "_prepared_safe_state", lambda: False)
     monkeypatch.setattr(captioner_module, "prepare_runtime", _fake_prepare)
     monkeypatch.setattr(captioner_module, "_load_ort", _spy_load_ort)
     res = build_captioner("fixture-prepare", root, base_dir=base_dir)
@@ -1130,7 +1147,7 @@ def test_captioner_reuses_existing_preparation_without_reprepare(tmp_path, monke
         return original_load_ort()
 
     monkeypatch.setattr(captioner_module, "_ort_loaded", lambda: False)
-    monkeypatch.setattr(captioner_module, "prepared_ok", lambda: True)
+    monkeypatch.setattr(captioner_module, "_prepared_ok_state", lambda: True)
     monkeypatch.setattr(captioner_module, "prepare_runtime", _fake_prepare)
     monkeypatch.setattr(captioner_module, "_load_ort", _spy_load_ort)
     res = build_captioner("fixture-prior-prepare", root, base_dir=base_dir)
@@ -1145,8 +1162,8 @@ def test_captioner_failed_preparation_aborts_construction(tmp_path, monkeypatch)
     root = tmp_path / "models"
     fixture_dir = _write_captioner_fixture(root, "fixture-failed-prepare", layers=1)
     monkeypatch.setattr(captioner_module, "_ort_loaded", lambda: False)
-    monkeypatch.setattr(captioner_module, "prepared_ok", lambda: False)
-    monkeypatch.setattr(captioner_module, "prepared_safe", lambda: False)
+    monkeypatch.setattr(captioner_module, "_prepared_ok_state", lambda: False)
+    monkeypatch.setattr(captioner_module, "_prepared_safe_state", lambda: False)
     monkeypatch.setattr(captioner_module, "prepare_runtime", lambda *a, **k: False)
     monkeypatch.setattr(
         captioner_module, "prepare_failure_reason", lambda: "core restore failed")
@@ -1177,8 +1194,8 @@ def test_captioner_installed_ort_import_failure_preserves_original_error(tmp_pat
         captioner_module, "_module_installed",
         lambda name: True if name == "onnxruntime" else original_installed(name))
     monkeypatch.setattr(captioner_module, "_ort_loaded", lambda: False)
-    monkeypatch.setattr(captioner_module, "prepared_ok", lambda: False)
-    monkeypatch.setattr(captioner_module, "prepared_safe", lambda: False)
+    monkeypatch.setattr(captioner_module, "_prepared_ok_state", lambda: False)
+    monkeypatch.setattr(captioner_module, "_prepared_safe_state", lambda: False)
     monkeypatch.setattr(captioner_module, "prepare_runtime", lambda *a, **k: True)
     monkeypatch.setattr(captioner_module, "_load_ort", lambda: None)
     res = build_captioner("fixture-broken-ort", root)
@@ -1286,6 +1303,8 @@ def test_captioner_config_direct_construction_validates_values(tmp_path):
         {"decoder_layers": 10**12},
         {"decoder_attention_heads": 10**12},
         {"decoder_head_dim": 10**12},
+        {"normalize_std": [1e-45, 1.0, 1.0]},
+        {"decoder_attention_heads": 4096, "decoder_head_dim": 4096},
     ]
     for kwargs in invalid_kwargs:
         with pytest.raises(ValueError):
@@ -1395,9 +1414,17 @@ def test_captioner_generate_rejects_empty_tokenized_prompt(tmp_path):
         def run(self, *args, **kwargs):
             raise AssertionError("vision_encoder must not run for an empty prompt")
 
+    def _forbidden_preprocess(_image):
+        raise AssertionError("preprocessing must not run for an invalid prompt")
+
     captioner.vision_encoder = _ForbiddenVision()
+    captioner._preprocess_image = _forbidden_preprocess
     with pytest.raises(ValueError, match="at least one token"):
         captioner.generate(image, "")
+    with pytest.raises(ValueError, match="at least one token"):
+        captioner.generate(image, None)
+    with pytest.raises(ValueError, match="at least one token"):
+        captioner.generate(image, 123)
 
 
 def test_captioner_direct_model_files_reject_duplicate_paths(tmp_path):
@@ -1444,11 +1471,11 @@ def test_prepare_runtime_tracks_success_for_device_omitted_cpu(tmp_path, monkeyp
     base = tmp_path / "app"
     base.mkdir()
     assert prov.prepare_runtime(base, device="cpu") is True
-    assert prov.prepared_ok() is True
-    assert prov.prepared_kind() is None
-    assert prov.prepared_device() == "cpu"
+    assert prov._prepared_ok_state() is True
+    assert prov._prepared_kind_state() is None
+    assert prov._prepared_device_state() == "cpu"
     assert prov.prepare_runtime(base) is True
-    assert prov.prepared_ok() is True
+    assert prov._prepared_ok_state() is True
 
 
 def test_captioner_reuses_real_preparation_across_base_dir(tmp_path, monkeypatch):
@@ -1459,7 +1486,7 @@ def test_captioner_reuses_real_preparation_across_base_dir(tmp_path, monkeypatch
     app_base = tmp_path / "app"
     app_base.mkdir()
     assert prov.prepare_runtime(app_base, device="cpu") is True
-    assert prov.prepared_ok() is True
+    assert prov._prepared_ok_state() is True
     captioner_base = tmp_path / "captioner-base"
     runtime_dir = captioner_base / "gpu_runtime"
     runtime_dir.mkdir(parents=True)
@@ -1486,7 +1513,7 @@ def test_captioner_retries_failed_real_prepare_runtime(tmp_path, monkeypatch):
     marker = runtime_dir / "uninstall_pending.json"
     marker.write_text("{bad json", encoding="utf-8")
     assert prov.prepare_runtime(base, device="cpu") is False
-    assert prov.prepared_ok() is False
+    assert prov._prepared_ok_state() is False
     assert prov.prepare_failure_reason() is not None
     assert not marker.exists()
     root = tmp_path / "models"
@@ -1495,7 +1522,7 @@ def test_captioner_retries_failed_real_prepare_runtime(tmp_path, monkeypatch):
     monkeypatch.setattr(captioner_module, "_load_ort", lambda: prov._load_ort())
     res = build_captioner("fixture-real-retry", root, base_dir=base)
     assert res.kind == "ok", res.reason
-    assert prov.prepared_ok() is True
+    assert prov._prepared_ok_state() is True
     assert prov.prepare_failure_reason() is None
 
 
@@ -1506,7 +1533,7 @@ def test_captioner_preprocessor_corrupt_and_oversized_fall_back_to_bilinear(tmp_
     bad_contents = [
         "[" * 10000 + "]" * 10000,
         '{"resample": ' + "9" * 5000 + "}",
-        "{" + " " * (70 * 1024) + "}",
+        '{"resample": 3, "pad": "' + "x" * (70 * 1024) + '"}',
     ]
     for content in bad_contents:
         preprocessor.write_text(content, encoding="utf-8")
@@ -1569,12 +1596,12 @@ def test_build_captioner_preserves_safe_gpu_unavailable_preparation(tmp_path, mo
     }
     (runtime_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     assert prov.prepare_runtime(base, device="cuda") is False
-    assert prov.prepared_safe() is True
-    assert prov.prepared_ok() is False
+    assert prov._prepared_safe_state() is True
+    assert prov._prepared_ok_state() is False
     failure_reason = prov.prepare_failure_reason()
     assert failure_reason and "cuda GPU components are not ready" in failure_reason
-    assert prov.prepared_device() == "cuda"
-    assert prov.prepared_kind() == "cuda"
+    assert prov._prepared_device_state() == "cuda"
+    assert prov._prepared_kind_state() == "cuda"
 
     root = tmp_path / "models"
     _write_captioner_fixture(root, "fixture-gpu-unavailable", layers=1)
@@ -1582,11 +1609,11 @@ def test_build_captioner_preserves_safe_gpu_unavailable_preparation(tmp_path, mo
     monkeypatch.setattr(captioner_module, "_load_ort", lambda: prov._load_ort())
     res = build_captioner("fixture-gpu-unavailable", root, base_dir=base)
     assert res.kind == "ok", res.reason
-    assert prov.prepared_device() == "cuda"
-    assert prov.prepared_kind() == "cuda"
+    assert prov._prepared_device_state() == "cuda"
+    assert prov._prepared_kind_state() == "cuda"
     assert prov.prepare_failure_reason() == failure_reason
-    assert prov.prepared_safe() is True
-    assert prov.prepared_ok() is False
+    assert prov._prepared_safe_state() is True
+    assert prov._prepared_ok_state() is False
 
 
 def test_captioner_retries_ort_import_after_prepare_restores_core(tmp_path, monkeypatch):
@@ -1608,6 +1635,7 @@ def test_captioner_retries_ort_import_after_prepare_restores_core(tmp_path, monk
         return original_import(name, globals, locals, fromlist, level)
 
     monkeypatch.setattr(builtins, "__import__", _fake_import)
+    monkeypatch.delitem(sys.modules, "onnxruntime", raising=False)
     monkeypatch.setattr(prov, "_ort_cache", None)
     monkeypatch.setattr(prov, "_ort_load_attempted", False)
     monkeypatch.setattr(prov, "_ort_loaded", lambda: False)
@@ -1621,7 +1649,7 @@ def test_captioner_retries_ort_import_after_prepare_restores_core(tmp_path, monk
     assert res.kind == "ok", res.reason
     assert prov._load_ort() is not None
     assert prov._ort_cache is not None
-    assert prov.prepared_ok() is True
+    assert prov._prepared_ok_state() is True
 
 
 def test_captioner_kv_layers_rejects_noncanonical_indices():
@@ -1643,7 +1671,7 @@ def test_captioner_kv_layers_rejects_noncanonical_indices():
     ])
 
 
-def test_captioner_session_input_validation_checks_required_names_only():
+def test_captioner_session_input_validation_checks_required_names_only(tmp_path):
     class _Input:
         def __init__(self, name):
             self.name = name
@@ -1656,6 +1684,7 @@ def test_captioner_session_input_validation_checks_required_names_only():
             return [_Input(name) for name in self._names]
 
     captioner = object.__new__(Florence2Captioner)
+    captioner.config = CaptionerConfig(model_dir=tmp_path)
     captioner.vision_encoder = _Session(["pixel_values", "extra_optional"])
     captioner.embed_tokens = _Session(["input_ids", "extra_optional"])
     captioner.encoder_model = _Session(
@@ -1760,6 +1789,376 @@ def test_build_captioner_ambiguous_role_error_message_is_bounded(tmp_path):
     assert "ambiguous captioner file name for vision_encoder" in reason
     assert "(+1995 more)" in reason
     assert len(reason) < 1000
+
+
+def test_captioner_preprocessor_capped_read_and_non_regular_files(tmp_path, monkeypatch):
+    import stat as stat_module
+
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    preprocessor = model_dir / "preprocessor_config.json"
+
+    # stat は小さいと言うが実ファイルは 64 KiB 超の有効 JSON（read cap+1 で拒否）。
+    preprocessor.write_text(
+        '{"resample": 3, "pad": "' + "x" * (70 * 1024) + '"}', encoding="utf-8")
+
+    class _SmallStat:
+        st_mode = stat_module.S_IFREG | 0o644
+        st_size = 0
+
+    real_stat = Path.stat
+
+    def _fake_stat(self, *args, **kwargs):
+        if self == preprocessor:
+            return _SmallStat()
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", _fake_stat)
+    assert build_captioner_config(model_dir, {}).resampling == "bilinear"
+    monkeypatch.setattr(Path, "stat", real_stat)
+    # 上限内の有効 JSON は通常どおり読める。
+    preprocessor.write_text('{"resample": 3}', encoding="utf-8")
+    assert build_captioner_config(model_dir, {}).resampling == "bicubic"
+
+    if hasattr(os, "mkfifo"):
+        preprocessor.unlink()
+        os.mkfifo(preprocessor)
+        try:
+            assert build_captioner_config(model_dir, {}).resampling == "bilinear"
+        finally:
+            preprocessor.unlink()
+    zero = Path("/dev/zero")
+    if zero.exists():
+        try:
+            preprocessor.symlink_to(zero)
+        except OSError:
+            pass
+        else:
+            try:
+                assert build_captioner_config(model_dir, {}).resampling == "bilinear"
+            finally:
+                preprocessor.unlink()
+
+
+def test_build_captioner_rejects_output_only_noncanonical_kv_name(tmp_path):
+    root = tmp_path / "models"
+    fixture_dir = _write_captioner_fixture(
+        root, "fixture-kv-output-bad", layers=1,
+        kv_output_formatter=lambda i: f"{i:02d}")
+    res = build_captioner("fixture-kv-output-bad", root)
+    assert res.kind == "error", res.reason
+    assert res.captioner is None
+    assert res.entry is not None and res.model_dir == fixture_dir
+    reason = res.reason or ""
+    assert "invalid outputs" in reason
+    assert "present.00" in reason
+    assert "invalid inputs" not in reason
+
+
+def test_build_captioner_rejects_static_vision_shape_mismatch(tmp_path):
+    root = tmp_path / "models"
+    fixture_dir = _write_captioner_fixture(
+        root, "fixture-image-size-mismatch", layers=1,
+        config_extra={"image_size": 8})
+    res = build_captioner("fixture-image-size-mismatch", root)
+    assert res.kind == "error", res.reason
+    assert res.captioner is None
+    assert res.entry is not None and res.model_dir == fixture_dir
+    reason = res.reason or ""
+    assert "session contract mismatch" in reason
+    assert "pixel_values" in reason
+    manifest = json.loads((fixture_dir / "model_config.json").read_text(encoding="utf-8"))
+    cfg = build_captioner_config(fixture_dir, manifest)
+    with pytest.raises(ValueError, match="pixel_values"):
+        Florence2Captioner(cfg)
+
+
+def test_captioner_decoder_static_shape_type_and_extra_input(tmp_path):
+    class _Arg:
+        def __init__(self, name, shape, arg_type):
+            self.name = name
+            self.shape = shape
+            self.type = arg_type
+
+    class _Session:
+        def __init__(self, inputs, outputs):
+            self._inputs = inputs
+            self._outputs = outputs
+
+        def get_inputs(self):
+            return self._inputs
+
+        def get_outputs(self):
+            return self._outputs
+
+    def _valid_inputs():
+        args = [
+            _Arg("encoder_attention_mask", [1, "seq"], "tensor(int64)"),
+            _Arg("encoder_hidden_states", [1, "seq", "h"], "tensor(float)"),
+            _Arg("inputs_embeds", [1, 1, "h"], "tensor(float)"),
+            _Arg("use_cache_branch", [1], "tensor(bool)"),
+        ]
+        for suffix in ("decoder.key", "decoder.value", "encoder.key", "encoder.value"):
+            args.append(_Arg(
+                f"past_key_values.0.{suffix}", [1, 12, 0, 64], "tensor(float)"))
+        return args
+
+    def _valid_outputs():
+        outputs = [_Arg("logits", [1, "seq", "vocab"], "tensor(float)")]
+        for suffix in ("decoder.key", "decoder.value", "encoder.key", "encoder.value"):
+            outputs.append(_Arg(f"present.0.{suffix}", [1, 12, "seq", 64], "tensor(float)"))
+        return outputs
+
+    captioner = object.__new__(Florence2Captioner)
+    captioner.config = CaptionerConfig(
+        model_dir=tmp_path, decoder_layers=1,
+        decoder_attention_heads=12, decoder_head_dim=64)
+    captioner._decoder_output_names = [o.name for o in _valid_outputs()]
+    captioner.decoder_model_merged = _Session(
+        _valid_inputs() + [_Arg("extra_decoder_input", [1], "tensor(float)")],
+        _valid_outputs())
+    captioner._validate_decoder_contract()
+
+    bad_inputs = _valid_inputs()
+    for arg in bad_inputs:
+        if arg.name == "use_cache_branch":
+            arg.type = "tensor(int64)"
+    for arg in bad_inputs:
+        if arg.name == "past_key_values.0.decoder.key":
+            arg.shape = [1, 16, 0, 32]
+    captioner.decoder_model_merged = _Session(bad_inputs, _valid_outputs())
+    with pytest.raises(ValueError) as excinfo:
+        captioner._validate_decoder_contract()
+    message = str(excinfo.value)
+    assert "static shape/type mismatch" in message
+    assert "use_cache_branch has type tensor(int64)" in message
+    assert len(message) < 1000
+
+
+def test_captioner_gpu_mirror_failure_preserves_identity_across_cpu_retry(tmp_path, monkeypatch):
+    from tagger_engine import captioner as captioner_module
+    from tagger_engine import providers as prov
+
+    _fake_runtime_env(tmp_path, monkeypatch)
+    runtime_dir = tmp_path / "gpu_runtime"
+    runtime_dir.mkdir(parents=True)
+    cuda_entry = {"name": "onnxruntime_providers_cuda.dll", "location": "capi"}
+    manifest = {
+        "schema": 1, "kind": "cuda", "ort_version": "1.23.0",
+        "files": [cuda_entry],
+        "kinds": {"cuda": {"ort_version": "1.23.0", "files": [cuda_entry]}},
+    }
+    (runtime_dir / "onnxruntime_providers_cuda.dll").write_bytes(b"cuda-prov")
+    (runtime_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    blocked_parent = tmp_path / "blocked"
+    blocked_parent.write_text("not a directory", encoding="utf-8")
+    blocked_capi = blocked_parent / "onnxruntime" / "capi"
+    monkeypatch.setattr(prov, "capi_dir", lambda *args, **kwargs: blocked_capi)
+    assert prov.prepare_runtime(tmp_path, device="cuda") is False
+    assert prov._prepared_safe_state() is False
+    assert prov._prepared_ok_state() is False
+    failure = prov.prepare_failure_reason()
+    assert failure and "could not be mirrored" in failure
+    assert prov._prepared_device_state() == "cuda"
+    assert prov._prepared_kind_state() == "cuda"
+
+    root = tmp_path / "models"
+    _write_captioner_fixture(root, "fixture-mirror-failure", layers=1)
+    monkeypatch.setattr(captioner_module, "_ort_loaded", lambda: False)
+    monkeypatch.setattr(captioner_module, "_load_ort", lambda: prov._load_ort())
+    res = build_captioner("fixture-mirror-failure", root, base_dir=tmp_path)
+    assert res.kind == "ok", res.reason
+    assert prov._prepared_device_state() == "cuda"
+    assert prov._prepared_kind_state() == "cuda"
+    assert prov.prepare_failure_reason() == failure
+    assert prov._prepared_ok_state() is True
+    assert prov._prepared_safe_state() is True
+
+
+def test_load_ort_adopts_sys_modules_and_retries_after_repair(tmp_path, monkeypatch):
+    import builtins
+
+    from tagger_engine import providers as prov
+
+    original_sys_module = sys.modules.pop("onnxruntime", None)
+    try:
+        monkeypatch.setattr(prov, "_ort_cache", None)
+        monkeypatch.setattr(prov, "_ort_load_attempted", True)
+        original_import = builtins.__import__
+
+        def _always_fail(name, globals=None, locals=None, fromlist=(), level=0):
+            if name == "onnxruntime":
+                raise OSError("broken core")
+            return original_import(name, globals, locals, fromlist, level)
+
+        monkeypatch.setattr(builtins, "__import__", _always_fail)
+        assert prov._load_ort() is None
+        sentinel = object()
+        sys.modules["onnxruntime"] = sentinel
+        assert prov._load_ort() is sentinel
+
+        # 外部修復後の再試行（sys.modules 無し・途中失敗キャッシュあり）。
+        sys.modules.pop("onnxruntime", None)
+        monkeypatch.setattr(prov, "_ort_cache", None)
+        monkeypatch.setattr(prov, "_ort_load_attempted", False)
+        state = {"failed_once": False}
+
+        def _fail_once(name, globals=None, locals=None, fromlist=(), level=0):
+            if name == "onnxruntime" and not state["failed_once"]:
+                state["failed_once"] = True
+                raise OSError("broken core")
+            return original_import(name, globals, locals, fromlist, level)
+
+        monkeypatch.setattr(builtins, "__import__", _fail_once)
+        assert prov._load_ort() is None
+        assert prov._ort_load_attempted is True
+        assert prov._load_ort() is not None
+    finally:
+        sys.modules.pop("onnxruntime", None)
+        if original_sys_module is not None:
+            sys.modules["onnxruntime"] = original_sys_module
+
+
+def test_captioner_recovers_when_ort_appears_in_sys_modules(tmp_path, monkeypatch):
+    import importlib
+
+    from tagger_engine import providers as prov
+
+    root = tmp_path / "models"
+    _write_captioner_fixture(root, "fixture-sys-modules-ort", layers=1)
+    actual = importlib.import_module("onnxruntime")
+    monkeypatch.setitem(sys.modules, "onnxruntime", actual)
+    monkeypatch.setattr(prov, "_ort_cache", None)
+    monkeypatch.setattr(prov, "_ort_load_attempted", True)
+    res = build_captioner("fixture-sys-modules-ort", root)
+    assert res.kind == "ok", res.reason
+
+
+def test_prepare_safe_flags_reset_on_unsafe_failure(tmp_path, monkeypatch):
+    from tagger_engine import providers as prov
+
+    _fake_runtime_env(tmp_path, monkeypatch)
+    safe_base = tmp_path / "safe-base"
+    safe_base.mkdir()
+    assert prov.prepare_runtime(safe_base, device="cpu") is True
+    assert prov._prepared_safe_state() is True
+    assert prov._prepared_ok_state() is True
+    unsafe_base = tmp_path / "unsafe-base"
+    (unsafe_base / "gpu_runtime").mkdir(parents=True)
+    (unsafe_base / "gpu_runtime" / "uninstall_pending.json").write_text(
+        "{bad json", encoding="utf-8")
+    assert prov.prepare_runtime(unsafe_base, device="cuda") is False
+    assert prov._prepared_safe_state() is False
+    assert prov._prepared_ok_state() is False
+    assert prov.prepare_failure_reason() is not None
+
+
+def test_captioner_error_messages_are_bounded_for_long_names(tmp_path):
+    long_name = "x" * 100000
+    with pytest.raises(ValueError) as excinfo:
+        build_captioner_config(tmp_path, {"captioner": {long_name: 1}})
+    message = str(excinfo.value)
+    assert "unknown captioner config keys" in message
+    assert len(message) < 500
+    assert "..." in message
+
+    root = tmp_path / "models"
+    fixture_dir = _write_captioner_fixture(root, "fixture-long-manifest-names", layers=1)
+    manifest = json.loads((fixture_dir / "model_config.json").read_text(encoding="utf-8"))
+    cfg = build_captioner_config(fixture_dir, manifest)
+    long_path = fixture_dir / "onnx" / "vision_encoder_quantized.onnx"
+    with pytest.raises(ValueError) as excinfo:
+        Florence2Captioner(cfg, model_files={long_name: long_path})
+    message = str(excinfo.value)
+    assert "unknown captioner model_files keys" in message
+    assert len(message) < 500
+    assert "..." in message
+
+    many_keys = {f"k{i}": long_path for i in range(2000)}
+    with pytest.raises(ValueError) as excinfo:
+        Florence2Captioner(cfg, model_files=many_keys)
+    message = str(excinfo.value)
+    assert "unknown captioner model_files keys" in message
+    assert "(+1995 more)" in message
+    assert len(message) < 500
+
+    files = {
+        f"onnx/vision_encoder_{'a' * 100000}_{i}.onnx": "https://example.invalid/v.onnx"
+        for i in range(2)
+    }
+    files.update(_manifest_files(fixture_dir))
+    files.pop("onnx/vision_encoder_quantized.onnx", None)
+    _rewrite_manifest_files(fixture_dir, files)
+    res = build_captioner("fixture-long-manifest-names", root)
+    assert res.kind == "error"
+    reason = res.reason or ""
+    assert "ambiguous captioner file name" in reason
+    assert len(reason) < 1000
+    assert "..." in reason
+
+    long_kv_root = tmp_path / "models-long-kv"
+    model_id = "fixture-long-kv-name"
+    _write_captioner_fixture(
+        long_kv_root, model_id, layers=1,
+        kv_index_formatter=lambda i: "q" * 100000)
+    res = build_captioner(model_id, long_kv_root)
+    assert res.kind == "error"
+    reason = res.reason or ""
+    assert "invalid inputs" in reason
+    assert len(reason) < 1500
+
+
+def test_captioner_invalid_tokenizer_from_file_results_raise_import_error(tmp_path, monkeypatch):
+    from tagger_engine import captioner as captioner_module
+
+    root = tmp_path / "models"
+    fixture_dir = _write_captioner_fixture(root, "fixture-broken-tokenizer-return", layers=1)
+    manifest = json.loads((fixture_dir / "model_config.json").read_text(encoding="utf-8"))
+    cfg = build_captioner_config(fixture_dir, manifest)
+
+    class _NoVocab:
+        def encode(self, text):
+            return type("_E", (), {"ids": [1]})()
+
+        def decode(self, ids, skip_special_tokens=True):
+            return "cap"
+
+    def _valid_tokenizer(vocab_size):
+        class _Tok(_NoVocab):
+            def get_vocab_size(self):
+                return vocab_size
+        return _Tok()
+
+    cases = [
+        ("none", lambda path: None),
+        ("string", lambda path: "not a tokenizer"),
+        ("float", lambda path: 1.5),
+        ("no-get-vocab", lambda path: _NoVocab()),
+        ("vocab-none", lambda path: _valid_tokenizer(None)),
+        ("vocab-str", lambda path: _valid_tokenizer("6")),
+        ("vocab-float", lambda path: _valid_tokenizer(6.0)),
+        ("vocab-bool", lambda path: _valid_tokenizer(True)),
+        ("vocab-zero", lambda path: _valid_tokenizer(0)),
+        ("vocab-negative", lambda path: _valid_tokenizer(-1)),
+        ("raises", lambda path: (_ for _ in ()).throw(RuntimeError("boom"))),
+    ]
+    for label, loader in cases:
+        class _FakeTokenizerClass:
+            from_file = staticmethod(loader)
+
+        monkeypatch.setattr(
+            captioner_module, "_load_tokenizer_class", lambda cls=_FakeTokenizerClass: cls)
+        with pytest.raises(ImportError) as excinfo:
+            Florence2Captioner(cfg)
+        message = str(excinfo.value)
+        if label == "raises":
+            assert "RuntimeError: boom" in message
+
+        res = build_captioner("fixture-broken-tokenizer-return", root)
+        assert res.kind == "error", (label, res.kind, res.reason)
+        assert res.captioner is None
+        assert res.entry is not None and res.model_dir == fixture_dir
+        assert "ImportError" in (res.reason or "")
 
 
 def test_package_import_does_not_load_captioner_dependencies(tmp_path):

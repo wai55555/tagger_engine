@@ -18,6 +18,7 @@ import importlib
 import importlib.util
 import json
 import math
+import stat
 import struct
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -38,12 +39,14 @@ from .core import (
     resampling_filter,
 )
 from .providers import (
+    _capture_prepare_identity,
     _load_ort,
     _ort_loaded,
+    _prepared_ok_state,
+    _prepared_safe_state,
+    _restore_prepare_identity,
     prepare_failure_reason,
     prepare_runtime,
-    prepared_ok,
-    prepared_safe,
 )
 from .registry import ModelEntry, config_mapping, get_model_entry
 
@@ -63,11 +66,14 @@ _ALLOWED_RESAMPLING = frozenset(_CORE_RESAMPLING_NAMES)
 _PREPROCESSOR_CONFIG_MAX_BYTES = 64 * 1024
 _KV_SUFFIXES = ("decoder.key", "decoder.value", "encoder.key", "encoder.value")
 _KV_INDEX_MAX_DIGITS = 6
-_MAX_IMAGE_SIZE = 8192
+_MAX_IMAGE_SIZE = 2048
 _MAX_NEW_TOKENS = 4096
 _MAX_DECODER_LAYERS = 1_000_000
 _MAX_DECODER_ATTENTION_HEADS = 4096
 _MAX_DECODER_HEAD_DIM = 4096
+_MAX_DECODER_HIDDEN_DIM = 16384
+_MAX_DECODER_KV_ELEMENTS = 4_194_304
+_MAX_DISPLAY_NAME_LENGTH = 100
 _CAPTIONER_CONFIG_KEYS = frozenset({
     "image_size",
     "normalize_mean",
@@ -91,10 +97,17 @@ def _default_get_string(section: str, key: str, **kwargs: Any) -> str:
     return str(key)
 
 
+def _truncate_name(name: str, limit: int = _MAX_DISPLAY_NAME_LENGTH) -> str:
+    if len(name) <= limit:
+        return name
+    return name[: limit - 3] + "..."
+
+
 def _summarize_names(names: list[str], limit: int = 5) -> str:
+    shown = [_truncate_name(name) for name in names[:limit]]
     if len(names) <= limit:
-        return ", ".join(names)
-    return f"{', '.join(names[:limit])} (+{len(names) - limit} more)"
+        return ", ".join(shown)
+    return f"{', '.join(shown)} (+{len(names) - limit} more)"
 
 
 def _module_installed(name: str) -> bool:
@@ -149,6 +162,33 @@ def _normalize_triple(value: Any, field: str, *, nonzero: bool) -> tuple[float, 
     return (numbers[0], numbers[1], numbers[2])
 
 
+def _float32_or_inf(value: float) -> float:
+    try:
+        return struct.unpack("<f", struct.pack("<f", value))[0]
+    except (OverflowError, struct.error):
+        return math.inf
+
+
+def _validate_normalization_range(
+    normalize_mean: tuple[float, float, float],
+    normalize_std: tuple[float, float, float],
+) -> None:
+    """x in [0, 1] の float32 正規化結果が有限になることを確認する。"""
+    for channel in range(3):
+        mean = _float32_or_inf(float(normalize_mean[channel]))
+        std = _float32_or_inf(float(normalize_std[channel]))
+        if not math.isfinite(mean) or not math.isfinite(std) or std == 0.0:
+            raise ValueError(
+                "captioner normalize_mean/normalize_std must be finite and non-zero in float32")
+        for x in (0.0, 1.0):
+            numerator = _float32_or_inf(x - mean)
+            quotient = _float32_or_inf(numerator / abs(std))
+            if not math.isfinite(numerator) or not math.isfinite(quotient):
+                raise ValueError(
+                    "captioner normalize_mean/normalize_std would produce "
+                    "non-finite float32 output")
+
+
 @dataclass(frozen=True)
 class CaptionerConfig:
     """captioner の設定値。構築時に消費フィールドを検証し、不正値は ValueError。"""
@@ -191,6 +231,14 @@ class CaptionerConfig:
             raise ValueError("captioner decoder_head_dim must be positive")
         if head_dim > _MAX_DECODER_HEAD_DIM:
             raise ValueError(f"captioner decoder_head_dim must be at most {_MAX_DECODER_HEAD_DIM}")
+        if attention_heads * head_dim > _MAX_DECODER_HIDDEN_DIM:
+            raise ValueError(
+                "captioner decoder_attention_heads * decoder_head_dim must be at most "
+                f"{_MAX_DECODER_HIDDEN_DIM}")
+        if decoder_layers * attention_heads * head_dim > _MAX_DECODER_KV_ELEMENTS:
+            raise ValueError(
+                "captioner decoder_layers * decoder_attention_heads * decoder_head_dim "
+                f"must be at most {_MAX_DECODER_KV_ELEMENTS}")
         image_size = _require_integer(self.image_size, "image_size")
         if image_size <= 0:
             raise ValueError("captioner image_size must be positive")
@@ -205,6 +253,7 @@ class CaptionerConfig:
             self.normalize_mean, "normalize_mean", nonzero=False)
         normalize_std = _normalize_triple(
             self.normalize_std, "normalize_std", nonzero=True)
+        _validate_normalization_range(normalize_mean, normalize_std)
         object.__setattr__(self, "normalize_mean", normalize_mean)
         object.__setattr__(self, "normalize_std", normalize_std)
         eos_token_id = _require_integer(self.eos_token_id, "eos_token_id")
@@ -263,22 +312,35 @@ def _read_preprocessor_resampling(model_dir: Path) -> str:
     """
     path = model_dir / "preprocessor_config.json"
     try:
-        size = path.stat().st_size
+        st = path.stat()
     except OSError:
         log_dbg(f"captioner: {path.name} not found or unreadable; using BILINEAR resampling (Florence-2 default).")
         return "bilinear"
-    if size > _PREPROCESSOR_CONFIG_MAX_BYTES:
+    if not stat.S_ISREG(st.st_mode):
         log_dbg(
-            f"captioner: {path.name} is too large ({size} bytes > "
+            f"captioner: {path.name} is not a regular file; using BILINEAR resampling.")
+        return "bilinear"
+    if st.st_size > _PREPROCESSOR_CONFIG_MAX_BYTES:
+        log_dbg(
+            f"captioner: {path.name} is too large ({st.st_size} bytes > "
             f"{_PREPROCESSOR_CONFIG_MAX_BYTES}); using BILINEAR resampling.")
         return "bilinear"
     try:
-        with path.open(encoding="utf-8") as fp:
-            data: Any = json.load(fp)
+        with path.open("rb") as fp:
+            raw = fp.read(_PREPROCESSOR_CONFIG_MAX_BYTES + 1)
+    except OSError as e:
+        log_dbg(f"captioner: could not read {path.name} ({type(e).__name__}: {e}); using BILINEAR resampling.")
+        return "bilinear"
+    if len(raw) > _PREPROCESSOR_CONFIG_MAX_BYTES:
+        log_dbg(
+            f"captioner: {path.name} exceeds {_PREPROCESSOR_CONFIG_MAX_BYTES} bytes; using BILINEAR resampling.")
+        return "bilinear"
+    try:
+        data: Any = json.loads(raw.decode("utf-8"))
     except Exception as e:  # noqa: BLE001 - 補助ファイル破損で初期化を落とさない
         # 不正 UTF-8・深いネスト（RecursionError）・巨大整数の桁数制限（ValueError）
         # 等も含めて、補助ファイルの読み取り失敗は BILINEAR へ倒す。
-        log_dbg(f"captioner: could not read {path.name} ({type(e).__name__}: {e}); using BILINEAR resampling.")
+        log_dbg(f"captioner: could not parse {path.name} ({type(e).__name__}: {e}); using BILINEAR resampling.")
         return "bilinear"
 
     value = data.get("resample") if isinstance(data, dict) else None
@@ -302,18 +364,22 @@ def build_captioner_config(model_dir: Path, model_config: dict[str, Any]) -> Cap
     実際に推論で消費されるフィールドを検証し、不正値は ValueError にする:
     ``decoder_layers`` / ``decoder_attention_heads`` / ``decoder_head_dim`` /
     ``image_size`` / ``max_new_tokens`` は正の整数（bool・float は拒否）で
-    実用上限（layers <= 1000000, heads/head_dim <= 4096, image_size <= 8192,
-    max_new_tokens <= 4096）以下、``d_model`` を指定する場合は正の整数で
-    ``decoder_attention_heads`` で割り切れること（``decoder_head_dim`` 併記時も
-    検証し、併記時は ``decoder_head_dim == d_model // decoder_attention_heads``。
-    明示 null は拒否）、``normalize_mean`` / ``normalize_std`` は長さ 3 の
-    有限数（float32 変換後も有限、std は 0 以外）、``eos_token_id`` /
+    実用上限（layers <= 1000000, heads/head_dim <= 4096, image_size <= 2048,
+    max_new_tokens <= 4096、heads * head_dim <= 16384、
+    layers * heads * head_dim <= 4194304）以下、``d_model`` を指定する場合は
+    正の整数で ``decoder_attention_heads`` で割り切れること
+    （``decoder_head_dim`` 併記時も検証し、併記時は
+    ``decoder_head_dim == d_model // decoder_attention_heads``。明示 null は
+    拒否）、``normalize_mean`` / ``normalize_std`` は長さ 3 の有限数
+    （float32 変換後も有限、std は 0 以外、x∈[0,1] の商も float32 で有限）、
+    ``eos_token_id`` /
     ``decoder_start_token_id`` は非負の int64、``tasks`` は文字列から空でない
     文字列への dict、``default_task`` は文字列。
     ``captioner`` 節が dict でない場合と、未知のキー（typo 等）は ValueError。
     未使用フィールド（``image_seq_length`` / ``bos_token_id`` / ``pad_token_id``）
-    は検証しない。preprocessor_config.json は 64 KiB 上限で読み、欠落・過大・
-    解析不能（深いネストや巨大整数を含む）は ``bilinear`` にフォールバックする。
+    は検証しない。preprocessor_config.json は通常ファイル必須・実読込 64 KiB
+    上限（cap+1 バイト読み）とし、欠落・非通常ファイル・過大・解析不能
+    （深いネストや巨大整数を含む）は ``bilinear`` にフォールバックする。
     """
     raw_cap = model_config.get("captioner")
     if "captioner" in model_config and not isinstance(raw_cap, dict):
@@ -411,8 +477,10 @@ class Florence2Captioner:
     画像列の反復・停止 UI・ファイル書き込みは利用側が持つ。
     ``model_files`` は 4 役割の未知キーと同一ファイルの重複割当を拒否する。
     構築時に tokenizer の語彙範囲と 4 セッションの必須入力名の存在（余剰入力は
-    拒否しない）を照合し、decoder は KV 層インデックスを ``decoder_layers`` と
-    両方向・正規表記（ASCII 数字・先行ゼロなし・6 桁以下）で照合する。
+    拒否しない）、比較可能な静的 shape/type を照合し、decoder は KV 層
+    インデックスを ``decoder_layers`` と両方向・正規表記（ASCII 数字・先行ゼロ
+    なし・6 桁以下）で照合する。tokenizer の from_file 例外・不正戻り値も
+    ImportError に正規化する。
     """
 
     def __init__(
@@ -430,7 +498,7 @@ class Florence2Captioner:
         if model_files is not None:
             unknown_keys = [key for key in model_files if key not in _CAPTIONER_ROLES]
             if unknown_keys:
-                names = ", ".join(sorted(str(key) for key in unknown_keys))
+                names = _summarize_names(sorted(str(key) for key in unknown_keys))
                 raise ValueError(
                     f"unknown captioner model_files keys: {names} "
                     f"(expected one of {', '.join(_CAPTIONER_ROLES)})")
@@ -470,13 +538,45 @@ class Florence2Captioner:
             if resolved_path in seen_paths:
                 raise ValueError(
                     "captioner model_files assigns the same file to "
-                    f"{seen_paths[resolved_path]} and {role}: {path}")
+                    f"{seen_paths[resolved_path]} and {role}: "
+                    f"{_truncate_name(str(path))}")
             seen_paths[resolved_path] = role
         resolved_tokenizer = (Path(tokenizer_path) if tokenizer_path is not None
                               else config.model_dir / "tokenizer.json")
+        base_error = self.get_string("CaptionCore", "Required_Libraries_NotFound")
         # 4 セッションを構築する前に解析し、破損・欠落を fail-fast で報告する。
-        self.tokenizer = tokenizer_cls.from_file(str(resolved_tokenizer))
-        vocab_size = self.tokenizer.get_vocab_size()
+        try:
+            tokenizer = tokenizer_cls.from_file(str(resolved_tokenizer))
+        except Exception as e:
+            raise ImportError(
+                f"{base_error}: tokenizers failed to load {resolved_tokenizer.name}: "
+                f"{type(e).__name__}: {e}") from e
+        required_methods = ("encode", "decode", "get_vocab_size")
+        try:
+            missing_methods = [
+                name for name in required_methods
+                if not callable(getattr(tokenizer, name, None))
+            ]
+        except Exception as e:
+            raise ImportError(
+                f"{base_error}: tokenizer.from_file returned an invalid object "
+                f"({type(e).__name__}: {e})") from e
+        if tokenizer is None or missing_methods:
+            raise ImportError(
+                f"{base_error}: tokenizer.from_file returned an invalid object "
+                f"({type(tokenizer).__name__}; missing callable: "
+                f"{', '.join(missing_methods) if missing_methods else 'object is None'})")
+        try:
+            vocab_size = tokenizer.get_vocab_size()
+        except Exception as e:
+            raise ImportError(
+                f"{base_error}: tokenizer.get_vocab_size failed: "
+                f"{type(e).__name__}: {e}") from e
+        if isinstance(vocab_size, bool) or not isinstance(vocab_size, int) or vocab_size <= 0:
+            raise ImportError(
+                f"{base_error}: tokenizer vocabulary size must be a positive integer "
+                f"(got {type(vocab_size).__name__})")
+        self.tokenizer = tokenizer
         for field_name, token_id in (
             ("eos_token_id", config.eos_token_id),
             ("decoder_start_token_id", config.decoder_start_token_id),
@@ -488,13 +588,24 @@ class Florence2Captioner:
 
         # CPU 専用: このプロセスでまだ成功した prepare がなければ CPU 向け
         # （差し替えコアの復元）を済ませる。既に prepare 済みなら、別 base での
-        # 再実行をせずそのまま引き継ぐ。失敗後の再試行はここで行う。
-        if (ort_mod is None and not _ort_loaded() and not prepared_ok()
-                and not prepared_safe()
-                and not prepare_runtime(base_dir, device="cpu")):
-            raise RuntimeError(
-                "captioner runtime preparation failed: "
-                f"{prepare_failure_reason() or 'unknown reason'}")
+        # 再実行をせずそのまま引き継ぐ。コア状態不明の GPU 失敗後の再試行では
+        # 利用側の device/kind/失敗理由を退避・復元する。
+        if (ort_mod is None and not _ort_loaded() and not _prepared_ok_state()
+                and not _prepared_safe_state()):
+            prior_device, prior_kind, prior_failure = _capture_prepare_identity()
+            preserve_gpu_identity = (
+                prior_device in ("cuda", "directml", "auto")
+                or prior_kind in ("cuda", "directml")
+            )
+            prepared = prepare_runtime(base_dir, device="cpu")
+            if not prepared:
+                retry_failure = prepare_failure_reason() or "unknown reason"
+                if preserve_gpu_identity:
+                    _restore_prepare_identity(prior_device, prior_kind, prior_failure)
+                raise RuntimeError(
+                    f"captioner runtime preparation failed: {retry_failure}")
+            if preserve_gpu_identity:
+                _restore_prepare_identity(prior_device, prior_kind, prior_failure)
         if ort_mod is None:
             ort_mod = _load_ort()
             if ort_mod is None:
@@ -514,24 +625,73 @@ class Florence2Captioner:
         self._validate_decoder_contract()
         log_dbg(self.get_string("CaptionCore", "Info_Sessions_Loaded"))
 
-    def _validate_session_inputs(self) -> None:
-        """decoder 以外の 3 セッションの必須入力名の存在を構築時に照合する。
+    @staticmethod
+    def _arg_contract_problems(
+        role: str,
+        name: str,
+        arg: Any,
+        *,
+        expected_type: str | None = None,
+        expected_shape: tuple[int | None, ...] | None = None,
+    ) -> list[str]:
+        problems: list[str] = []
+        arg_type = getattr(arg, "type", None)
+        if expected_type and isinstance(arg_type, str) and arg_type and arg_type != expected_type:
+            problems.append(
+                f"{role} {name} has type {arg_type} (expected {expected_type})")
+        shape = getattr(arg, "shape", None)
+        if expected_shape is not None and shape:
+            if len(shape) != len(expected_shape):
+                problems.append(
+                    f"{role} {name} has rank {len(shape)} "
+                    f"(expected {len(expected_shape)})")
+            else:
+                for position, (actual_dim, expected_dim) in enumerate(zip(shape, expected_shape)):
+                    if expected_dim is None:
+                        continue
+                    if (isinstance(actual_dim, int) and not isinstance(actual_dim, bool)
+                            and actual_dim >= 0 and actual_dim != expected_dim):
+                        problems.append(
+                            f"{role} {name} dim {position} is {actual_dim} "
+                            f"(expected {expected_dim})")
+        return problems
 
-        ONNX Runtime の Python API では余剰グラフ入力が任意入力かを区別できない
-        ため、必須名の存在確認のみを行い、余剰入力は拒否しない。
+    def _validate_session_inputs(self) -> None:
+        """decoder 以外の 3 セッションの必須入力名と静的 shape/type を照合する。
+
+        余剰グラフ入力が任意入力かは ONNX Runtime の Python API から区別できない
+        ため、余剰入力名は拒否しない。symbolic/動的次元は照合せず、静的 int 次元と
+        宣言された tensor 型だけを照合する。
         """
         required = (
             ("vision_encoder", self.vision_encoder, ("pixel_values",)),
             ("embed_tokens", self.embed_tokens, ("input_ids",)),
             ("encoder_model", self.encoder_model, ("inputs_embeds", "attention_mask")),
         )
+        args_by_role: dict[str, dict[str, Any]] = {}
         for role, session, names in required:
-            actual = {i.name for i in (session.get_inputs() or [])}
-            missing = [name for name in names if name not in actual]
+            args = {i.name: i for i in (session.get_inputs() or [])}
+            args_by_role[role] = args
+            missing = [name for name in names if name not in args]
             if missing:
                 raise ValueError(
                     f"captioner {role} session is missing required inputs: "
                     f"{', '.join(missing)}")
+        specs = (
+            ("vision_encoder", "pixel_values", "tensor(float)",
+             (1, 3, self.config.image_size, self.config.image_size)),
+            ("embed_tokens", "input_ids", "tensor(int64)", (1, None)),
+            ("encoder_model", "inputs_embeds", "tensor(float)", (1, None, None)),
+            ("encoder_model", "attention_mask", "tensor(int64)", (1, None)),
+        )
+        problems: list[str] = []
+        for role, name, expected_type, expected_shape in specs:
+            problems.extend(self._arg_contract_problems(
+                role, name, args_by_role[role][name],
+                expected_type=expected_type, expected_shape=expected_shape))
+        if problems:
+            raise ValueError(
+                "captioner session contract mismatch: " + _summarize_names(problems))
 
     @staticmethod
     def _kv_layers(
@@ -573,8 +733,10 @@ class Florence2Captioner:
         return examples
 
     def _validate_decoder_contract(self) -> None:
-        """decoder の入出力名が decoder_layers と完全一致するか構築時に照合する。"""
-        input_names = {i.name for i in (self.decoder_model_merged.get_inputs() or [])}
+        """decoder の入出力名・KV 層・静的 shape/type を構築時に照合する。"""
+        input_args = {i.name: i for i in (self.decoder_model_merged.get_inputs() or [])}
+        output_args = {o.name: o for o in (self.decoder_model_merged.get_outputs() or [])}
+        input_names = set(input_args)
         output_names = set(self._decoder_output_names)
         parts: list[str] = []
         base_inputs = {
@@ -596,6 +758,47 @@ class Florence2Captioner:
         if invalid_outputs:
             parts.append(
                 "invalid outputs: " + _summarize_names(sorted(invalid_outputs)))
+        static_problems: list[str] = []
+        base_specs = (
+            ("encoder_attention_mask", "tensor(int64)", (1, None)),
+            ("encoder_hidden_states", "tensor(float)", (1, None, None)),
+            ("inputs_embeds", "tensor(float)", (1, None, None)),
+            ("use_cache_branch", "tensor(bool)", (1,)),
+        )
+        for name, expected_type, expected_shape in base_specs:
+            arg = input_args.get(name)
+            if arg is not None:
+                static_problems.extend(self._arg_contract_problems(
+                    "decoder_model_merged", name, arg,
+                    expected_type=expected_type, expected_shape=expected_shape))
+        logits_arg = output_args.get("logits")
+        if logits_arg is not None:
+            static_problems.extend(self._arg_contract_problems(
+                "decoder_model_merged", "logits", logits_arg,
+                expected_type="tensor(float)", expected_shape=(1, None, None)))
+        kv_input_shape = (
+            1, self.config.decoder_attention_heads, 0, self.config.decoder_head_dim)
+        kv_output_shape = (
+            1, self.config.decoder_attention_heads, None, self.config.decoder_head_dim)
+        for index in sorted(input_layers):
+            for suffix in _KV_SUFFIXES:
+                name = f"past_key_values.{index}.{suffix}"
+                arg = input_args.get(name)
+                if arg is not None:
+                    static_problems.extend(self._arg_contract_problems(
+                        "decoder_model_merged", name, arg,
+                        expected_type="tensor(float)", expected_shape=kv_input_shape))
+        for index in sorted(output_layers):
+            for suffix in _KV_SUFFIXES:
+                name = f"present.{index}.{suffix}"
+                arg = output_args.get(name)
+                if arg is not None:
+                    static_problems.extend(self._arg_contract_problems(
+                        "decoder_model_merged", name, arg,
+                        expected_type="tensor(float)", expected_shape=kv_output_shape))
+        if static_problems:
+            parts.append(
+                "static shape/type mismatch: " + _summarize_names(static_problems))
         for layer_map, prefix, kind in (
             (input_layers, "past_key_values.", "inputs"),
             (output_layers, "present.", "outputs"),
@@ -702,10 +905,13 @@ class Florence2Captioner:
         デコードを打ち切り ``cancelled=True`` を返す。そのときの ``text`` は途中までの
         断片なので、既存の caption ファイルへ書き込んではならない。
         """
-        pixel_values = self._preprocess_image(image)
+        if not isinstance(task_prompt, str) or not task_prompt.strip():
+            raise ValueError(
+                "captioner task_prompt must be a non-empty string encoding to at least one token")
         prompt_ids = self.tokenizer.encode(task_prompt).ids
         if not prompt_ids:
             raise ValueError("captioner task_prompt must encode to at least one token")
+        pixel_values = self._preprocess_image(image)
         image_features = self.vision_encoder.run(None, {"pixel_values": pixel_values})[0]
         input_ids = np.array([prompt_ids], dtype=np.int64)
         text_embeds = self.embed_tokens.run(None, {"input_ids": input_ids})[0]
@@ -971,7 +1177,7 @@ def build_captioner(
         except _UnsafeCaptionerFileName as e:
             return CaptionerBuildResult(
                 captioner=None, entry=entry, model_dir=model_dir,
-                reason=f"unsafe captioner file name: {str(e)!r}",
+                reason=f"unsafe captioner file name: {_truncate_name(str(e))!r}",
                 kind="error")
         except _AmbiguousCaptionerFileName as e:
             return CaptionerBuildResult(

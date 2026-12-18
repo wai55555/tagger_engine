@@ -180,7 +180,7 @@ NON_API_TOKENS = {
         "onnxruntime", "attention_mask", "input_ids", "inputs_embeds",
         "pixel_values",
     }),
-    "layer_b": frozenset({"base_dir", "models_root"}),
+    "layer_b": frozenset({"base_dir", "models_root", "onnxruntime"}),
     "not_guaranteed": frozenset({"__all__"}),
 }
 
@@ -448,6 +448,11 @@ def test_captioner_build_result_kind_vocabulary_matches_code():
     fields = {field.name: field for field in dataclasses.fields(tagger_engine.CaptionerBuildResult)}
     assert set(fields) == {"captioner", "entry", "reason", "model_dir", "kind"}
     assert fields["kind"].default == "error"
+
+
+def test_runtime_preparation_state_helpers_are_private():
+    for name in ("prepared_kind", "prepared_device", "prepared_ok", "prepared_safe"):
+        assert not hasattr(provider_module, name), name
 
 
 def test_metadata_matches_pyproject():
