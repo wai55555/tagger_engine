@@ -118,6 +118,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   依存不足/import 失敗の `onnxruntime` reason は固定版 provider extra の案内か
   元の import 例外を残す。英日 README に規則と `device="auto"` の DirectML 順序、
   例の変数定義を反映した。
+- Florence-2 captioner hardening follow-up: decoder KV layer indices are
+  compared against `decoder_layers` in both directions (extra and missing
+  layers are errors, diagnostics are capped for huge values); runtime
+  preparation success is tracked in `prepared_ok()` so a successful CPU
+  preparation (including device-omitted) is reused across `base_dir` while a
+  failed preparation is retried and aborts construction with the preparation
+  failure reason; `d_model` / `decoder_head_dim` must agree when both are set
+  and explicit nulls are rejected; `model_files` rejects duplicate resolved
+  paths and all four sessions' required input names are checked at
+  construction; installed-but-broken `tokenizers` preserves the original
+  import error instead of suggesting the extra; empty task prompts, token ids
+  outside the parsed tokenizer vocabulary, zero-token generated prompts and
+  unknown direct `CaptionerConfig.resampling` values are rejected. README
+  (English and Japanese) and tests are updated.
+- Florence-2 captioner の更なる強化: decoder の KV 層インデックスを
+  `decoder_layers` と両方向で照合し（余分・欠落を error、巨大値でも診断を短縮）、
+  `prepared_ok()` でランタイム準備の成功を記録して `device` 省略の CPU 準備も
+  成功として別 `base_dir` で再利用し、失敗した準備は再試行して失敗理由付きで
+  構築を中止する。`d_model` と `decoder_head_dim` の併記時は一致を要求し明示
+  null を拒否、`model_files` の同一解決先重複を拒否し 4 セッション全ての必須
+  入力名を構築時に照合、導入済み破損 `tokenizers` は元の import 例外を保持し、
+  空 task prompt・語彙外 token id・0 トークン生成 prompt・直接構築の未知
+  `resampling` を拒否する。英日 README とテストを更新した。
 - README に英日併記の captioner 節と provider 対応表の行（CPU 対応、CUDA 実測
   参考: 約 1.6 倍遅い / VRAM 約 1.7 GB 増 / caption 内容が CPU と異なる /
   Memcpy 警告多数、DirectML 未検証）を追加し、Usage 例の captioner 表記不整合を

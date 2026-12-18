@@ -474,6 +474,7 @@ _prepare_failure_reason: str | None = None
 _last_fallback_reason: str | None = None
 _prepared_device: str | None = None
 _prepared_kind: str | None = None
+_prepared_ok: bool = False
 
 
 def prepare_failure_reason() -> str | None:
@@ -489,6 +490,11 @@ def prepared_kind() -> str | None:
 def prepared_device() -> str | None:
     """直近の prepare に渡された device（未実行は None）。"""
     return _prepared_device
+
+
+def prepared_ok() -> bool:
+    """直近の prepare_runtime が成功したか（未実行・失敗は False）。"""
+    return _prepared_ok
 
 
 def last_runtime_fallback_reason() -> str | None:
@@ -1451,10 +1457,12 @@ def prepare_runtime(base_dir: Path | None = None, *, device: str | None = None) 
     返し、理由を ``prepare_failure_reason()`` に残す（成功扱いにしない）。
     版ロックは import 前でも ``_read_ready_files`` がインストール版と照合する。
     """
-    global _directml_core_prepared, _prepared_device, _prepared_kind, _runtime_residue
+    global _directml_core_prepared, _prepared_device, _prepared_kind, _prepared_ok
+    global _runtime_residue
     # 痕跡の記録は 1 回の prepare の結果なので、復元を通らない経路でも古い記録を
     # 残さないよう、呼び出しごとに作り直す。
     _runtime_residue = []
+    _prepared_ok = False
     if device is not None:
         _prepared_device = _normalize_device(device)
     effective_device = device if device is not None else _prepared_device
@@ -1469,6 +1477,7 @@ def prepare_runtime(base_dir: Path | None = None, *, device: str | None = None) 
             _set_prepare_failure(reason)
             return False
         _set_prepare_failure(None)
+        _prepared_ok = True
         return True
     if kind == "directml" and _ort_loaded() and not _directml_core_prepared:
         _set_prepare_failure(
@@ -1508,6 +1517,7 @@ def prepare_runtime(base_dir: Path | None = None, *, device: str | None = None) 
     _prepend_dll_search([str(root)])
     if kind != "directml":
         _set_prepare_failure(None)
+        _prepared_ok = True
         return True
     capi = capi_dir(_ORT_DEFAULT)
     src_core = root / "onnxruntime.dll"
@@ -1521,6 +1531,7 @@ def prepare_runtime(base_dir: Path | None = None, *, device: str | None = None) 
     _directml_core_prepared = True
     log_dbg(f"prepare_runtime: directml core mirrored into {capi}")
     _set_prepare_failure(None)
+    _prepared_ok = True
     return True
 
 

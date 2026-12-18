@@ -39,9 +39,9 @@ from .core import (
 from .providers import (
     _load_ort,
     _ort_loaded,
+    prepare_failure_reason,
     prepare_runtime,
-    prepared_device,
-    prepared_kind,
+    prepared_ok,
 )
 from .registry import ModelEntry, config_mapping, get_model_entry
 
@@ -57,6 +57,8 @@ _DEFAULT_ONNX_NAMES: dict[str, str] = {
 }
 _DEFAULT_TOKENIZER_NAME = "tokenizer.json"
 _INT64_MAX = (1 << 63) - 1
+_RESAMPLING_NAMES = frozenset({"nearest", "bilinear", "bicubic", "lanczos", "box", "hamming"})
+_KV_SUFFIXES = ("decoder.key", "decoder.value", "encoder.key", "encoder.value")
 
 
 def _default_get_string(section: str, key: str, **kwargs: Any) -> str:
@@ -181,9 +183,18 @@ class CaptionerConfig:
             if not isinstance(task_key, str) or not isinstance(task_prompt, str):
                 raise ValueError(  # noqa: TRY004 - 設定不正は ValueError に統一
                     "captioner tasks must be an object mapping task names to prompt strings")
+            if not task_prompt.strip():
+                raise ValueError("captioner tasks prompts must be non-empty strings")
         object.__setattr__(self, "tasks", dict(tasks))
         if not isinstance(self.default_task, str):
             raise ValueError("captioner default_task must be a string")  # noqa: TRY004 - 設定不正は ValueError に統一
+        if not isinstance(self.resampling, str):
+            raise ValueError(  # noqa: TRY004 - 設定不正は ValueError に統一
+                "captioner resampling must be one of "
+                + ", ".join(sorted(_RESAMPLING_NAMES)))
+        if self.resampling.strip().lower() not in _RESAMPLING_NAMES:
+            raise ValueError(
+                "captioner resampling must be one of " + ", ".join(sorted(_RESAMPLING_NAMES)))
 
 
 # torchvision / transformers の PILImageResampling と同じ並び。preprocessor_config.json は
@@ -241,10 +252,12 @@ def build_captioner_config(model_dir: Path, model_config: dict[str, Any]) -> Cap
     ``decoder_layers`` / ``decoder_attention_heads`` / ``decoder_head_dim`` /
     ``image_size`` / ``max_new_tokens`` は正の整数（bool・float は拒否）、
     ``d_model`` を指定する場合は正の整数で ``decoder_attention_heads`` で
-    割り切れること（``decoder_head_dim`` 併記時も検証）、``normalize_mean`` /
-    ``normalize_std`` は長さ 3 の有限数（float32 変換後も有限、std は 0 以外）、
-    ``eos_token_id`` / ``decoder_start_token_id`` は非負の int64、
-    ``tasks`` は文字列から文字列への dict、``default_task`` は文字列。
+    割り切れること（``decoder_head_dim`` 併記時も検証し、併記時は
+    ``decoder_head_dim == d_model // decoder_attention_heads``。明示 null は拒否）、
+    ``normalize_mean`` / ``normalize_std`` は長さ 3 の有限数（float32 変換後も
+    有限、std は 0 以外）、``eos_token_id`` / ``decoder_start_token_id`` は
+    非負の int64、``tasks`` は文字列から空でない文字列への dict、
+    ``default_task`` は文字列。
     ``captioner`` 節が dict でない場合は ValueError。未使用フィールド
     （``image_seq_length`` / ``bos_token_id`` / ``pad_token_id``）は検証しない。
     """
@@ -259,15 +272,29 @@ def build_captioner_config(model_dir: Path, model_config: dict[str, Any]) -> Cap
         cap.get("decoder_attention_heads", d.decoder_attention_heads), "decoder_attention_heads")
     if decoder_layers <= 0 or attention_heads <= 0:
         raise ValueError("captioner decoder_layers and decoder_attention_heads must be positive")
-    configured_head_dim = cap.get("decoder_head_dim")
-    if cap.get("d_model") is not None:
+    if "decoder_head_dim" in cap:
+        if cap["decoder_head_dim"] is None:
+            raise ValueError("captioner decoder_head_dim must be an integer")
+        configured_head_dim: int | None = _require_integer(
+            cap["decoder_head_dim"], "decoder_head_dim")
+    else:
+        configured_head_dim = None
+    hidden_size: int | None = None
+    if "d_model" in cap:
+        if cap["d_model"] is None:
+            raise ValueError("captioner d_model must be an integer")
         hidden_size = _require_integer(cap["d_model"], "d_model")
         if hidden_size <= 0:
             raise ValueError("captioner d_model must be positive")
         if hidden_size % attention_heads:
             raise ValueError("captioner d_model must be positive and divisible by decoder_attention_heads")
+    if hidden_size is not None:
+        derived_head_dim = hidden_size // attention_heads
+        if configured_head_dim is not None and configured_head_dim != derived_head_dim:
+            raise ValueError(
+                "captioner decoder_head_dim must equal d_model // decoder_attention_heads")
         if configured_head_dim is None:
-            configured_head_dim = hidden_size // attention_heads
+            configured_head_dim = derived_head_dim
     if configured_head_dim is None:
         configured_head_dim = d.decoder_head_dim
     return CaptionerConfig(
@@ -294,9 +321,22 @@ def _load_tokenizer_class():
     """tokenizers.Tokenizer を遅延取得する（optional extra。import 時には触らない）。"""
     try:
         module = importlib.import_module("tokenizers")
-    except (ImportError, OSError):
+    except Exception:  # noqa: BLE001 - tokenizers は DLL 不足等で任意の例外を投げ得る
         return None
     return getattr(module, "Tokenizer", None)
+
+
+def _tokenizer_import_failure() -> str | None:
+    """tokenizers が導入済みなのに import/属性取得に失敗した理由（未導入は None）。"""
+    if not _module_installed("tokenizers"):
+        return None
+    try:
+        module = importlib.import_module("tokenizers")
+    except Exception as e:  # noqa: BLE001 - tokenizers は DLL 不足等で任意の例外を投げ得る
+        return f"{type(e).__name__}: {e}"
+    if getattr(module, "Tokenizer", None) is None:
+        return "AttributeError: module 'tokenizers' has no attribute 'Tokenizer'"
+    return None
 
 
 class Florence2Captioner:
@@ -305,6 +345,9 @@ class Florence2Captioner:
     ``transformers`` / ``optimum`` の generate() を手書きの greedy デコードで
     置き換えたもの（beam search なし）。1 枚単位の入口は :meth:`generate` で、
     画像列の反復・停止 UI・ファイル書き込みは利用側が持つ。
+    ``model_files`` は 4 役割の未知キーと同一ファイルの重複割当を拒否する。
+    構築時に tokenizer の語彙範囲と 4 セッションの必須入出力名（decoder は
+    ``decoder_layers`` との完全一致）を照合する。
     """
 
     def __init__(
@@ -330,8 +373,10 @@ class Florence2Captioner:
         # 依存の確認と tokenizer 解析は ORT をロードする前に済ませる
         # （tokenizers 不足や破損 tokenizer で ORT をロード済みにしない）。
         tokenizer_cls = _load_tokenizer_class()
+        tokenizer_failure: str | None = None
         missing: list[str] = []
         if tokenizer_cls is None:
+            tokenizer_failure = _tokenizer_import_failure()
             missing.append("tokenizers")
         if Image is None or ImageOps is None:
             missing.append("Pillow")
@@ -341,9 +386,11 @@ class Florence2Captioner:
         if ort_mod is None and not _module_installed("onnxruntime"):
             missing.append("onnxruntime")
         if missing:
-            raise ImportError(self._missing_libraries_message(missing))
+            raise ImportError(self._missing_libraries_message(
+                missing, tokenizers_import_error=tokenizer_failure))
         if tokenizer_cls is None:  # pragma: no cover - missing would have raised
-            raise ImportError(self._missing_libraries_message(["tokenizers"]))
+            raise ImportError(self._missing_libraries_message(
+                ["tokenizers"], tokenizers_import_error=tokenizer_failure))
 
         onnx_dir = config.model_dir / "onnx"
         paths: list[Path] = []
@@ -352,17 +399,36 @@ class Florence2Captioner:
                 paths.append(Path(model_files[role]))
             else:
                 paths.append(onnx_dir / f"{role}_quantized.onnx")
+        seen_paths: dict[Path, str] = {}
+        for role, path in zip(_CAPTIONER_ROLES, paths):
+            resolved_path = path.resolve(strict=False)
+            if resolved_path in seen_paths:
+                raise ValueError(
+                    "captioner model_files assigns the same file to "
+                    f"{seen_paths[resolved_path]} and {role}: {path}")
+            seen_paths[resolved_path] = role
         resolved_tokenizer = (Path(tokenizer_path) if tokenizer_path is not None
                               else config.model_dir / "tokenizer.json")
         # 4 セッションを構築する前に解析し、破損・欠落を fail-fast で報告する。
         self.tokenizer = tokenizer_cls.from_file(str(resolved_tokenizer))
+        vocab_size = self.tokenizer.get_vocab_size()
+        for field_name, token_id in (
+            ("eos_token_id", config.eos_token_id),
+            ("decoder_start_token_id", config.decoder_start_token_id),
+        ):
+            if token_id >= vocab_size:
+                raise ValueError(
+                    f"captioner {field_name}={token_id} is outside the tokenizer "
+                    f"vocabulary (size={vocab_size})")
 
-        # CPU 専用: このプロセスでまだ prepare されていなければ CPU 向け
-        # （差し替えコアからの復元）を済ませる。既に CUDA/DirectML/CPU の
-        # いずれかで prepare 済みなら、別 base での再実行をせずそのまま引き継ぐ。
-        if (ort_mod is None and not _ort_loaded()
-                and prepared_kind() is None and prepared_device() is None):
-            prepare_runtime(base_dir, device="cpu")
+        # CPU 専用: このプロセスでまだ成功した prepare がなければ CPU 向け
+        # （差し替えコアの復元）を済ませる。既に prepare 済みなら、別 base での
+        # 再実行をせずそのまま引き継ぐ。失敗後の再試行はここで行う。
+        if (ort_mod is None and not _ort_loaded() and not prepared_ok()
+                and not prepare_runtime(base_dir, device="cpu")):
+            raise RuntimeError(
+                "captioner runtime preparation failed: "
+                f"{prepare_failure_reason() or 'unknown reason'}")
         if ort_mod is None:
             ort_mod = _load_ort()
             if ort_mod is None:
@@ -378,43 +444,123 @@ class Florence2Captioner:
          self.encoder_model, self.decoder_model_merged) = self._load_sessions(
             paths, so, ort_mod)
         self._decoder_output_names = [o.name for o in self.decoder_model_merged.get_outputs()]
+        self._validate_session_inputs()
         self._validate_decoder_contract()
         log_dbg(self.get_string("CaptionCore", "Info_Sessions_Loaded"))
 
+    def _validate_session_inputs(self) -> None:
+        """decoder 以外の 3 セッションの必須入力名を構築時に照合する。"""
+        required = (
+            ("vision_encoder", self.vision_encoder, ("pixel_values",)),
+            ("embed_tokens", self.embed_tokens, ("input_ids",)),
+            ("encoder_model", self.encoder_model, ("inputs_embeds", "attention_mask")),
+        )
+        for role, session, names in required:
+            actual = {i.name for i in (session.get_inputs() or [])}
+            missing = [name for name in names if name not in actual]
+            if missing:
+                raise ValueError(
+                    f"captioner {role} session is missing required inputs: "
+                    f"{', '.join(missing)}")
+
+    @staticmethod
+    def _kv_layers(names: set[str], prefix: str) -> dict[int, set[str]]:
+        layers: dict[int, set[str]] = {}
+        for name in names:
+            if not name.startswith(prefix):
+                continue
+            index_str, sep, suffix = name[len(prefix):].partition(".")
+            if not sep or not index_str.isdigit() or suffix not in _KV_SUFFIXES:
+                continue
+            layers.setdefault(int(index_str), set()).add(suffix)
+        return layers
+
+    @staticmethod
+    def _summarize_names(names: list[str], limit: int = 5) -> str:
+        if len(names) <= limit:
+            return ", ".join(names)
+        return f"{', '.join(names[:limit])} (+{len(names) - limit} more)"
+
+    @staticmethod
+    def _first_missing_layers(present: set[int], expected: int, limit: int = 5) -> list[int]:
+        examples: list[int] = []
+        candidate = 0
+        for index in sorted(present):
+            while candidate < index and len(examples) < limit:
+                examples.append(candidate)
+                candidate += 1
+            if len(examples) >= limit:
+                return examples
+            candidate = index + 1
+        while candidate < expected and len(examples) < limit:
+            examples.append(candidate)
+            candidate += 1
+        return examples
+
     def _validate_decoder_contract(self) -> None:
-        """decoder セッションの入出力名が decoder_layers と一致するか構築時に照合する。"""
+        """decoder の入出力名が decoder_layers と完全一致するか構築時に照合する。"""
         input_names = {i.name for i in (self.decoder_model_merged.get_inputs() or [])}
         output_names = set(self._decoder_output_names)
-        required_inputs = {
+        parts: list[str] = []
+        base_inputs = {
             "encoder_attention_mask",
             "encoder_hidden_states",
             "inputs_embeds",
             "use_cache_branch",
         }
-        required_outputs = {"logits"}
-        for layer in range(self.config.decoder_layers):
-            for suffix in ("decoder.key", "decoder.value", "encoder.key", "encoder.value"):
-                required_inputs.add(f"past_key_values.{layer}.{suffix}")
-                required_outputs.add(f"present.{layer}.{suffix}")
-        missing_inputs = sorted(required_inputs - input_names)
-        missing_outputs = sorted(required_outputs - output_names)
-        if missing_inputs or missing_outputs:
-            details = []
-            if missing_inputs:
-                details.append(f"missing inputs: {', '.join(missing_inputs)}")
-            if missing_outputs:
-                details.append(f"missing outputs: {', '.join(missing_outputs)}")
+        missing_base_inputs = sorted(base_inputs - input_names)
+        if missing_base_inputs:
+            parts.append("missing inputs: " + ", ".join(missing_base_inputs))
+        if "logits" not in output_names:
+            parts.append("missing outputs: logits")
+        input_layers = self._kv_layers(input_names, "past_key_values.")
+        output_layers = self._kv_layers(output_names, "present.")
+        for layer_map, prefix, kind in (
+            (input_layers, "past_key_values.", "inputs"),
+            (output_layers, "present.", "outputs"),
+        ):
+            indices = set(layer_map)
+            present_below = {index for index in indices if 0 <= index < self.config.decoder_layers}
+            missing_count = self.config.decoder_layers - len(present_below)
+            if missing_count > 0:
+                examples = self._first_missing_layers(present_below, self.config.decoder_layers)
+                parts.append(
+                    f"{kind}: missing {missing_count} layer(s) (first: "
+                    f"{self._summarize_names([str(i) for i in examples])})")
+            extra = sorted(index for index in indices if index >= self.config.decoder_layers)
+            if extra:
+                parts.append(
+                    f"{kind}: unexpected layer(s): "
+                    f"{self._summarize_names([str(i) for i in extra])}")
+            incomplete: list[str] = []
+            for index in sorted(indices):
+                if index >= self.config.decoder_layers:
+                    continue
+                for suffix in _KV_SUFFIXES:
+                    if suffix not in layer_map[index]:
+                        incomplete.append(f"{prefix}{index}.{suffix}")
+            if incomplete:
+                parts.append(
+                    f"missing {kind}: {self._summarize_names(incomplete)}")
+        if parts:
             raise ValueError(
                 "captioner decoder_model_merged does not match "
-                f"decoder_layers={self.config.decoder_layers} ({'; '.join(details)})")
+                f"decoder_layers={self.config.decoder_layers} ({'; '.join(parts)})")
 
     def _missing_libraries_message(
-        self, missing_libraries: list[str], *, onnxruntime_import_error: str | None = None,
+        self, missing_libraries: list[str], *,
+        onnxruntime_import_error: str | None = None,
+        tokenizers_import_error: str | None = None,
     ) -> str:
         message = f"{self.get_string('CaptionCore', 'Required_Libraries_NotFound')}: "
         message += f"missing {', '.join(missing_libraries)}"
         if "tokenizers" in missing_libraries:
-            message += " (tokenizers is provided by the tagger_engine[captioner] extra)"
+            if tokenizers_import_error is not None:
+                message += (
+                    " (tokenizers is installed but failed to import: "
+                    f"{tokenizers_import_error})")
+            else:
+                message += " (tokenizers is provided by the tagger_engine[captioner] extra)"
         if "onnxruntime" in missing_libraries:
             if onnxruntime_import_error is not None:
                 message += (
@@ -479,6 +625,8 @@ class Florence2Captioner:
         image_features = self.vision_encoder.run(None, {"pixel_values": pixel_values})[0]
 
         prompt_ids = self.tokenizer.encode(task_prompt).ids
+        if not prompt_ids:
+            raise ValueError("captioner task_prompt must encode to at least one token")
         input_ids = np.array([prompt_ids], dtype=np.int64)
         text_embeds = self.embed_tokens.run(None, {"input_ids": input_ids})[0]
 
@@ -710,9 +858,10 @@ def build_captioner(
       ``resource_root``: ``models_root`` の後に検索する同梱モデルルート。
       ``get_string``: メッセージ差し替え（依存不足の ImportError 等）。
       ``base_dir``: ORT をロードする前の ``prepare_runtime`` に渡す基準ディレクトリ。
-        Captioner は CPU 専用のため、このプロセスで未 prepare のときだけ CPU 向け
-        （差し替えコアの復元）を呼び、既に prepare 済みならその状態を再実行せず
-        引き継ぐ（別 base でも準備状態を上書きしない）。
+        Captioner は CPU 専用のため、このプロセスでまだ成功した prepare が無い
+        ときだけ CPU 向け（差し替えコアの復元）を呼ぶ。過去の prepare が失敗
+        していた場合は再試行し、それも失敗すれば準備失敗理由を付けて構築を
+        失敗させる。成功済みなら別 base でも再実行せずその状態を引き継ぐ。
     """
     models_root = Path(models_root)
     roots = [models_root]
