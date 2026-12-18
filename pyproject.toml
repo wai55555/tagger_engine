@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "tagger_engine"
 version = "0.3.0"
-description = "ONNX tagger engine: model registry, preprocessing, batched inference pipeline"
+description = "ONNX tagger and Florence-2 captioner engine: model registry, preprocessing, batched inference pipeline"
 requires-python = ">=3.10"
 dependencies = [
     "numpy>=1.26,<3",
@@ -19,6 +19,9 @@ dependencies = [
 cpu = ["onnxruntime==1.23.0"]
 gpu = ["onnxruntime-gpu==1.23.0"]
 directml = ["onnxruntime-directml==1.23.0"]
+# Florence-2 captioner (build_captioner / Florence2Captioner) is an optional
+# feature; the core tagger install does not pull tokenizers in.
+captioner = ["tokenizers==0.23.1"]
 
 [tool.setuptools]
 packages = ["tagger_engine"]

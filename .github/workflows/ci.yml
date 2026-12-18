@@ -23,7 +23,7 @@ jobs:
       - name: Install
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -e ".[cpu]" ruff pyright pytest
+          python -m pip install -e ".[cpu,captioner]" ruff pyright pytest
       - name: ruff gate
         run: python tools/ci_gate.py ruff
       - name: pyright gate
@@ -42,11 +42,15 @@ jobs:
             extra: cpu
           - os: ubuntu-latest
             extra: gpu
+          - os: ubuntu-latest
+            extra: captioner
           # directml は Windows 用ホイールしか無いため windows-latest のみ。
           - os: windows-latest
             extra: cpu
           - os: windows-latest
             extra: gpu
+          - os: windows-latest
+            extra: captioner
           - os: windows-latest
             extra: directml
     steps:

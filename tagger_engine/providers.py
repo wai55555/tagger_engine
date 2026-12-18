@@ -48,7 +48,8 @@ def log_dbg(message, *args, **kwargs) -> None:
 
 # onnxruntime はモジュール読込時には import しない。
 # DirectML のコアDLL差し替えは import 前でないと効かないため、
-# 初めて必要になったときに遅延ロードする（失敗は覚えて再試行しない）。
+# 初めて必要になったときに遅延ロードする。失敗後も外部修復に備えて
+# 再試行できるよう、試行済みフラグで恒久的に塞がない。
 _ort_cache = None
 _ort_load_attempted = False
 # 欠けると onnxruntime を import できなくなる capi ファイル。使える .bak が
@@ -65,20 +66,42 @@ _REQUIRED_CAPI_FILES = frozenset({
 })
 
 
+_ORT_REQUIRED_ATTRS = ("InferenceSession", "SessionOptions", "get_available_providers")
+
+
+def _ort_module_complete(module: Any) -> bool:
+    """onnxruntime モジュールとして必須属性が揃った完成状態かを返す。"""
+    if module is None:
+        return False
+    return all(callable(getattr(module, name, None)) for name in _ORT_REQUIRED_ATTRS)
+
+
 def _load_ort():
     global _ort_cache, _ort_load_attempted
     if _ort_cache is not None:
         return _ort_cache
-    if _ort_load_attempted:
-        return None
+    module = sys.modules.get("onnxruntime")
+    if _ort_module_complete(module):
+        _ort_cache = module
+        return _ort_cache
+    # 部分初期化モジュールは採用せず通常 import へ倒す（他スレッドの import
+    # 完了を待ち、完了した完成モジュールだけを採用する）。
     _ort_load_attempted = True
     try:
         import onnxruntime as _ort_module
-
-        _ort_cache = _ort_module
-        return _ort_cache
-    except (ImportError, OSError):
+    except Exception:  # noqa: BLE001 - DLL 不足等で任意の例外を投げ得る
         return None
+    if not _ort_module_complete(_ort_module):
+        return None
+    _ort_cache = _ort_module
+    return _ort_cache
+
+
+def _clear_ort_load_failure_cache() -> None:
+    """準備でコアが安全な状態に戻ったら、import 失敗の再試行禁止を解除する。"""
+    global _ort_load_attempted
+    if _ort_cache is None:
+        _ort_load_attempted = False
 
 
 def _ort_loaded() -> bool:
@@ -474,6 +497,8 @@ _prepare_failure_reason: str | None = None
 _last_fallback_reason: str | None = None
 _prepared_device: str | None = None
 _prepared_kind: str | None = None
+_prepared_ok: bool = False
+_prepared_safe: bool = False
 
 
 def prepare_failure_reason() -> str | None:
@@ -481,9 +506,39 @@ def prepare_failure_reason() -> str | None:
     return _prepare_failure_reason
 
 
-def prepared_kind() -> str | None:
+def _prepared_kind_state() -> str | None:
     """直近の prepare が対象とした種別（cuda/directml。cpu時・未実行は None）。"""
     return _prepared_kind
+
+
+def _prepared_device_state() -> str | None:
+    """直近の prepare に渡された device（未実行は None）。"""
+    return _prepared_device
+
+
+def _prepared_ok_state() -> bool:
+    """直近の prepare_runtime が成功したか（未実行・失敗は False）。"""
+    return _prepared_ok
+
+
+def _prepared_safe_state() -> bool:
+    """直近の prepare_runtime がコア安全な状態で終わったか（成功または GPU 未整備）。"""
+    return _prepared_safe
+
+
+def _capture_prepare_identity() -> tuple[str | None, str | None, str | None]:
+    """利用側の prepare 選択（device/kind）と失敗理由を退避する。"""
+    return _prepared_device, _prepared_kind, _prepare_failure_reason
+
+
+def _restore_prepare_identity(
+    device: str | None, kind: str | None, failure_reason: str | None,
+) -> None:
+    """退避した prepare 選択と失敗理由を復元する（成功状態フラグは変えない）。"""
+    global _prepared_device, _prepared_kind, _prepare_failure_reason
+    _prepared_device = device
+    _prepared_kind = kind
+    _prepare_failure_reason = failure_reason
 
 
 def last_runtime_fallback_reason() -> str | None:
@@ -1446,10 +1501,13 @@ def prepare_runtime(base_dir: Path | None = None, *, device: str | None = None) 
     返し、理由を ``prepare_failure_reason()`` に残す（成功扱いにしない）。
     版ロックは import 前でも ``_read_ready_files`` がインストール版と照合する。
     """
-    global _directml_core_prepared, _prepared_device, _prepared_kind, _runtime_residue
+    global _directml_core_prepared, _prepared_device, _prepared_kind, _prepared_ok
+    global _prepared_safe, _runtime_residue
     # 痕跡の記録は 1 回の prepare の結果なので、復元を通らない経路でも古い記録を
     # 残さないよう、呼び出しごとに作り直す。
     _runtime_residue = []
+    _prepared_ok = False
+    _prepared_safe = False
     if device is not None:
         _prepared_device = _normalize_device(device)
     effective_device = device if device is not None else _prepared_device
@@ -1464,6 +1522,9 @@ def prepare_runtime(base_dir: Path | None = None, *, device: str | None = None) 
             _set_prepare_failure(reason)
             return False
         _set_prepare_failure(None)
+        _prepared_ok = True
+        _prepared_safe = True
+        _clear_ort_load_failure_cache()
         return True
     if kind == "directml" and _ort_loaded() and not _directml_core_prepared:
         _set_prepare_failure(
@@ -1484,10 +1545,14 @@ def prepare_runtime(base_dir: Path | None = None, *, device: str | None = None) 
             # 毎起動の警告にしない。Neverで掃除した後も同様に静かにする。
             _set_prepare_failure(None)
             log_dbg(f"prepare_runtime: {kind} components not installed; staying silent")
+            _prepared_safe = True
+            _clear_ort_load_failure_cache()
             return False
         _set_prepare_failure(
             f"{kind} GPU components are not ready (missing, incomplete, or built for a "
             "different onnxruntime version); GPU unavailable")
+        _prepared_safe = True
+        _clear_ort_load_failure_cache()
         return False
     if kind == "cuda":
         # 前回DirectMLで差し替えたコアが残っていれば原本へ戻してからCUDA側をミラーする。
@@ -1503,6 +1568,9 @@ def prepare_runtime(base_dir: Path | None = None, *, device: str | None = None) 
     _prepend_dll_search([str(root)])
     if kind != "directml":
         _set_prepare_failure(None)
+        _prepared_ok = True
+        _prepared_safe = True
+        _clear_ort_load_failure_cache()
         return True
     capi = capi_dir(_ORT_DEFAULT)
     src_core = root / "onnxruntime.dll"
@@ -1516,6 +1584,9 @@ def prepare_runtime(base_dir: Path | None = None, *, device: str | None = None) 
     _directml_core_prepared = True
     log_dbg(f"prepare_runtime: directml core mirrored into {capi}")
     _set_prepare_failure(None)
+    _prepared_ok = True
+    _prepared_safe = True
+    _clear_ort_load_failure_cache()
     return True
 
 

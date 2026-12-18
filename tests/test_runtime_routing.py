@@ -627,6 +627,9 @@ def _fake_capi_env(tmp_path, monkeypatch):
     monkeypatch.setattr(prov, "_installed_ort_version", lambda *a, **k: "1.23.0")
     monkeypatch.setattr(prov, "_directml_core_prepared", False)
     monkeypatch.setattr(prov, "_prepared_device", None)
+    monkeypatch.setattr(prov, "_prepared_kind", None)
+    monkeypatch.setattr(prov, "_prepared_ok", False)
+    monkeypatch.setattr(prov, "_prepared_safe", False)
     return capi
 
 
@@ -649,6 +652,53 @@ def test_prepare_switches_target_kind_and_restores_core(tmp_path, monkeypatch):
     assert (capi / "onnxruntime_providers_shared.dll").read_bytes() == b"orig-shared"
     assert (capi / "onnxruntime_providers_cuda.dll").read_bytes() == b"cuda-prov"
     assert prov.prepare_failure_reason() is None
+
+
+def test_prepare_cuda_success_sets_prepared_ok(tmp_path, monkeypatch):
+    _two_kind_manifest(tmp_path)
+    _fake_capi_env(tmp_path, monkeypatch)
+    assert prov._prepared_ok_state() is False
+    assert prov.prepare_runtime(tmp_path, device="cuda") is True
+    assert prov._prepared_ok_state() is True
+    assert prov._prepared_safe_state() is True
+
+
+def test_prepare_directml_success_sets_prepared_ok(tmp_path, monkeypatch):
+    _two_kind_manifest(tmp_path)
+    _fake_capi_env(tmp_path, monkeypatch)
+    assert prov._prepared_ok_state() is False
+    assert prov.prepare_runtime(tmp_path, device="directml") is True
+    assert prov._prepared_ok_state() is True
+    assert prov._prepared_safe_state() is True
+
+
+def test_prepare_gpu_unavailable_silent_sets_safe_and_clears_cache(tmp_path, monkeypatch):
+    _fake_capi_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(prov, "_ort_cache", None)
+    monkeypatch.setattr(prov, "_ort_load_attempted", True)
+    assert prov.prepare_runtime(tmp_path, device="cuda") is False
+    assert prov._prepared_safe_state() is True
+    assert prov._prepared_ok_state() is False
+    assert prov._prepared_kind_state() == "cuda"
+    assert prov._prepared_device_state() == "cuda"
+    assert prov.prepare_failure_reason() is None
+    assert prov._ort_load_attempted is False
+
+
+def test_prepare_directml_not_ready_partial_sets_safe_and_clears_cache(tmp_path, monkeypatch):
+    root = _two_kind_manifest(tmp_path)
+    (root / "DirectML.dll").unlink()
+    _fake_capi_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(prov, "_ort_cache", None)
+    monkeypatch.setattr(prov, "_ort_load_attempted", True)
+    assert prov.prepare_runtime(tmp_path, device="directml") is False
+    assert prov._prepared_safe_state() is True
+    assert prov._prepared_ok_state() is False
+    assert prov._prepared_kind_state() == "directml"
+    assert prov._prepared_device_state() == "directml"
+    reason = prov.prepare_failure_reason()
+    assert reason and "directml GPU components are not ready" in reason
+    assert prov._ort_load_attempted is False
 
 
 def test_prepare_version_lock_blocks_old_core_before_import(tmp_path, monkeypatch):

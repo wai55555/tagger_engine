@@ -31,6 +31,200 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   statement that adding a model is non-breaking with immutable published model
   IDs, and the note that CI has a synthetic ONNX fixture gate but no real-model
   golden gate.
+- Florence-2 captioner support in the library: `build_captioner` /
+  `CaptionerBuildResult` / `CaptionerConfig` / `build_captioner_config` /
+  `Florence2Captioner` (with `generate`), moving the captioner implementation
+  from the application's `caption_core.py`. Provider is CPU only
+  (`CPUExecutionProvider`); the four ONNX files and tokenizer are resolved from
+  the manifest `network.files` (multiple ONNX roles with the existing
+  fixed-layout fallback), config validation and the KV-cache decoder contract
+  are preserved, and image loops / file writes / stop UI stay in the caller.
+  Existing tagger models, defaults, display order and the `build_tagger`
+  contract are unchanged (`build_tagger` still rejects a captioner entry as
+  `unsupported`).
+- Optional `captioner` extra (`tokenizers==0.23.1`); base dependencies are
+  unchanged and importing the package loads neither `tokenizers` nor ONNX
+  Runtime. Synthetic four-ONNX + minimal-tokenizer fixture tests cover captioner
+  construction and generation (no real-model golden gate in CI);
+  library-responsibility captioner tests from the application are migrated.
+- README: bilingual captioner section and provider table row (CPU supported;
+  CUDA reference measurement about 1.6× slower, about 1.7 GB more VRAM,
+  different caption text, many Memcpy warnings; DirectML unverified), and the
+  Usage example no longer describes a captioner config as an unusable tagger.
+- Florence-2 captioner をライブラリへ受け入れ: `build_captioner` /
+  `CaptionerBuildResult` / `CaptionerConfig` / `build_captioner_config` /
+  `Florence2Captioner`（`generate`）を追加し、アプリ側 `caption_core.py` の
+  captioner 実装を移した。provider は CPU のみ（`CPUExecutionProvider`）で、
+  4 つの ONNX と tokenizer は manifest の `network.files` から解決（複数 ONNX
+  の役割解決と従来固定配置へのフォールバック）、設定検証と KV-cache デコード
+  契約は維持し、画像列の反復・ファイル書き込み・停止 UI は利用側に残す。既存
+  tagger モデルの挙動・既定・表示順と `build_tagger` の契約は不変（captioner
+  エントリは従来どおり `unsupported`）。
+- `captioner` optional extra（`tokenizers==0.23.1`）を追加。本体依存は増やさず、
+  パッケージ import 時に `tokenizers` も ONNX Runtime も読み込まない。合成
+  4 ONNX＋極小 tokenizer の fixture テストで captioner の構築・実行経路を検証し
+  （CI に実モデル golden ゲートは無し）、アプリ側のライブラリ責務分 caption
+  テストを移行した。
+- Florence-2 captioner hardening: captioner construction now prepares ONNX
+  Runtime before importing it (CPU restore of a swapped core unless a
+  DirectML/CUDA preparation already happened) and accepts `base_dir`;
+  `build_captioner` validates consumed manifest settings with `ValueError`
+  (`unsupported` result), resolves ONNX roles only from `.onnx` basenames with
+  default-name preference and explicit ambiguity errors, prefers root-level
+  `tokenizer.json`, reports missing dependency names and the
+  `tagger_engine[captioner]` extra in `ImportError`, keeps `entry` and
+  `model_dir` for failures after the entry is resolved, and parses the tokenizer
+  before loading the four ONNX sessions. `Florence2Captioner`'s constructor and
+  `CaptionerConfig` fields are part of the documented and tested Layer A
+  surface. README (English and Japanese), package metadata and the bundled
+  README extras list are aligned, and the Japanese captioner example now loads
+  an image and derives the prompt like the English one. Concurrent `generate`
+  calls on one captioner instance are documented as not guaranteed.
+- Florence-2 captioner の強化: captioner 構築時に ONNX Runtime を import する前
+  へ準備を行うようにし（DirectML/CUDA 向けの準備が無ければ CPU コアへ復元）、
+  `base_dir` を受け取るようにした。`build_captioner` は消費する manifest 設定を
+  `ValueError`（結果は `unsupported`）で検証し、ONNX 役割は `.onnx` basename の
+  みから既定名優先・曖昧さ明示エラーで解決し、tokenizer は直下の
+  `tokenizer.json` を優先する。依存不足の `ImportError` には不足依存名と
+  `tagger_engine[captioner]` extra を含め、エントリ確定後の失敗では `entry` と
+  `model_dir` を保持し、tokenizer を 4 つの ONNX セッションより先に解析する。
+  `Florence2Captioner` コンストラクタと `CaptionerConfig` フィールドは層A の
+  文書化・テスト対象に含めた。README（英日）・パッケージメタデータ・同梱
+  README の extras 列挙を合わせ、日本語の captioner 例も英語例と同じく画像を
+  読み込んで prompt を求める形にした。同一 captioner インスタンスの並行
+  `generate` 呼び出しが保証外であることを明記した。
+- Florence-2 captioner follow-up hardening: ONNX role resolution excludes
+  basenames containing two or more role names and rejects a file selected for
+  two roles; captioner construction reuses an existing runtime preparation
+  without calling `prepare_runtime` again (including across different
+  `base_dir` values), including CPU-prepared state; `CaptionerConfig` validates
+  directly constructed values, `model_files` rejects unknown role keys, the
+  `captioner` manifest block must be an object, `d_model` is validated even with
+  `decoder_head_dim`, `tasks` must be an object when present, normalize values
+  are checked after float32 conversion, token ids are bounded to signed 64-bit
+  range, decoder session input/output names are checked against `decoder_layers`
+  at construction, and missing/import-failed `onnxruntime` reasons name the
+  pinned provider extras or preserve the original import error. README (English
+  and Japanese) documents the rules, including `device="auto"` DirectML order
+  and defined example variables.
+- Florence-2 captioner の追加強化: ONNX 役割解決で複数役割名を含む basename を
+  候補から外し、同一ファイルが 2 役割に選ばれた場合も拒否した。captioner 構築は
+  既存のランタイム準備（CPU 準備済みを含む）があれば別 `base_dir` でも
+  `prepare_runtime` を再実行せず再利用する。`CaptionerConfig` は直接構築時も
+  値を検証し、`model_files` の未知キーを拒否し、manifest の `captioner` 節は
+  dict 必須、`d_model` は `decoder_head_dim` 併記時も検証、`tasks` はある場合に
+  dict 必須、normalize は float32 変換後も検証、token id は符号付き 64-bit 範囲に
+  制限し、decoder セッションの入出力名を構築時に `decoder_layers` と照合する。
+  依存不足/import 失敗の `onnxruntime` reason は固定版 provider extra の案内か
+  元の import 例外を残す。英日 README に規則と `device="auto"` の DirectML 順序、
+  例の変数定義を反映した。
+- Florence-2 captioner hardening follow-up: decoder KV layer indices are
+  compared against `decoder_layers` in both directions (extra and missing
+  layers are errors, diagnostics are capped for huge values); runtime
+  preparation success is tracked internally so a successful CPU preparation
+  (including device-omitted) is reused across `base_dir` while a failed
+  preparation is retried and aborts construction with the preparation failure
+  reason; `d_model` / `decoder_head_dim` must agree when both are set
+  and explicit nulls are rejected; `model_files` rejects duplicate resolved
+  paths and all four sessions' required input names are checked at
+  construction; installed-but-broken `tokenizers` preserves the original
+  import error instead of suggesting the extra; empty task prompts, token ids
+  outside the parsed tokenizer vocabulary, zero-token generated prompts and
+  unknown direct `CaptionerConfig.resampling` values are rejected. README
+  (English and Japanese) and tests are updated.
+- Florence-2 captioner の更なる強化: decoder の KV 層インデックスを
+  `decoder_layers` と両方向で照合し（余分・欠落を error、巨大値でも診断を短縮）、
+  ランタイム準備の成功を内部状態で記録して `device` 省略の CPU 準備も成功と
+  して別 `base_dir` で再利用し、失敗した準備は再試行して失敗理由付きで構築を
+  中止する。`d_model` と `decoder_head_dim` の併記時は一致を要求し明示
+  null を拒否、`model_files` の同一解決先重複を拒否し 4 セッション全ての必須
+  入力名を構築時に照合、導入済み破損 `tokenizers` は元の import 例外を保持し、
+  空 task prompt・語彙外 token id・0 トークン生成 prompt・直接構築の未知
+  `resampling` を拒否する。英日 README とテストを更新した。
+- Florence-2 captioner hardening round 4: a GPU-unavailable preparation that
+  safely restored the core is reused by captioner construction without
+  overwriting the caller's device selection or failure reason, while an
+  unknown/unsafe core failure is still retried; a preparation that leaves the
+  core known-safe clears the ONNX Runtime import-failure cache; decoder KV
+  layer names must use canonical ASCII decimal indices (no leading zeros, at
+  most 6 digits) and malformed names are diagnostic errors; `preprocessor_config.json`
+  is read with a 64 KiB limit and any parse failure (including deep nesting and
+  long integer literals) falls back to `bilinear`; consumed numeric fields get
+  practical upper bounds and unknown keys in the manifest `captioner` block are
+  rejected; ambiguous candidate errors are capped; the resampling name table is
+  imported from the core definition; tokenizer lazy attribute/from_file failures
+  and non-`ImportError` ONNX Runtime import failures preserve their original
+  error; zero-token prompts are rejected before the vision encoder runs; the
+  session input check is documented as required-name presence (extra inputs are
+  not rejected). English/Japanese README and tests are updated.
+- Florence-2 captioner の第4回強化: GPU 未整備でコア復元済みの安全な準備失敗は
+  captioner 構築で再利用し利用側の device 選択と失敗理由を保持し、コア状態不明の
+  失敗のみ再試行する。コアが安全な状態に戻る準備は ONNX Runtime の import 失敗
+  キャッシュを解除する。decoder KV 層名は正規の ASCII 10進表記（先行ゼロなし・6桁
+  以下）を要求し不正名は診断エラーにし、`preprocessor_config.json` は 64 KiB 上限
+  で読み解析不能（深いネスト・長い整数リテラルを含む）は `bilinear` にフォール
+  バックする。消費する数値フィールドに実用上限を設け、manifest の `captioner` 節
+  の未知キーを拒否し、曖昧候補の error を上限化し、resampling 名は core の単一
+  定義を import する。tokenizer の遅延属性/from_file 失敗と `ImportError` 以外の
+  ONNX Runtime import 失敗も元のエラーを保持し、0 トークン prompt は vision
+  encoder 実行前に拒否する。セッション入力検証は必須名の存在確認（余剰入力は
+  拒否しない）として明記した。英日 README とテストを更新した。
+- Florence-2 captioner hardening round 5: GPU-selection identity and failure
+  reason are preserved across captioner CPU retries after unsafe GPU
+  preparation failures (mirror/capi/pending-uninstall); ONNX Runtime loading
+  adopts an already-imported `sys.modules` module and retries after external
+  repair instead of caching failure permanently; `preprocessor_config.json`
+  must be a regular file and is read with a real 64 KiB cap (cap+1 bytes);
+  internal runtime-preparation state helpers are private; decoder output-only
+  noncanonical KV names are covered; comparable static shape/type contracts
+  are checked (symbolic dims skipped); combined decoder limits and
+  normalization quotient finiteness for x in [0,1] are enforced; error name
+  diagnostics are truncated and capped including `model_files`; invalid
+  `tokenizer.from_file` results/exceptions are normalized to `ImportError` and
+  non-string/blank prompts are rejected before image preprocessing.
+  English/Japanese README and tests are updated.
+- Florence-2 captioner の第5回強化: mirror/capi/保留アンインストール等のコア安全でない
+  GPU 準備失敗後に captioner が CPU 再準備しても、GPU の device/種別選択と失敗理由を
+  退避・復元して保持する; ONNX Runtime ローダーは `sys.modules` に既にあるモジュールを
+  採用し、外部修復後の import を再試行して失敗を恒久キャッシュしない;
+  `preprocessor_config.json` は通常ファイル必須で実読込 64 KiB 上限（cap+1 バイト）;
+  ランタイム準備状態ヘルパーは私有化; decoder 出力側のみの非正規 KV 名をテスト固定;
+  比較可能な静的 shape/type 契約を照合（symbolic は素通し）; decoder の組合せ上限と
+  x∈[0,1] の正規化商の有限性を検証; `model_files` を含むエラー診断の名前を切り詰め
+  件数上限化; 不正な `tokenizer.from_file` 戻り値・例外を `ImportError` に正規化し、
+  非文字列・空 prompt を画像前処理前に拒否する。英日 README とテストを更新した。
+- Florence-2 captioner hardening round 6: ONNX Runtime import adopts only a
+  complete module from `sys.modules` (partial modules go through normal import
+  and are never cached; repair is retried); device-omitted implicit-auto
+  selection is preserved across captioner CPU preparation; diagnostics are
+  bounded and single-line across unknown model ids/types, paths, exception
+  text, control characters and list entries; static shape/type checks cover
+  hidden dimensions, static logits vocabulary size, empty shape lists (rank 0)
+  and static negative dimensions with independent mismatch tests; tokenizer
+  encode/decode results are validated with normalized `ImportError`; the
+  preprocessor config read uses `O_NONBLOCK` + `fstat` and duplicate role files
+  are detected by path and `(st_dev, st_ino)` hardlinks; direct construction
+  requires a `CaptionerConfig` with a `Path` model_dir, rejects non-regular
+  model/tokenizer files, clamps direct threads, validates config argument
+  types, and the bundled README now documents lazy ONNX Runtime import.
+  English/Japanese README and tests are updated.
+- Florence-2 captioner の第6回強化: ONNX Runtime import は `sys.modules` の
+  完成モジュールだけを採用し（部分初期化は通常 import に倒してキャッシュせず、
+  修復後は再試行）、`device` 省略の暗黙 auto 選択を captioner の CPU 準備後も保持
+  する。診断は unknown model id/type・パス・例外文・制御文字・一覧項目まで
+  単一行かつ有界化し、静的 shape/type 照合は hidden 次元・静的 logits 語彙
+  サイズ・空 shape（rank 0）・静的負次元まで対象にして独立テストで固定する。
+  tokenizer の encode/decode 戻り値を検証して `ImportError` に正規化し、
+  preprocessor_config の読み込みは `O_NONBLOCK` + `fstat`、役割ファイル重複は
+  パスと `(st_dev, st_ino)` hardlink の両方で検出する。直接構築は
+  `CaptionerConfig` と `Path` の model_dir を必須にし、非通常モデル/tokenizer
+  ファイルを拒否し、直接指定スレッドをクランプし、config 引数型を検証する。
+  同梱 README の ONNX Runtime 遅延 import 記述も整合させ、英日 README とテストを
+  更新した。
+- README に英日併記の captioner 節と provider 対応表の行（CPU 対応、CUDA 実測
+  参考: 約 1.6 倍遅い / VRAM 約 1.7 GB 増 / caption 内容が CPU と異なる /
+  Memcpy 警告多数、DirectML 未検証）を追加し、Usage 例の captioner 表記不整合を
+  修正した。
 
 ### Changed
 

@@ -30,7 +30,7 @@ def _count_ruff() -> int:
     proc = subprocess.run(
         [sys.executable, "-m", "ruff", "check", ".", "--output-format=json"],
         cwd=ROOT, capture_output=True, text=True,
-        encoding="utf-8", errors="replace",
+        encoding="utf-8", errors="replace", check=False,
     )
     if proc.returncode not in (0, 1):
         raise SystemExit(f"ruff failed to run: {proc.stderr.strip()}")
@@ -47,7 +47,7 @@ def _count_pyright() -> int:
     proc = subprocess.run(
         [sys.executable, "-m", "pyright", "--outputjson"],
         cwd=ROOT, capture_output=True, text=True,
-        encoding="utf-8", errors="replace",
+        encoding="utf-8", errors="replace", check=False,
     )
     if proc.returncode not in (0, 1):
         raise SystemExit(f"pyright failed to run: {proc.stderr.strip()}")
