@@ -133,9 +133,12 @@ print(tagger_engine.tagger_identity(built.tagger))
   identity from it.
 - The app entry calls `tagger_engine.providers.preload_gpu_dlls()` before
   creating inference sessions so downloaded provider DLLs can be mirrored into
-  `capi/`. `tagger_engine` itself imports onnxruntime at import time; a source
-  launcher cannot guarantee a pre-import step, so treat runtime swapping after
-  import as unsupported and report it as a failure.
+  `capi/`. The engine imports onnxruntime lazily: importing `tagger_engine`
+  does not import onnxruntime, and the first build/preparation step performs
+  the runtime preparation before importing it. A source launcher must still
+  call `preload_gpu_dlls()`/`prepare_runtime()` before the first build or
+  session; a runtime swap requested after onnxruntime has already been
+  imported is unsupported and reported as a failure.
 - The `gpu` extra alone is not enough for CUDA: the CUDA provider DLL and
   NVIDIA runtime libraries must also be present (pip `nvidia-*-cu12`
   wheels in a source environment, or the downloadable `gpu_runtime/`

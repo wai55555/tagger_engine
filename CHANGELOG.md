@@ -193,6 +193,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   x∈[0,1] の正規化商の有限性を検証; `model_files` を含むエラー診断の名前を切り詰め
   件数上限化; 不正な `tokenizer.from_file` 戻り値・例外を `ImportError` に正規化し、
   非文字列・空 prompt を画像前処理前に拒否する。英日 README とテストを更新した。
+- Florence-2 captioner hardening round 6: ONNX Runtime import adopts only a
+  complete module from `sys.modules` (partial modules go through normal import
+  and are never cached; repair is retried); device-omitted implicit-auto
+  selection is preserved across captioner CPU preparation; diagnostics are
+  bounded and single-line across unknown model ids/types, paths, exception
+  text, control characters and list entries; static shape/type checks cover
+  hidden dimensions, static logits vocabulary size, empty shape lists (rank 0)
+  and static negative dimensions with independent mismatch tests; tokenizer
+  encode/decode results are validated with normalized `ImportError`; the
+  preprocessor config read uses `O_NONBLOCK` + `fstat` and duplicate role files
+  are detected by path and `(st_dev, st_ino)` hardlinks; direct construction
+  requires a `CaptionerConfig` with a `Path` model_dir, rejects non-regular
+  model/tokenizer files, clamps direct threads, validates config argument
+  types, and the bundled README now documents lazy ONNX Runtime import.
+  English/Japanese README and tests are updated.
+- Florence-2 captioner の第6回強化: ONNX Runtime import は `sys.modules` の
+  完成モジュールだけを採用し（部分初期化は通常 import に倒してキャッシュせず、
+  修復後は再試行）、`device` 省略の暗黙 auto 選択を captioner の CPU 準備後も保持
+  する。診断は unknown model id/type・パス・例外文・制御文字・一覧項目まで
+  単一行かつ有界化し、静的 shape/type 照合は hidden 次元・静的 logits 語彙
+  サイズ・空 shape（rank 0）・静的負次元まで対象にして独立テストで固定する。
+  tokenizer の encode/decode 戻り値を検証して `ImportError` に正規化し、
+  preprocessor_config の読み込みは `O_NONBLOCK` + `fstat`、役割ファイル重複は
+  パスと `(st_dev, st_ino)` hardlink の両方で検出する。直接構築は
+  `CaptionerConfig` と `Path` の model_dir を必須にし、非通常モデル/tokenizer
+  ファイルを拒否し、直接指定スレッドをクランプし、config 引数型を検証する。
+  同梱 README の ONNX Runtime 遅延 import 記述も整合させ、英日 README とテストを
+  更新した。
 - README に英日併記の captioner 節と provider 対応表の行（CPU 対応、CUDA 実測
   参考: 約 1.6 倍遅い / VRAM 約 1.7 GB 増 / caption 内容が CPU と異なる /
   Memcpy 警告多数、DirectML 未検証）を追加し、Usage 例の captioner 表記不整合を

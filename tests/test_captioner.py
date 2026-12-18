@@ -260,7 +260,7 @@ def _write_captioner_fixture(
         "image_size": _IMAGE_SIZE,
         "decoder_layers": layers,
         "decoder_attention_heads": 1,
-        "decoder_head_dim": 1,
+        "decoder_head_dim": _HIDDEN,
         "max_new_tokens": 4,
         "eos_token_id": 2,
         "decoder_start_token_id": 2,
@@ -1993,9 +1993,16 @@ def test_load_ort_adopts_sys_modules_and_retries_after_repair(tmp_path, monkeypa
 
         monkeypatch.setattr(builtins, "__import__", _always_fail)
         assert prov._load_ort() is None
-        sentinel = object()
-        sys.modules["onnxruntime"] = sentinel
-        assert prov._load_ort() is sentinel
+        partial = object()
+        sys.modules["onnxruntime"] = partial
+        assert prov._load_ort() is None
+        complete = type("CompleteOrt", (), {
+            "InferenceSession": staticmethod(lambda *a, **k: None),
+            "SessionOptions": staticmethod(lambda: None),
+            "get_available_providers": staticmethod(list),
+        })()
+        sys.modules["onnxruntime"] = complete
+        assert prov._load_ort() is complete
 
         # 外部修復後の再試行（sys.modules 無し・途中失敗キャッシュあり）。
         sys.modules.pop("onnxruntime", None)
@@ -2159,6 +2166,436 @@ def test_captioner_invalid_tokenizer_from_file_results_raise_import_error(tmp_pa
         assert res.captioner is None
         assert res.entry is not None and res.model_dir == fixture_dir
         assert "ImportError" in (res.reason or "")
+
+
+def test_load_ort_rejects_partial_module_and_adopts_complete_module(monkeypatch):
+    import types
+
+    from tagger_engine import providers as prov
+
+    original = sys.modules.pop("onnxruntime", None)
+    try:
+        monkeypatch.setattr(prov, "_ort_cache", None)
+        partial = types.ModuleType("onnxruntime")
+        partial.InferenceSession = lambda *args, **kwargs: None
+        sys.modules["onnxruntime"] = partial
+        assert prov._load_ort() is None
+        assert prov._ort_cache is None
+
+        complete = types.ModuleType("onnxruntime")
+        complete.InferenceSession = lambda *args, **kwargs: None
+        complete.SessionOptions = lambda: None
+        complete.get_available_providers = list
+        sys.modules["onnxruntime"] = complete
+        assert prov._load_ort() is complete
+        assert prov._ort_cache is complete
+    finally:
+        sys.modules.pop("onnxruntime", None)
+        if original is not None:
+            sys.modules["onnxruntime"] = original
+
+
+def test_captioner_recovers_after_partial_ort_module_is_replaced(tmp_path, monkeypatch):
+    import importlib
+    import types
+
+    from tagger_engine import providers as prov
+
+    root = tmp_path / "models"
+    _write_captioner_fixture(root, "fixture-partial-ort", layers=1)
+    actual = importlib.import_module("onnxruntime")
+    original = sys.modules.get("onnxruntime")
+    try:
+        partial = types.ModuleType("onnxruntime")
+        partial.InferenceSession = lambda *args, **kwargs: None
+        sys.modules["onnxruntime"] = partial
+        monkeypatch.setattr(prov, "_ort_cache", None)
+        monkeypatch.setattr(prov, "_ort_load_attempted", False)
+        first = build_captioner("fixture-partial-ort", root)
+        assert first.kind == "error"
+        assert "AttributeError" not in (first.reason or "")
+        assert "ImportError" in (first.reason or "")
+        assert prov._ort_cache is None
+
+        # スレッド A の import が失敗して sys.modules から消え、外部修復後に
+        # 完成モジュールが入った状態。
+        sys.modules.pop("onnxruntime", None)
+        sys.modules["onnxruntime"] = actual
+        second = build_captioner("fixture-partial-ort", root)
+        assert second.kind == "ok", second.reason
+        assert prov._ort_cache is actual
+    finally:
+        sys.modules.pop("onnxruntime", None)
+        if original is not None:
+            sys.modules["onnxruntime"] = original
+
+
+def test_captioner_preserves_omitted_auto_selection_after_cpu_retry(tmp_path, monkeypatch):
+    from tagger_engine import captioner as captioner_module
+    from tagger_engine import providers as prov
+
+    _fake_runtime_env(tmp_path, monkeypatch)
+    base = tmp_path / "base"
+    runtime_dir = base / "gpu_runtime"
+    runtime_dir.mkdir(parents=True)
+    (runtime_dir / "uninstall_pending.json").write_text("{bad json", encoding="utf-8")
+    assert prov.prepare_runtime(base) is False
+    assert prov._prepared_device_state() is None
+    assert prov._prepared_kind_state() is None
+
+    root = tmp_path / "models"
+    _write_captioner_fixture(root, "fixture-implicit-auto", layers=1)
+    monkeypatch.setattr(captioner_module, "_ort_loaded", lambda: False)
+    monkeypatch.setattr(captioner_module, "_load_ort", lambda: prov._load_ort())
+    res = build_captioner("fixture-implicit-auto", root, base_dir=base)
+    assert res.kind == "ok", res.reason
+    assert prov._prepared_device_state() is None
+    assert prov._prepared_kind_state() is None
+    assert prov._prepared_ok_state() is True
+    assert prov.prepare_failure_reason() is None
+
+    # 省略時は cpu 固定にならず、manifest 既定（cuda）の選択へ戻る。
+    assert prov.prepare_runtime(base) is False
+    assert prov._prepared_kind_state() == "cuda"
+
+
+def test_captioner_first_build_keeps_implicit_auto_selection(tmp_path, monkeypatch):
+    from tagger_engine import captioner as captioner_module
+    from tagger_engine import providers as prov
+
+    _fake_runtime_env(tmp_path, monkeypatch)
+    base = tmp_path / "fresh-base"
+    base.mkdir()
+    root = tmp_path / "models"
+    _write_captioner_fixture(root, "fixture-fresh-implicit", layers=1)
+    monkeypatch.setattr(captioner_module, "_ort_loaded", lambda: False)
+    monkeypatch.setattr(captioner_module, "_load_ort", lambda: prov._load_ort())
+    res = build_captioner("fixture-fresh-implicit", root, base_dir=base)
+    assert res.kind == "ok", res.reason
+    assert prov._prepared_device_state() is None
+    assert prov._prepared_kind_state() is None
+    assert prov._prepared_ok_state() is True
+    assert prov._prepared_safe_state() is True
+
+
+def test_build_captioner_rejects_static_logits_vocab_mismatch(tmp_path):
+    root = tmp_path / "models"
+    fixture_dir = _write_captioner_fixture(root, "fixture-logits-vocab", layers=1)
+    tokenizer_path = fixture_dir / "tokenizer.json"
+    tokenizer_path.write_text(
+        tokenizer_path.read_text(encoding="utf-8").replace(
+            '"<unk>":5}', '"<unk>":5,"extra":6}'),
+        encoding="utf-8")
+    res = build_captioner("fixture-logits-vocab", root)
+    assert res.kind == "error", res.reason
+    assert res.captioner is None
+    assert res.entry is not None and res.model_dir == fixture_dir
+    reason = res.reason or ""
+    assert "logits dim 2 is 6 (expected 7)" in reason
+
+
+def test_captioner_diagnostics_bounded_and_single_line(tmp_path):
+    root = tmp_path / "models"
+    root.mkdir()
+    long_id = "x" * 100000
+    res = build_captioner(long_id, root)
+    assert res.kind == "unknown_model"
+    reason = res.reason or ""
+    assert len(reason) < 300
+    assert "\n" not in reason and "\r" not in reason
+
+    with pytest.raises(ValueError) as excinfo:
+        build_captioner_config(tmp_path, {"captioner": {"bad\nkey" + "x" * 100000: 1}})
+    message = str(excinfo.value)
+    assert "\n" not in message and "\r" not in message
+    assert len(message) < 500
+
+    fixture_dir = _write_captioner_fixture(root, "fixture-bounded-diagnostics", layers=1)
+    unsafe_name = "../vision_encoder_" + "a" * 100000 + "\n.onnx"
+    files = {unsafe_name: "https://example.invalid/unsafe.onnx"}
+    files.update(_manifest_files(fixture_dir))
+    _rewrite_manifest_files(fixture_dir, files)
+    unsafe = build_captioner("fixture-bounded-diagnostics", root)
+    assert unsafe.kind == "error"
+    reason = unsafe.reason or ""
+    assert "\n" not in reason and "\r" not in reason
+    assert len(reason) < 500
+
+    from tagger_engine import captioner as captioner_module
+
+    class _ExplodingTokenizer:
+        from_file = staticmethod(
+            lambda path: (_ for _ in ()).throw(
+                RuntimeError("line1\nline2 " + "y" * 100000)))
+
+    _write_captioner_fixture(root, "fixture-bounded-exception", layers=1)
+    original_loader = captioner_module._load_tokenizer_class
+    captioner_module._load_tokenizer_class = lambda: _ExplodingTokenizer
+    try:
+        res = build_captioner("fixture-bounded-exception", root)
+    finally:
+        captioner_module._load_tokenizer_class = original_loader
+    assert res.kind == "error"
+    reason = res.reason or ""
+    assert "RuntimeError: line1" in reason
+    assert "\n" not in reason
+    assert len(reason) < 800
+
+
+def _static_arg(name, shape, arg_type="tensor(float)"):
+    class _Arg:
+        def __init__(self):
+            self.name = name
+            self.shape = shape
+            self.type = arg_type
+    return _Arg()
+
+
+def _static_session(inputs, outputs=()):
+    class _Session:
+        def __init__(self):
+            self._inputs = list(inputs)
+            self._outputs = list(outputs)
+        def get_inputs(self):
+            return self._inputs
+        def get_outputs(self):
+            return self._outputs
+    return _Session()
+
+
+def _static_captioner(tmp_path):
+    captioner = object.__new__(Florence2Captioner)
+    captioner.config = CaptionerConfig(
+        model_dir=tmp_path, image_size=3, decoder_layers=1,
+        decoder_attention_heads=12, decoder_head_dim=64)
+    captioner._tokenizer_vocab_size = 6
+    captioner.vision_encoder = _static_session([
+        _static_arg("pixel_values", [1, 3, 3, 3]),
+    ])
+    captioner.embed_tokens = _static_session([
+        _static_arg("input_ids", [1, 1], "tensor(int64)"),
+    ])
+    captioner.encoder_model = _static_session([
+        _static_arg("inputs_embeds", [1, 2, 768]),
+        _static_arg("attention_mask", [1, 2], "tensor(int64)"),
+    ])
+    decoder_inputs = [
+        _static_arg("encoder_attention_mask", [1, 2], "tensor(int64)"),
+        _static_arg("encoder_hidden_states", [1, 2, 768]),
+        _static_arg("inputs_embeds", [1, 1, 768]),
+        _static_arg("use_cache_branch", [1], "tensor(bool)"),
+    ]
+    decoder_outputs = [_static_arg("logits", [1, 1, 6])]
+    for suffix in ("decoder.key", "decoder.value", "encoder.key", "encoder.value"):
+        decoder_inputs.append(_static_arg(
+            f"past_key_values.0.{suffix}", [1, 12, 0, 64]))
+        decoder_outputs.append(_static_arg(
+            f"present.0.{suffix}", [1, 12, 2, 64]))
+    captioner.decoder_model_merged = _static_session(decoder_inputs, decoder_outputs)
+    captioner._decoder_output_names = [o.name for o in decoder_outputs]
+    return captioner
+
+
+def _mutate_static_arg(captioner, role, name, *, shape=None, arg_type=None):
+    session = getattr(captioner, role)
+    for arg in session.get_inputs() + session.get_outputs():
+        if arg.name == name:
+            if shape is not None:
+                arg.shape = shape
+            if arg_type is not None:
+                arg.type = arg_type
+            return
+    raise AssertionError(f"arg not found: {role} {name}")
+
+
+def test_captioner_static_session_contract_each_mismatch_independently(tmp_path):
+    captioner = _static_captioner(tmp_path)
+    captioner._validate_session_inputs()
+    captioner._validate_decoder_contract()
+
+    cases = [
+        ("embed_tokens", "input_ids", "input_ids dim 0 is 2", {"shape": [2, 1]}),
+        ("encoder_model", "inputs_embeds", "inputs_embeds dim 2 is 999",
+         {"shape": [1, 2, 999]}),
+        ("vision_encoder", "pixel_values", "pixel_values has rank 0",
+         {"shape": []}),
+        ("vision_encoder", "pixel_values", "pixel_values dim 0 is -1",
+         {"shape": [-1, 3, 3, 3]}),
+    ]
+    for role, name, snippet, change in cases:
+        captioner = _static_captioner(tmp_path)
+        _mutate_static_arg(captioner, role, name, **change)
+        with pytest.raises(ValueError) as excinfo:
+            captioner._validate_session_inputs()
+        assert snippet in str(excinfo.value), (role, name, str(excinfo.value))
+
+    decoder_cases = [
+        ("decoder_model_merged", "use_cache_branch",
+         "use_cache_branch has type tensor(int64)", {"arg_type": "tensor(int64)"}),
+        ("decoder_model_merged", "past_key_values.0.decoder.key",
+         "past_key_values.0.decoder.key dim 1 is 16", {"shape": [1, 16, 0, 64]}),
+        ("decoder_model_merged", "present.0.decoder.key",
+         "present.0.decoder.key dim 1 is 16", {"shape": [1, 16, 2, 64]}),
+        ("decoder_model_merged", "logits", "logits dim 2 is 7 (expected 6)",
+         {"shape": [1, 1, 7]}),
+        ("decoder_model_merged", "inputs_embeds",
+         "inputs_embeds dim 2 is 999 (expected 768)", {"shape": [1, 1, 999]}),
+    ]
+    for role, name, snippet, change in decoder_cases:
+        captioner = _static_captioner(tmp_path)
+        _mutate_static_arg(captioner, role, name, **change)
+        with pytest.raises(ValueError) as excinfo:
+            captioner._validate_decoder_contract()
+        assert snippet in str(excinfo.value), (role, name, str(excinfo.value))
+
+
+def test_captioner_generate_validates_tokenizer_encode_and_decode_results(tmp_path):
+    from types import SimpleNamespace
+
+    root = tmp_path / "models"
+    _write_captioner_fixture(root, "fixture-tokenizer-contract", layers=1)
+    res = build_captioner("fixture-tokenizer-contract", root)
+    assert res.kind == "ok", res.reason
+    captioner = res.captioner
+    assert captioner is not None
+    image = Image.new("RGB", (8, 8))
+
+    class _BadTokenizer:
+        def __init__(self, encoded=None, decoded="cap", encode_error=None,
+                     decode_error=None):
+            self.encoded = encoded
+            self.decoded = decoded
+            self.encode_error = encode_error
+            self.decode_error = decode_error
+        def encode(self, text):
+            if self.encode_error:
+                raise self.encode_error
+            return self.encoded
+        def decode(self, ids, skip_special_tokens=True):
+            if self.decode_error:
+                raise self.decode_error
+            return self.decoded
+
+    encode_cases = [
+        SimpleNamespace(),
+        SimpleNamespace(ids="not-list"),
+        SimpleNamespace(ids=[1, "2"]),
+        SimpleNamespace(ids=[True]),
+        SimpleNamespace(ids=[-1]),
+        SimpleNamespace(ids=[6]),
+        SimpleNamespace(ids=[1.0]),
+        SimpleNamespace(ids=[10**100]),
+        None,  # encode 自体が raise するケースは下で別テスト
+    ]
+    for encoded in encode_cases[:-1]:
+        captioner.tokenizer = _BadTokenizer(encoded=encoded)
+        with pytest.raises(ImportError):
+            captioner.generate(image, "describe")
+
+    captioner.tokenizer = _BadTokenizer(
+        encode_error=RuntimeError("encode boom\n" + "z" * 1000))
+    with pytest.raises(ImportError) as excinfo:
+        captioner.generate(image, "describe")
+    message = str(excinfo.value)
+    assert "RuntimeError: encode boom" in message
+    assert "\n" not in message
+    assert len(message) < 700
+
+    for decoded in (None, 123, ["cap"]):
+        captioner.tokenizer = _BadTokenizer(
+            encoded=SimpleNamespace(ids=[4]), decoded=decoded)
+        with pytest.raises(ImportError):
+            captioner.generate(image, "describe")
+
+    captioner.tokenizer = _BadTokenizer(
+        encoded=SimpleNamespace(ids=[4]),
+        decode_error=RuntimeError("decode boom"))
+    with pytest.raises(ImportError, match="decode failed"):
+        captioner.generate(image, "describe")
+
+
+def test_captioner_rejects_toctou_fifo_and_hardlinked_duplicate_files(tmp_path, monkeypatch):
+    from tagger_engine import captioner as captioner_module
+
+    if hasattr(os, "mkfifo"):
+        model_dir = tmp_path / "model-toctou"
+        model_dir.mkdir()
+        preprocessor = model_dir / "preprocessor_config.json"
+        preprocessor.write_text('{"resample": 3}', encoding="utf-8")
+        original_open = os.open
+
+        def _replace_before_open(path, flags):
+            if Path(path) == preprocessor:
+                preprocessor.unlink()
+                os.mkfifo(preprocessor)
+            return original_open(path, flags)
+
+        monkeypatch.setattr(captioner_module.os, "open", _replace_before_open)
+        assert build_captioner_config(model_dir, {}).resampling == "bilinear"
+        monkeypatch.setattr(captioner_module.os, "open", original_open)
+
+    root = tmp_path / "models"
+    fixture_dir = _write_captioner_fixture(root, "fixture-hardlink", layers=1)
+    hardlink = fixture_dir / "onnx" / "vision_encoder_hardlink.onnx"
+    os.link(fixture_dir / "onnx" / "decoder_model_merged_quantized.onnx", hardlink)
+    files = _manifest_files(fixture_dir)
+    files.pop("onnx/vision_encoder_quantized.onnx")
+    files["onnx/vision_encoder_hardlink.onnx"] = "https://example.invalid/hardlink.onnx"
+    _rewrite_manifest_files(fixture_dir, files)
+    res = build_captioner("fixture-hardlink", root)
+    assert res.kind == "error"
+    assert res.captioner is None
+    assert res.entry is not None and res.model_dir == fixture_dir
+    assert "assigns the same file" in (res.reason or "")
+
+
+def test_captioner_direct_construction_type_limits_and_regular_files(tmp_path):
+    from tagger_engine import core as core_module
+
+    with pytest.raises(ValueError, match="model_dir must be a pathlib.Path"):
+        CaptionerConfig(model_dir="not-a-path")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="model_config must be an object"):
+        build_captioner_config(tmp_path, None)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="model_dir must be a pathlib.Path"):
+        build_captioner_config("not-a-path", {})  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="must be a CaptionerConfig"):
+        Florence2Captioner(object())  # type: ignore[arg-type]
+
+    root = tmp_path / "models"
+    fixture_dir = _write_captioner_fixture(root, "fixture-direct-contract", layers=1)
+    manifest = json.loads((fixture_dir / "model_config.json").read_text(encoding="utf-8"))
+    cfg = build_captioner_config(fixture_dir, manifest)
+    direct = Florence2Captioner(cfg, intra_op_num_threads=10**9)
+    expected_threads = min(10**9, os.cpu_count() or 32)
+    assert core_module._normalize_onnx_threads(10**9) == expected_threads
+    for session in (direct.vision_encoder, direct.embed_tokens,
+                    direct.encoder_model, direct.decoder_model_merged):
+        assert session.get_session_options().intra_op_num_threads == expected_threads
+
+    if hasattr(os, "mkfifo"):
+        fifo_model = fixture_dir / "onnx" / "vision_fifo.onnx"
+        os.mkfifo(fifo_model)
+        try:
+            with pytest.raises(ValueError, match="model file must be a regular file"):
+                Florence2Captioner(cfg, model_files={"vision_encoder": fifo_model})
+        finally:
+            fifo_model.unlink()
+        fifo_tokenizer = fixture_dir / "fifo_tokenizer.json"
+        os.mkfifo(fifo_tokenizer)
+        try:
+            with pytest.raises(ValueError, match="tokenizer path must be a regular file"):
+                Florence2Captioner(cfg, tokenizer_path=fifo_tokenizer)
+        finally:
+            fifo_tokenizer.unlink()
+    null_device = Path("/dev/null")
+    if null_device.exists():
+        dev_tokenizer = fixture_dir / "dev_tokenizer.json"
+        dev_tokenizer.symlink_to(null_device)
+        try:
+            with pytest.raises(ValueError, match="tokenizer path must be a regular file"):
+                Florence2Captioner(cfg, tokenizer_path=dev_tokenizer)
+        finally:
+            dev_tokenizer.unlink()
 
 
 def test_package_import_does_not_load_captioner_dependencies(tmp_path):

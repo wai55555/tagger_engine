@@ -178,7 +178,7 @@ NON_API_TOKENS = {
         "models_root", "resource_root", "tasks", "tokenizer_path",
         "ImportError", "d_model", "decoder_head_dim", "decoder_layers",
         "onnxruntime", "attention_mask", "input_ids", "inputs_embeds",
-        "pixel_values",
+        "pixel_values", "cpu", "fstat",
     }),
     "layer_b": frozenset({"base_dir", "models_root", "onnxruntime"}),
     "not_guaranteed": frozenset({"__all__"}),
@@ -453,6 +453,21 @@ def test_captioner_build_result_kind_vocabulary_matches_code():
 def test_runtime_preparation_state_helpers_are_private():
     for name in ("prepared_kind", "prepared_device", "prepared_ok", "prepared_safe"):
         assert not hasattr(provider_module, name), name
+    for name in (
+        "prepared_kind", "prepared_device", "prepared_ok", "prepared_safe",
+        "_prepared_kind_state", "_prepared_device_state",
+        "_prepared_ok_state", "_prepared_safe_state",
+        "_capture_prepare_identity", "_restore_prepare_identity",
+    ):
+        assert name not in tagger_engine.__all__, name
+        assert not hasattr(tagger_engine, name), name
+
+
+def test_bundled_readme_documents_lazy_onnxruntime_import():
+    text = (ROOT / "tagger_engine" / "README.md").read_text(encoding="utf-8")
+    assert "imports onnxruntime at import time" not in text
+    assert "imports onnxruntime lazily" in text
+    assert "preload_gpu_dlls" in text
 
 
 def test_metadata_matches_pyproject():

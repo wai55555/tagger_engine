@@ -18,8 +18,10 @@ import importlib
 import importlib.util
 import json
 import math
+import os
 import stat
 import struct
+import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -74,6 +76,8 @@ _MAX_DECODER_HEAD_DIM = 4096
 _MAX_DECODER_HIDDEN_DIM = 16384
 _MAX_DECODER_KV_ELEMENTS = 4_194_304
 _MAX_DISPLAY_NAME_LENGTH = 100
+_MAX_EXCEPTION_MESSAGE_LENGTH = 500
+_MAX_PATH_DISPLAY_LENGTH = 200
 _CAPTIONER_CONFIG_KEYS = frozenset({
     "image_size",
     "normalize_mean",
@@ -98,9 +102,21 @@ def _default_get_string(section: str, key: str, **kwargs: Any) -> str:
 
 
 def _truncate_name(name: str, limit: int = _MAX_DISPLAY_NAME_LENGTH) -> str:
-    if len(name) <= limit:
-        return name
-    return name[: limit - 3] + "..."
+    escaped = "".join(
+        ch if ch.isprintable() else ch.encode("unicode_escape").decode("ascii")
+        for ch in str(name)
+    )
+    if len(escaped) <= limit:
+        return escaped
+    if limit <= 3:
+        return escaped[:limit]
+    return escaped[: limit - 3] + "..."
+
+
+def _format_exception(
+    error: BaseException, limit: int = _MAX_EXCEPTION_MESSAGE_LENGTH,
+) -> str:
+    return f"{type(error).__name__}: {_truncate_name(str(error), limit)}"
 
 
 def _summarize_names(names: list[str], limit: int = 5) -> str:
@@ -113,6 +129,8 @@ def _summarize_names(names: list[str], limit: int = 5) -> str:
 def _module_installed(name: str) -> bool:
     """import せずにトップレベルモジュールの存在を調べる。"""
     try:
+        if sys.modules.get(name) is not None:
+            return True
         return importlib.util.find_spec(name) is not None
     except (ImportError, ValueError, AttributeError):
         return False
@@ -123,7 +141,7 @@ def _ort_import_failure() -> str:
     try:
         importlib.import_module("onnxruntime")
     except Exception as e:  # noqa: BLE001 - import は任意の例外を投げ得る
-        return f"{type(e).__name__}: {e}"
+        return _format_exception(e)
     return "onnxruntime could not be loaded in this process"
 
 
@@ -191,7 +209,7 @@ def _validate_normalization_range(
 
 @dataclass(frozen=True)
 class CaptionerConfig:
-    """captioner の設定値。構築時に消費フィールドを検証し、不正値は ValueError。"""
+    """captioner の設定値。model_dir は Path 必須。構築時に消費フィールドを検証し不正値は ValueError。"""
 
     model_dir: Path
     image_size: int = 768
@@ -215,6 +233,9 @@ class CaptionerConfig:
     resampling: str = "bilinear"
 
     def __post_init__(self) -> None:
+        if not isinstance(self.model_dir, Path):
+            raise ValueError(  # noqa: TRY004 - 設定不正は ValueError に統一
+                "captioner model_dir must be a pathlib.Path")
         decoder_layers = _require_integer(self.decoder_layers, "decoder_layers")
         attention_heads = _require_integer(
             self.decoder_attention_heads, "decoder_attention_heads")
@@ -325,12 +346,45 @@ def _read_preprocessor_resampling(model_dir: Path) -> str:
             f"captioner: {path.name} is too large ({st.st_size} bytes > "
             f"{_PREPROCESSOR_CONFIG_MAX_BYTES}); using BILINEAR resampling.")
         return "bilinear"
+    open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
     try:
-        with path.open("rb") as fp:
-            raw = fp.read(_PREPROCESSOR_CONFIG_MAX_BYTES + 1)
+        fd = os.open(path, open_flags)
     except OSError as e:
-        log_dbg(f"captioner: could not read {path.name} ({type(e).__name__}: {e}); using BILINEAR resampling.")
+        log_dbg(f"captioner: could not open {path.name} ({type(e).__name__}: {e}); using BILINEAR resampling.")
         return "bilinear"
+    try:
+        try:
+            opened_st = os.fstat(fd)
+        except OSError as e:
+            log_dbg(f"captioner: could not stat opened {path.name} ({type(e).__name__}: {e}); using BILINEAR resampling.")
+            return "bilinear"
+        if not stat.S_ISREG(opened_st.st_mode):
+            log_dbg(
+                f"captioner: opened {path.name} is not a regular file; using BILINEAR resampling.")
+            return "bilinear"
+        if opened_st.st_size > _PREPROCESSOR_CONFIG_MAX_BYTES:
+            log_dbg(
+                f"captioner: opened {path.name} is too large ({opened_st.st_size} bytes > "
+                f"{_PREPROCESSOR_CONFIG_MAX_BYTES}); using BILINEAR resampling.")
+            return "bilinear"
+        chunks: list[bytes] = []
+        remaining = _PREPROCESSOR_CONFIG_MAX_BYTES + 1
+        try:
+            while remaining > 0:
+                chunk = os.read(fd, min(remaining, 65536))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+        except OSError as e:
+            log_dbg(f"captioner: could not read {path.name} ({type(e).__name__}: {e}); using BILINEAR resampling.")
+            return "bilinear"
+        raw = b"".join(chunks)
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
     if len(raw) > _PREPROCESSOR_CONFIG_MAX_BYTES:
         log_dbg(
             f"captioner: {path.name} exceeds {_PREPROCESSOR_CONFIG_MAX_BYTES} bytes; using BILINEAR resampling.")
@@ -361,6 +415,9 @@ def _read_preprocessor_resampling(model_dir: Path) -> str:
 def build_captioner_config(model_dir: Path, model_config: dict[str, Any]) -> CaptionerConfig:
     """manifest の ``captioner`` 節と preprocessor_config.json から設定を構築する。
 
+    ``model_dir`` は ``pathlib.Path``、``model_config`` は dict 必須（それ以外は
+    ValueError）。``captioner`` 節は dict 必須で未知キーは拒否する。
+
     実際に推論で消費されるフィールドを検証し、不正値は ValueError にする:
     ``decoder_layers`` / ``decoder_attention_heads`` / ``decoder_head_dim`` /
     ``image_size`` / ``max_new_tokens`` は正の整数（bool・float は拒否）で
@@ -381,6 +438,10 @@ def build_captioner_config(model_dir: Path, model_config: dict[str, Any]) -> Cap
     上限（cap+1 バイト読み）とし、欠落・非通常ファイル・過大・解析不能
     （深いネストや巨大整数を含む）は ``bilinear`` にフォールバックする。
     """
+    if not isinstance(model_dir, Path):
+        raise ValueError("model_dir must be a pathlib.Path")  # noqa: TRY004 - 設定不正は ValueError に統一
+    if not isinstance(model_config, dict):
+        raise ValueError("model_config must be an object")  # noqa: TRY004 - 設定不正は ValueError に統一
     raw_cap = model_config.get("captioner")
     if "captioner" in model_config and not isinstance(raw_cap, dict):
         raise ValueError("captioner section must be an object")
@@ -465,7 +526,7 @@ def _tokenizer_import_failure() -> str | None:
         if not callable(getattr(tokenizer_cls, "from_file", None)):
             return "AttributeError: tokenizers.Tokenizer has no callable from_file"
     except Exception as e:  # noqa: BLE001 - tokenizers は DLL 不足等で任意の例外を投げ得る
-        return f"{type(e).__name__}: {e}"
+        return _format_exception(e)
     return None
 
 
@@ -475,12 +536,16 @@ class Florence2Captioner:
     ``transformers`` / ``optimum`` の generate() を手書きの greedy デコードで
     置き換えたもの（beam search なし）。1 枚単位の入口は :meth:`generate` で、
     画像列の反復・停止 UI・ファイル書き込みは利用側が持つ。
-    ``model_files`` は 4 役割の未知キーと同一ファイルの重複割当を拒否する。
-    構築時に tokenizer の語彙範囲と 4 セッションの必須入力名の存在（余剰入力は
-    拒否しない）、比較可能な静的 shape/type を照合し、decoder は KV 層
-    インデックスを ``decoder_layers`` と両方向・正規表記（ASCII 数字・先行ゼロ
-    なし・6 桁以下）で照合する。tokenizer の from_file 例外・不正戻り値も
-    ImportError に正規化する。
+    config は ``CaptionerConfig`` 必須（duck-typed は ValueError）。``model_files`` は
+    4 役割の未知キーと同一解決パス/同一 inode（hardlink）の重複割当を拒否し、
+    直接指定のモデルファイル/tokenizer パスの FIFO・デバイスファイルを拒否する。
+    ``intra_op_num_threads`` は tagger と同様に正規化・クランプする。構築時に
+    tokenizer の語彙範囲と 4 セッションの必須入力名の存在（余剰入力は拒否しない）、
+    比較可能な静的 shape/type（hidden 次元・logits 語彙次元を含む。空 shape は
+    rank 0 不一致、静的負次元は不一致、symbolic/None は素通し）を照合し、decoder は
+    KV 層インデックスを ``decoder_layers`` と両方向・正規表記（ASCII 数字・先行
+    ゼロなし・6 桁以下）で照合する。tokenizer の from_file 例外・不正戻り値と
+    generate 時の encode/decode 不正戻り値・例外も ImportError に正規化する。
     """
 
     def __init__(
@@ -494,6 +559,9 @@ class Florence2Captioner:
         base_dir: Path | None = None,
     ) -> None:
         self.get_string = get_string if get_string else _default_get_string
+        if not isinstance(config, CaptionerConfig):
+            raise ValueError(  # noqa: TRY004 - 設定不正は ValueError に統一
+                "captioner config must be a CaptionerConfig")
         self.config = config
         if model_files is not None:
             unknown_keys = [key for key in model_files if key not in _CAPTIONER_ROLES]
@@ -533,24 +601,48 @@ class Florence2Captioner:
             else:
                 paths.append(onnx_dir / f"{role}_quantized.onnx")
         seen_paths: dict[Path, str] = {}
+        seen_inodes: dict[tuple[int, int], str] = {}
         for role, path in zip(_CAPTIONER_ROLES, paths):
             resolved_path = path.resolve(strict=False)
-            if resolved_path in seen_paths:
+            duplicate_role = seen_paths.get(resolved_path)
+            if duplicate_role is None:
+                try:
+                    file_st = path.stat()
+                except OSError:
+                    file_st = None
+                if file_st is not None:
+                    if not stat.S_ISREG(file_st.st_mode):
+                        raise ValueError(
+                            f"captioner {role} model file must be a regular file: "
+                            f"{_truncate_name(str(path), _MAX_PATH_DISPLAY_LENGTH)}")
+                    inode = (file_st.st_dev, file_st.st_ino)
+                    duplicate_role = seen_inodes.get(inode)
+                    if duplicate_role is None:
+                        seen_inodes[inode] = role
+            if duplicate_role is not None:
                 raise ValueError(
                     "captioner model_files assigns the same file to "
-                    f"{seen_paths[resolved_path]} and {role}: "
-                    f"{_truncate_name(str(path))}")
+                    f"{duplicate_role} and {role}: "
+                    f"{_truncate_name(str(path), _MAX_PATH_DISPLAY_LENGTH)}")
             seen_paths[resolved_path] = role
         resolved_tokenizer = (Path(tokenizer_path) if tokenizer_path is not None
                               else config.model_dir / "tokenizer.json")
+        try:
+            tokenizer_st = resolved_tokenizer.stat()
+        except OSError:
+            tokenizer_st = None
+        if tokenizer_st is not None and not stat.S_ISREG(tokenizer_st.st_mode):
+            raise ValueError(
+                "captioner tokenizer path must be a regular file: "
+                f"{_truncate_name(str(resolved_tokenizer), _MAX_PATH_DISPLAY_LENGTH)}")
         base_error = self.get_string("CaptionCore", "Required_Libraries_NotFound")
         # 4 セッションを構築する前に解析し、破損・欠落を fail-fast で報告する。
         try:
             tokenizer = tokenizer_cls.from_file(str(resolved_tokenizer))
         except Exception as e:
             raise ImportError(
-                f"{base_error}: tokenizers failed to load {resolved_tokenizer.name}: "
-                f"{type(e).__name__}: {e}") from e
+                f"{base_error}: tokenizers failed to load "
+                f"{_truncate_name(resolved_tokenizer.name)}: {_format_exception(e)}") from e
         required_methods = ("encode", "decode", "get_vocab_size")
         try:
             missing_methods = [
@@ -560,7 +652,7 @@ class Florence2Captioner:
         except Exception as e:
             raise ImportError(
                 f"{base_error}: tokenizer.from_file returned an invalid object "
-                f"({type(e).__name__}: {e})") from e
+                f"({_format_exception(e)})") from e
         if tokenizer is None or missing_methods:
             raise ImportError(
                 f"{base_error}: tokenizer.from_file returned an invalid object "
@@ -571,12 +663,13 @@ class Florence2Captioner:
         except Exception as e:
             raise ImportError(
                 f"{base_error}: tokenizer.get_vocab_size failed: "
-                f"{type(e).__name__}: {e}") from e
+                f"{_format_exception(e)}") from e
         if isinstance(vocab_size, bool) or not isinstance(vocab_size, int) or vocab_size <= 0:
             raise ImportError(
                 f"{base_error}: tokenizer vocabulary size must be a positive integer "
                 f"(got {type(vocab_size).__name__})")
         self.tokenizer = tokenizer
+        self._tokenizer_vocab_size = vocab_size
         for field_name, token_id in (
             ("eos_token_id", config.eos_token_id),
             ("decoder_start_token_id", config.decoder_start_token_id),
@@ -597,15 +690,22 @@ class Florence2Captioner:
                 prior_device in ("cuda", "directml", "auto")
                 or prior_kind in ("cuda", "directml")
             )
+            implicit_default = prior_device is None and not preserve_gpu_identity
             prepared = prepare_runtime(base_dir, device="cpu")
             if not prepared:
                 retry_failure = prepare_failure_reason() or "unknown reason"
                 if preserve_gpu_identity:
                     _restore_prepare_identity(prior_device, prior_kind, prior_failure)
+                elif implicit_default:
+                    _restore_prepare_identity(None, prior_kind, prepare_failure_reason())
                 raise RuntimeError(
-                    f"captioner runtime preparation failed: {retry_failure}")
+                    "captioner runtime preparation failed: "
+                    f"{_truncate_name(str(retry_failure), _MAX_EXCEPTION_MESSAGE_LENGTH)}")
             if preserve_gpu_identity:
                 _restore_prepare_identity(prior_device, prior_kind, prior_failure)
+            elif implicit_default:
+                # device 省略（暗黙 auto）の選択を cpu 固定で上書きしない。
+                _restore_prepare_identity(None, prior_kind, None)
         if ort_mod is None:
             ort_mod = _load_ort()
             if ort_mod is None:
@@ -613,7 +713,7 @@ class Florence2Captioner:
                     ["onnxruntime"], onnxruntime_import_error=_ort_import_failure()))
 
         # config.ini [Behavior] onnx_threads。0 なら None（ORT 既定 = 物理コア数）。
-        so = make_cpu_session_options(intra_op_num_threads)
+        so = make_cpu_session_options(_normalize_onnx_threads(intra_op_num_threads))
         if so is not None:
             log_dbg(f"Florence2Captioner: intra_op_num_threads capped at {so.intra_op_num_threads} ([Behavior] onnx_threads)")
         log_dbg(self.get_string("CaptionCore", "Info_Loading_Sessions", model_dir=str(config.model_dir)))
@@ -638,9 +738,10 @@ class Florence2Captioner:
         arg_type = getattr(arg, "type", None)
         if expected_type and isinstance(arg_type, str) and arg_type and arg_type != expected_type:
             problems.append(
-                f"{role} {name} has type {arg_type} (expected {expected_type})")
+                f"{role} {name} has type {_truncate_name(str(arg_type))} "
+                f"(expected {expected_type})")
         shape = getattr(arg, "shape", None)
-        if expected_shape is not None and shape:
+        if expected_shape is not None and shape is not None:
             if len(shape) != len(expected_shape):
                 problems.append(
                     f"{role} {name} has rank {len(shape)} "
@@ -650,7 +751,7 @@ class Florence2Captioner:
                     if expected_dim is None:
                         continue
                     if (isinstance(actual_dim, int) and not isinstance(actual_dim, bool)
-                            and actual_dim >= 0 and actual_dim != expected_dim):
+                            and actual_dim != expected_dim):
                         problems.append(
                             f"{role} {name} dim {position} is {actual_dim} "
                             f"(expected {expected_dim})")
@@ -677,11 +778,13 @@ class Florence2Captioner:
                 raise ValueError(
                     f"captioner {role} session is missing required inputs: "
                     f"{', '.join(missing)}")
+        hidden_dim = self.config.decoder_attention_heads * self.config.decoder_head_dim
         specs = (
             ("vision_encoder", "pixel_values", "tensor(float)",
              (1, 3, self.config.image_size, self.config.image_size)),
             ("embed_tokens", "input_ids", "tensor(int64)", (1, None)),
-            ("encoder_model", "inputs_embeds", "tensor(float)", (1, None, None)),
+            ("encoder_model", "inputs_embeds", "tensor(float)",
+             (1, None, hidden_dim)),
             ("encoder_model", "attention_mask", "tensor(int64)", (1, None)),
         )
         problems: list[str] = []
@@ -759,10 +862,17 @@ class Florence2Captioner:
             parts.append(
                 "invalid outputs: " + _summarize_names(sorted(invalid_outputs)))
         static_problems: list[str] = []
+        hidden_dim = self.config.decoder_attention_heads * self.config.decoder_head_dim
+        vocab_size = getattr(self, "_tokenizer_vocab_size", None)
+        expected_vocab_dim = (
+            vocab_size
+            if isinstance(vocab_size, int) and not isinstance(vocab_size, bool) and vocab_size > 0
+            else None
+        )
         base_specs = (
             ("encoder_attention_mask", "tensor(int64)", (1, None)),
-            ("encoder_hidden_states", "tensor(float)", (1, None, None)),
-            ("inputs_embeds", "tensor(float)", (1, None, None)),
+            ("encoder_hidden_states", "tensor(float)", (1, None, hidden_dim)),
+            ("inputs_embeds", "tensor(float)", (1, None, hidden_dim)),
             ("use_cache_branch", "tensor(bool)", (1,)),
         )
         for name, expected_type, expected_shape in base_specs:
@@ -775,7 +885,8 @@ class Florence2Captioner:
         if logits_arg is not None:
             static_problems.extend(self._arg_contract_problems(
                 "decoder_model_merged", "logits", logits_arg,
-                expected_type="tensor(float)", expected_shape=(1, None, None)))
+                expected_type="tensor(float)",
+                expected_shape=(1, None, expected_vocab_dim)))
         kv_input_shape = (
             1, self.config.decoder_attention_heads, 0, self.config.decoder_head_dim)
         kv_output_shape = (
@@ -857,6 +968,11 @@ class Florence2Captioner:
                     "e.g. pip install \"tagger_engine[cpu,captioner]\")")
         return message
 
+    def _tokenizer_runtime_error(self, detail: str) -> ImportError:
+        base_error = self.get_string("CaptionCore", "Required_Libraries_NotFound")
+        return ImportError(
+            f"{base_error}: {_truncate_name(detail, _MAX_EXCEPTION_MESSAGE_LENGTH)}")
+
     def _load_sessions(self, paths: list[Path], sess_options, ort_mod: Any) -> list:
         """Florence-2 の 4 セッションは CPU 固定（CPUExecutionProvider のみ）。
 
@@ -908,7 +1024,30 @@ class Florence2Captioner:
         if not isinstance(task_prompt, str) or not task_prompt.strip():
             raise ValueError(
                 "captioner task_prompt must be a non-empty string encoding to at least one token")
-        prompt_ids = self.tokenizer.encode(task_prompt).ids
+        try:
+            encoded = self.tokenizer.encode(task_prompt)
+            raw_ids = encoded.ids
+        except Exception as e:
+            raise self._tokenizer_runtime_error(
+                f"tokenizer.encode failed: {_format_exception(e)}") from e
+        if not isinstance(raw_ids, (list, tuple)):
+            raise self._tokenizer_runtime_error(
+                "tokenizer.encode returned invalid ids type "
+                f"{type(raw_ids).__name__}")
+        vocab_size = self._tokenizer_vocab_size
+        prompt_ids: list[int] = []
+        for token_id in raw_ids:
+            if isinstance(token_id, bool) or not isinstance(token_id, int):
+                raise self._tokenizer_runtime_error(
+                    "tokenizer.encode returned a non-integer token id")
+            if token_id < 0 or token_id >= vocab_size or token_id > _INT64_MAX:
+                try:
+                    id_text = _truncate_name(str(token_id), 40)
+                except Exception:  # noqa: BLE001 - 巨大 int の文字列化失敗
+                    id_text = "<unprintable>"
+                raise self._tokenizer_runtime_error(
+                    f"tokenizer.encode returned out-of-range token id {id_text}")
+            prompt_ids.append(token_id)
         if not prompt_ids:
             raise ValueError("captioner task_prompt must encode to at least one token")
         pixel_values = self._preprocess_image(image)
@@ -926,7 +1065,20 @@ class Florence2Captioner:
 
         generated_ids, cancelled = self._greedy_decode(
             encoder_hidden_states, combined_attention_mask, stop_checker)
-        text = self.tokenizer.decode(generated_ids, skip_special_tokens=True)
+        for token_id in generated_ids:
+            if (isinstance(token_id, bool) or not isinstance(token_id, int)
+                    or token_id < 0 or token_id >= self._tokenizer_vocab_size
+                    or token_id > _INT64_MAX):
+                raise self._tokenizer_runtime_error(
+                    "tokenizer generated an out-of-range token id")
+        try:
+            text = self.tokenizer.decode(generated_ids, skip_special_tokens=True)
+        except Exception as e:
+            raise self._tokenizer_runtime_error(
+                f"tokenizer.decode failed: {_format_exception(e)}") from e
+        if not isinstance(text, str):
+            raise self._tokenizer_runtime_error(
+                f"tokenizer.decode returned non-string {type(text).__name__}")
         return text.strip(), cancelled
 
     def _greedy_decode(
@@ -1091,7 +1243,7 @@ def _resolve_captioner_files(entry: ModelEntry) -> tuple[dict[str, Path], Path]:
             raise _UnsafeCaptionerFileName(selected[role])
         if rel in selected_roles:
             raise _AmbiguousCaptionerFileName(
-                f"captioner file {selected[role]!r} is selected for both "
+                f"captioner file {_truncate_name(selected[role])!r} is selected for both "
                 f"{selected_roles[rel]} and {role}")
         selected_roles[rel] = role
         paths[role] = entry.model_dir / rel
@@ -1165,11 +1317,12 @@ def build_captioner(
         if entry is None:
             return CaptionerBuildResult(
                 captioner=None, entry=None,
-                reason=f"unknown model_id: {model_id}", kind="unknown_model")
+                reason=f"unknown model_id: {_truncate_name(str(model_id))}",
+                kind="unknown_model")
         if entry.model_type != "captioner":
             return CaptionerBuildResult(
                 captioner=None, entry=entry,
-                reason=f"model_type={entry.model_type} is not a captioner",
+                reason=f"model_type={_truncate_name(str(entry.model_type))} is not a captioner",
                 kind="unsupported")
         model_dir = entry.model_dir
         try:
@@ -1187,13 +1340,14 @@ def build_captioner(
             captioner_config = build_captioner_config(entry.model_dir, entry.config)
         except (TypeError, ValueError) as e:
             return CaptionerBuildResult(
-                captioner=None, entry=entry, reason=f"{type(e).__name__}: {e}",
+                captioner=None, entry=entry, reason=_format_exception(e),
                 model_dir=model_dir, kind="unsupported")
         for path in (*onnx_paths.values(), tokenizer_path):
             if not path.is_file():
                 return CaptionerBuildResult(
                     captioner=None, entry=entry,
-                    reason=f"captioner model file not found: {path}",
+                    reason="captioner model file not found: "
+                    f"{_truncate_name(str(path), _MAX_PATH_DISPLAY_LENGTH)}",
                     model_dir=model_dir, kind="missing")
         captioner = Florence2Captioner(
             captioner_config,
@@ -1209,8 +1363,8 @@ def build_captioner(
     except FileNotFoundError as e:
         return CaptionerBuildResult(
             captioner=None, entry=entry, model_dir=model_dir,
-            reason=f"{type(e).__name__}: {e}", kind="missing")
+            reason=_format_exception(e), kind="missing")
     except Exception as e:
         return CaptionerBuildResult(
             captioner=None, entry=entry, model_dir=model_dir,
-            reason=f"{type(e).__name__}: {e}", kind="error")
+            reason=_format_exception(e), kind="error")

@@ -66,22 +66,35 @@ _REQUIRED_CAPI_FILES = frozenset({
 })
 
 
+_ORT_REQUIRED_ATTRS = ("InferenceSession", "SessionOptions", "get_available_providers")
+
+
+def _ort_module_complete(module: Any) -> bool:
+    """onnxruntime モジュールとして必須属性が揃った完成状態かを返す。"""
+    if module is None:
+        return False
+    return all(callable(getattr(module, name, None)) for name in _ORT_REQUIRED_ATTRS)
+
+
 def _load_ort():
     global _ort_cache, _ort_load_attempted
     if _ort_cache is not None:
         return _ort_cache
     module = sys.modules.get("onnxruntime")
-    if module is not None:
+    if _ort_module_complete(module):
         _ort_cache = module
         return _ort_cache
+    # 部分初期化モジュールは採用せず通常 import へ倒す（他スレッドの import
+    # 完了を待ち、完了した完成モジュールだけを採用する）。
     _ort_load_attempted = True
     try:
         import onnxruntime as _ort_module
-
-        _ort_cache = _ort_module
-        return _ort_cache
     except Exception:  # noqa: BLE001 - DLL 不足等で任意の例外を投げ得る
         return None
+    if not _ort_module_complete(_ort_module):
+        return None
+    _ort_cache = _ort_module
+    return _ort_cache
 
 
 def _clear_ort_load_failure_cache() -> None:
