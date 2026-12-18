@@ -15,7 +15,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -1820,9 +1820,10 @@ def test_captioner_preprocessor_capped_read_and_non_regular_files(tmp_path, monk
     preprocessor.write_text('{"resample": 3}', encoding="utf-8")
     assert build_captioner_config(model_dir, {}).resampling == "bicubic"
 
-    if hasattr(os, "mkfifo"):
+    mkfifo = getattr(os, "mkfifo", None)
+    if callable(mkfifo):
         preprocessor.unlink()
-        os.mkfifo(preprocessor)
+        mkfifo(preprocessor)
         try:
             assert build_captioner_config(model_dir, {}).resampling == "bilinear"
         finally:
@@ -1993,14 +1994,15 @@ def test_load_ort_adopts_sys_modules_and_retries_after_repair(tmp_path, monkeypa
 
         monkeypatch.setattr(builtins, "__import__", _always_fail)
         assert prov._load_ort() is None
-        partial = object()
+        import types
+        partial = types.ModuleType("onnxruntime")
+        cast(Any, partial).InferenceSession = lambda *a, **k: None
         sys.modules["onnxruntime"] = partial
         assert prov._load_ort() is None
-        complete = type("CompleteOrt", (), {
-            "InferenceSession": staticmethod(lambda *a, **k: None),
-            "SessionOptions": staticmethod(lambda: None),
-            "get_available_providers": staticmethod(list),
-        })()
+        complete = types.ModuleType("onnxruntime")
+        cast(Any, complete).InferenceSession = lambda *a, **k: None
+        cast(Any, complete).SessionOptions = lambda: None
+        cast(Any, complete).get_available_providers = list
         sys.modules["onnxruntime"] = complete
         assert prov._load_ort() is complete
 
@@ -2177,15 +2179,15 @@ def test_load_ort_rejects_partial_module_and_adopts_complete_module(monkeypatch)
     try:
         monkeypatch.setattr(prov, "_ort_cache", None)
         partial = types.ModuleType("onnxruntime")
-        partial.InferenceSession = lambda *args, **kwargs: None
+        cast(Any, partial).InferenceSession = lambda *args, **kwargs: None
         sys.modules["onnxruntime"] = partial
         assert prov._load_ort() is None
         assert prov._ort_cache is None
 
         complete = types.ModuleType("onnxruntime")
-        complete.InferenceSession = lambda *args, **kwargs: None
-        complete.SessionOptions = lambda: None
-        complete.get_available_providers = list
+        cast(Any, complete).InferenceSession = lambda *args, **kwargs: None
+        cast(Any, complete).SessionOptions = lambda: None
+        cast(Any, complete).get_available_providers = list
         sys.modules["onnxruntime"] = complete
         assert prov._load_ort() is complete
         assert prov._ort_cache is complete
@@ -2207,7 +2209,7 @@ def test_captioner_recovers_after_partial_ort_module_is_replaced(tmp_path, monke
     original = sys.modules.get("onnxruntime")
     try:
         partial = types.ModuleType("onnxruntime")
-        partial.InferenceSession = lambda *args, **kwargs: None
+        cast(Any, partial).InferenceSession = lambda *args, **kwargs: None
         sys.modules["onnxruntime"] = partial
         monkeypatch.setattr(prov, "_ort_cache", None)
         monkeypatch.setattr(prov, "_ort_load_attempted", False)
@@ -2461,8 +2463,8 @@ def test_captioner_generate_validates_tokenizer_encode_and_decode_results(tmp_pa
     image = Image.new("RGB", (8, 8))
 
     class _BadTokenizer:
-        def __init__(self, encoded=None, decoded="cap", encode_error=None,
-                     decode_error=None):
+        def __init__(self, encoded: Any = None, decoded: Any = "cap",
+                     encode_error: Any = None, decode_error: Any = None):
             self.encoded = encoded
             self.decoded = decoded
             self.encode_error = encode_error
@@ -2517,7 +2519,8 @@ def test_captioner_generate_validates_tokenizer_encode_and_decode_results(tmp_pa
 def test_captioner_rejects_toctou_fifo_and_hardlinked_duplicate_files(tmp_path, monkeypatch):
     from tagger_engine import captioner as captioner_module
 
-    if hasattr(os, "mkfifo"):
+    mkfifo = getattr(os, "mkfifo", None)
+    if callable(mkfifo):
         model_dir = tmp_path / "model-toctou"
         model_dir.mkdir()
         preprocessor = model_dir / "preprocessor_config.json"
@@ -2527,7 +2530,7 @@ def test_captioner_rejects_toctou_fifo_and_hardlinked_duplicate_files(tmp_path, 
         def _replace_before_open(path, flags):
             if Path(path) == preprocessor:
                 preprocessor.unlink()
-                os.mkfifo(preprocessor)
+                mkfifo(preprocessor)
             return original_open(path, flags)
 
         monkeypatch.setattr(captioner_module.os, "open", _replace_before_open)
@@ -2572,16 +2575,17 @@ def test_captioner_direct_construction_type_limits_and_regular_files(tmp_path):
                     direct.encoder_model, direct.decoder_model_merged):
         assert session.get_session_options().intra_op_num_threads == expected_threads
 
-    if hasattr(os, "mkfifo"):
+    mkfifo = getattr(os, "mkfifo", None)
+    if callable(mkfifo):
         fifo_model = fixture_dir / "onnx" / "vision_fifo.onnx"
-        os.mkfifo(fifo_model)
+        mkfifo(fifo_model)
         try:
             with pytest.raises(ValueError, match="model file must be a regular file"):
                 Florence2Captioner(cfg, model_files={"vision_encoder": fifo_model})
         finally:
             fifo_model.unlink()
         fifo_tokenizer = fixture_dir / "fifo_tokenizer.json"
-        os.mkfifo(fifo_tokenizer)
+        mkfifo(fifo_tokenizer)
         try:
             with pytest.raises(ValueError, match="tokenizer path must be a regular file"):
                 Florence2Captioner(cfg, tokenizer_path=fifo_tokenizer)
