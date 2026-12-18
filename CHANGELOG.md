@@ -6,6 +6,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-19
+
 ### Added
 
 - Per-model batch upper bound: `model_config.json` may declare
@@ -65,6 +67,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   4 ONNX＋極小 tokenizer の fixture テストで captioner の構築・実行経路を検証し
   （CI に実モデル golden ゲートは無し）、アプリ側のライブラリ責務分 caption
   テストを移行した。
+- README に英日併記の captioner 節と provider 対応表の行（CPU 対応、CUDA 実測
+  参考: 約 1.6 倍遅い / VRAM 約 1.7 GB 増 / caption 内容が CPU と異なる /
+  Memcpy 警告多数、DirectML 未検証）を追加し、Usage 例の captioner 表記不整合を
+  修正した。
+
+### Changed
+
+- When a model declares `inference.max_batch`, both the automatic batch value
+  and an explicit `batch_setting` are clamped to that cap (a request above the
+  cap uses the cap instead of being rejected); `effective_batch` and
+  `stats["final_cap"]` reflect the value after the declared cap (it can drop
+  further when an inference failure halves the cap) and `stats["batch_hist"]`
+  records the batch sizes actually inferred. Existing models without the key
+  and fixed-ONNX-batch models are unchanged.
+
+### Breaking
+
+- `inference.resampling`: a manifest value outside the allowed enumeration
+  (`nearest` / `bilinear` / `bicubic` / `lanczos` / `box` / `hamming`) —
+  including an unknown name, `null`, an empty string or a non-string — was
+  previously accepted and silently treated as `lanczos`; the model is now
+  reported as unsupported through `unsupported_reason`
+  (`inference.resampling が未知の値です`). Existing manifests without the key
+  and manifests using one of the allowed names (any letter case or surrounding
+  whitespace) are unchanged. To migrate, set `inference.resampling` to one of
+  the six allowed names, or remove the key to keep the `lanczos` default.
+
+### Fixed
+
 - Florence-2 captioner hardening: captioner construction now prepares ONNX
   Runtime before importing it (CPU restore of a swapped core unless a
   DirectML/CUDA preparation already happened) and accepts `base_dir`;
@@ -221,32 +252,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   ファイルを拒否し、直接指定スレッドをクランプし、config 引数型を検証する。
   同梱 README の ONNX Runtime 遅延 import 記述も整合させ、英日 README とテストを
   更新した。
-- README に英日併記の captioner 節と provider 対応表の行（CPU 対応、CUDA 実測
-  参考: 約 1.6 倍遅い / VRAM 約 1.7 GB 増 / caption 内容が CPU と異なる /
-  Memcpy 警告多数、DirectML 未検証）を追加し、Usage 例の captioner 表記不整合を
-  修正した。
-
-### Changed
-
-- When a model declares `inference.max_batch`, both the automatic batch value
-  and an explicit `batch_setting` are clamped to that cap (a request above the
-  cap uses the cap instead of being rejected); `effective_batch` and
-  `stats["final_cap"]` reflect the value after the declared cap (it can drop
-  further when an inference failure halves the cap) and `stats["batch_hist"]`
-  records the batch sizes actually inferred. Existing models without the key
-  and fixed-ONNX-batch models are unchanged.
-
-### Breaking
-
-- `inference.resampling`: a manifest value outside the allowed enumeration
-  (`nearest` / `bilinear` / `bicubic` / `lanczos` / `box` / `hamming`) —
-  including an unknown name, `null`, an empty string or a non-string — was
-  previously accepted and silently treated as `lanczos`; the model is now
-  reported as unsupported through `unsupported_reason`
-  (`inference.resampling が未知の値です`). Existing manifests without the key
-  and manifests using one of the allowed names (any letter case or surrounding
-  whitespace) are unchanged. To migrate, set `inference.resampling` to one of
-  the six allowed names, or remove the key to keep the `lanczos` default.
 
 ## [0.3.0] - 2026-12-15
 
@@ -573,4 +578,5 @@ Qt-free package.
 [0.2.0]: https://github.com/wai55555/tagger_engine/releases/tag/v0.2.0
 [0.2.1]: https://github.com/wai55555/tagger_engine/releases/tag/v0.2.1
 [0.3.0]: https://github.com/wai55555/tagger_engine/compare/v0.2.1...v0.3.0
-[Unreleased]: https://github.com/wai55555/tagger_engine/compare/v0.3.0...HEAD
+[0.4.0]: https://github.com/wai55555/tagger_engine/compare/v0.3.0...v0.4.0
+[Unreleased]: https://github.com/wai55555/tagger_engine/compare/v0.4.0...HEAD
