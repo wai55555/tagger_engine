@@ -19,7 +19,9 @@ dependencies = [
 
 Extras: `cpu` (onnxruntime), `gpu` (onnxruntime-gpu), `directml`
 (onnxruntime-directml), all pinned to the same ORT version (1.23.0;
-onnxruntime-directml has no 1.23.2 on PyPI, measured 2026-12-13).
+onnxruntime-directml has no 1.23.2 on PyPI, measured 2026-12-13); plus the
+optional `captioner` extra (`tokenizers==0.23.1`) for `build_captioner` /
+`Florence2Captioner` (Florence-2 captioner support).
 
 ## Model layout (injected by the caller)
 

@@ -65,6 +65,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   4 ONNX＋極小 tokenizer の fixture テストで captioner の構築・実行経路を検証し
   （CI に実モデル golden ゲートは無し）、アプリ側のライブラリ責務分 caption
   テストを移行した。
+- Florence-2 captioner hardening: captioner construction now prepares ONNX
+  Runtime before importing it (CPU restore of a swapped core unless a
+  DirectML/CUDA preparation already happened) and accepts `base_dir`;
+  `build_captioner` validates consumed manifest settings with `ValueError`
+  (`unsupported` result), resolves ONNX roles only from `.onnx` basenames with
+  default-name preference and explicit ambiguity errors, prefers root-level
+  `tokenizer.json`, reports missing dependency names and the
+  `tagger_engine[captioner]` extra in `ImportError`, keeps `entry` and
+  `model_dir` for failures after the entry is resolved, and parses the tokenizer
+  before loading the four ONNX sessions. `Florence2Captioner`'s constructor and
+  `CaptionerConfig` fields are part of the documented and tested Layer A
+  surface. README (English and Japanese), package metadata and the bundled
+  README extras list are aligned, and the Japanese captioner example now loads
+  an image and derives the prompt like the English one. Concurrent `generate`
+  calls on one captioner instance are documented as not guaranteed.
+- Florence-2 captioner の強化: captioner 構築時に ONNX Runtime を import する前
+  へ準備を行うようにし（DirectML/CUDA 向けの準備が無ければ CPU コアへ復元）、
+  `base_dir` を受け取るようにした。`build_captioner` は消費する manifest 設定を
+  `ValueError`（結果は `unsupported`）で検証し、ONNX 役割は `.onnx` basename の
+  みから既定名優先・曖昧さ明示エラーで解決し、tokenizer は直下の
+  `tokenizer.json` を優先する。依存不足の `ImportError` には不足依存名と
+  `tagger_engine[captioner]` extra を含め、エントリ確定後の失敗では `entry` と
+  `model_dir` を保持し、tokenizer を 4 つの ONNX セッションより先に解析する。
+  `Florence2Captioner` コンストラクタと `CaptionerConfig` フィールドは層A の
+  文書化・テスト対象に含めた。README（英日）・パッケージメタデータ・同梱
+  README の extras 列挙を合わせ、日本語の captioner 例も英語例と同じく画像を
+  読み込んで prompt を求める形にした。同一 captioner インスタンスの並行
+  `generate` 呼び出しが保証外であることを明記した。
 - README に英日併記の captioner 節と provider 対応表の行（CPU 対応、CUDA 実測
   参考: 約 1.6 倍遅い / VRAM 約 1.7 GB 増 / caption 内容が CPU と異なる /
   Memcpy 警告多数、DirectML 未検証）を追加し、Usage 例の captioner 表記不整合を

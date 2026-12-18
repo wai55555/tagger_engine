@@ -174,6 +174,8 @@ NON_API_TOKENS = {
         # captioner の語彙・引数名・フィールド名（API 名ではない）。
         "ValueError", "CPUExecutionProvider", "bilinear", "captioner",
         "device", "model_dir", "text", "tokenizers",
+        "base_dir", "get_string", "intra_op_num_threads", "model_files",
+        "models_root", "resource_root", "tasks", "tokenizer_path",
     }),
     "layer_b": frozenset({"base_dir", "models_root"}),
     "not_guaranteed": frozenset({"__all__"}),
@@ -354,6 +356,8 @@ REQUIRED_LAYER_A_TOKENS = frozenset({
     "infer_prepared_with_scores",
     "build_captioner", "CaptionerBuildResult", "CaptionerConfig",
     "build_captioner_config", "Florence2Captioner", "generate", "config",
+    "base_dir", "get_string", "intra_op_num_threads", "model_files",
+    "models_root", "resource_root", "tasks", "tokenizer_path",
 })
 
 
@@ -657,6 +661,7 @@ def test_entry_point_signatures_are_frozen():
         ("onnx_threads", 0),
         ("resource_root", None),
         ("get_string", None),
+        ("base_dir", None),
     ]
     assert [(n, p.kind) for n, p in caption_build.parameters.items()] == [
         ("model_id", pos_or_kw),
@@ -664,6 +669,7 @@ def test_entry_point_signatures_are_frozen():
         ("onnx_threads", keyword_only),
         ("resource_root", keyword_only),
         ("get_string", keyword_only),
+        ("base_dir", keyword_only),
     ]
     cap_config = inspect.signature(tagger_engine.build_captioner_config)
     assert [(n, p.kind, p.default) for n, p in cap_config.parameters.items()] == [
@@ -680,3 +686,41 @@ def test_entry_point_signatures_are_frozen():
 
     hints = typing.get_type_hints(provider_module.resolve_providers)
     assert "tuple[str, dict" in str(hints["return"])
+
+
+def test_captioner_constructor_and_config_fields_are_frozen():
+    """層A で宣言した Florence2Captioner コンストラクタと CaptionerConfig のフィールドを固定する。"""
+    required = inspect.Parameter.empty
+    pos_or_kw = inspect.Parameter.POSITIONAL_OR_KEYWORD
+    keyword_only = inspect.Parameter.KEYWORD_ONLY
+    init = inspect.signature(tagger_engine.Florence2Captioner.__init__)
+    assert [(n, p.kind, p.default) for n, p in init.parameters.items()] == [
+        ("self", pos_or_kw, required),
+        ("config", pos_or_kw, required),
+        ("get_string", pos_or_kw, None),
+        ("intra_op_num_threads", pos_or_kw, 0),
+        ("model_files", keyword_only, None),
+        ("tokenizer_path", keyword_only, None),
+        ("base_dir", keyword_only, None),
+    ]
+    fields = dataclasses.fields(tagger_engine.CaptionerConfig)
+    missing = dataclasses.MISSING
+    assert [(f.name, f.default) for f in fields] == [
+        ("model_dir", missing),
+        ("image_size", 768),
+        ("normalize_mean", (0.485, 0.456, 0.406)),
+        ("normalize_std", (0.229, 0.224, 0.225)),
+        ("image_seq_length", 577),
+        ("bos_token_id", 0),
+        ("eos_token_id", 2),
+        ("pad_token_id", 1),
+        ("decoder_start_token_id", 2),
+        ("max_new_tokens", 200),
+        ("decoder_layers", 6),
+        ("decoder_attention_heads", 12),
+        ("decoder_head_dim", 64),
+        ("tasks", missing),
+        ("default_task", "MORE_DETAILED_CAPTION"),
+        ("resampling", "bilinear"),
+    ]
+    assert fields[13].default_factory is dict

@@ -42,7 +42,9 @@ Qt 非依存。公開面は README の「Public API contract」節で宣言し�
 層B（配布統合API。保証するが、変更はマイナー版で可・CHANGELOG 必須）:
 - ``prepare_runtime`` / ``prepare_failure_reason``: ORT を import する前に呼ぶ
   差し替えブートストラップ（DirectML コア含む）。``make_session`` /
-  ``build_tagger`` は未ロード時に内部でこれを呼ぶため通常は意識しなくてよい
+  ``build_tagger`` / ``build_captioner`` は未ロード時に内部でこれを呼ぶため
+  通常は意識しなくてよい（captioner とタガーを同一プロセスで使う場合の
+  DirectML の順序条件は README 参照）
 - ``preload_gpu_dlls`` / ``set_default_base_dir``（基準ディレクトリはパス注入。
   ``set_default_base_dir`` が取るのはパスではなく「基準ディレクトリを返す
   引数なし callable」。未注入時の既定はパッケージ親ディレクトリで、
