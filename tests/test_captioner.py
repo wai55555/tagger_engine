@@ -2613,3 +2613,199 @@ def test_package_import_does_not_load_captioner_dependencies(tmp_path):
     )
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.strip().endswith("False False")
+
+
+def test_captioner_config_tasks_are_frozen_and_hashable(tmp_path):
+    import dataclasses
+
+    cfg = CaptionerConfig(model_dir=tmp_path, tasks={"CAPTION": "describe"})
+    assert isinstance(cfg.tasks, dict)
+    assert cfg.tasks == {"CAPTION": "describe"}
+    assert json.dumps(cfg.tasks) == '{"CAPTION": "describe"}'
+    assert dataclasses.asdict(cfg)["tasks"] == {"CAPTION": "describe"}
+    same = CaptionerConfig(model_dir=tmp_path, tasks={"CAPTION": "describe"})
+    assert hash(cfg) == hash(same)
+    mutations = (
+        lambda: cfg.tasks.__setitem__("CAPTION", "other"),
+        lambda: cfg.tasks.update({"A": "B"}),
+        lambda: cfg.tasks.pop("CAPTION"),
+        lambda: cfg.tasks.clear(),
+    )
+    for mutate in mutations:
+        with pytest.raises(TypeError):
+            mutate()
+    assert cfg.tasks == {"CAPTION": "describe"}
+
+
+def test_captioner_static_contract_rejects_negative_dims_at_unconstrained_positions(tmp_path):
+    input_cases = [
+        ("embed_tokens", "input_ids", [1, -1],
+         "input_ids dim 1 is -1 (expected non-negative)"),
+        ("encoder_model", "inputs_embeds", [1, -1, 768],
+         "inputs_embeds dim 1 is -1 (expected non-negative)"),
+        ("encoder_model", "attention_mask", [1, -1],
+         "attention_mask dim 1 is -1 (expected non-negative)"),
+    ]
+    for role, name, shape, snippet in input_cases:
+        captioner = _static_captioner(tmp_path)
+        _mutate_static_arg(captioner, role, name, shape=shape)
+        with pytest.raises(ValueError) as excinfo:
+            captioner._validate_session_inputs()
+        assert snippet in str(excinfo.value), (role, name, str(excinfo.value))
+    decoder_cases = [
+        ("decoder_model_merged", "inputs_embeds", [1, -1, 768],
+         "inputs_embeds dim 1 is -1 (expected non-negative)"),
+        ("decoder_model_merged", "present.0.decoder.key", [1, 12, -1, 64],
+         "present.0.decoder.key dim 2 is -1 (expected non-negative)"),
+    ]
+    for role, name, shape, snippet in decoder_cases:
+        captioner = _static_captioner(tmp_path)
+        _mutate_static_arg(captioner, role, name, shape=shape)
+        with pytest.raises(ValueError) as excinfo:
+            captioner._validate_decoder_contract()
+        assert snippet in str(excinfo.value), (role, name, str(excinfo.value))
+
+
+def test_captioner_generate_rejects_out_of_range_decoder_token_and_bad_logits_shape(tmp_path):
+    root = tmp_path / "models"
+    _write_captioner_fixture(root, "fixture-greedy-guard", layers=1)
+
+    class _FixedDecoder:
+        def __init__(self, logits):
+            self.logits = logits
+
+        def run(self, names, feed):
+            return [self.logits]
+
+    class _GuardedEmbed:
+        def __init__(self, inner, vocab_size):
+            self.inner = inner
+            self.vocab_size = vocab_size
+
+        def run(self, names, feed):
+            token = int(np.asarray(feed["input_ids"])[0][0])
+            if token < 0 or token >= self.vocab_size:
+                raise AssertionError(f"out-of-range token fed to embed_tokens: {token}")
+            return self.inner.run(names, feed)
+
+    out_of_range = build_captioner("fixture-greedy-guard", root)
+    assert out_of_range.kind == "ok", out_of_range.reason
+    captioner = out_of_range.captioner
+    assert captioner is not None
+    logits = np.zeros((1, 1, 10), dtype=np.float32)
+    logits[0, 0, 8] = 10.0
+    captioner.decoder_model_merged = _FixedDecoder(logits)
+    captioner.embed_tokens = _GuardedEmbed(captioner.embed_tokens, 6)
+    with pytest.raises(ImportError, match="out-of-range token id 8"):
+        captioner.generate(Image.new("RGB", (8, 8)), "describe")
+
+    bad_shape = build_captioner("fixture-greedy-guard", root)
+    assert bad_shape.kind == "ok", bad_shape.reason
+    captioner2 = bad_shape.captioner
+    assert captioner2 is not None
+    captioner2.decoder_model_merged = _FixedDecoder(
+        np.zeros((1, 0, 6), dtype=np.float32))
+    with pytest.raises(ImportError, match="invalid shape"):
+        captioner2.generate(Image.new("RGB", (8, 8)), "describe")
+
+
+def test_captioner_diagnostics_bound_dynamic_exception_type_and_logs(tmp_path, monkeypatch):
+    from tagger_engine import captioner as captioner_module
+
+    root = tmp_path / "models"
+    _write_captioner_fixture(root, "fixture-dyn-exc", layers=1)
+    long_error = type("E" * 5000, (RuntimeError,), {})
+
+    class _LongNameTokenizer:
+        from_file = staticmethod(
+            lambda _path: (_ for _ in ()).throw(
+                long_error("detail\n" + "z" * 5000)))
+
+    monkeypatch.setattr(captioner_module, "_load_tokenizer_class", lambda: _LongNameTokenizer)
+    res = build_captioner("fixture-dyn-exc", root)
+    assert res.kind == "error"
+    reason = res.reason or ""
+    assert "\n" not in reason and "\r" not in reason
+    assert len(reason) < 800
+    assert "..." in reason
+
+    class _BadStrError(RuntimeError):
+        def __str__(self):
+            raise RuntimeError("__str__ failed")
+
+    class _BadStrTokenizer:
+        from_file = staticmethod(
+            lambda _path: (_ for _ in ()).throw(_BadStrError()))
+
+    monkeypatch.setattr(captioner_module, "_load_tokenizer_class", lambda: _BadStrTokenizer)
+    res = build_captioner("fixture-dyn-exc", root)
+    assert res.kind == "error"
+    assert "_BadStrError" in (res.reason or "")
+    assert "<unprintable>" in (res.reason or "")
+
+    messages: list[str] = []
+    monkeypatch.setattr(
+        captioner_module, "log_dbg",
+        lambda message, *args, **kwargs: messages.append(str(message)))
+    model_dir = tmp_path / "preproc"
+    model_dir.mkdir()
+    (model_dir / "preprocessor_config.json").write_text(
+        json.dumps({"resample": "r" * 2000 + "\n" + "s" * 2000}), encoding="utf-8")
+    assert captioner_module._read_preprocessor_resampling(model_dir) == "bilinear"
+    assert messages
+    assert all(len(message) < 400 for message in messages)
+    assert all("\n" not in message and "\r" not in message for message in messages)
+
+
+def test_build_captioner_rejects_invalid_roots_without_raising(tmp_path):
+    res = build_captioner("anything", None)
+    assert res.kind == "error"
+    assert res.entry is None and res.model_dir is None
+    assert len(res.reason or "") < 500
+    res = build_captioner("anything", tmp_path, resource_root=object())
+    assert res.kind == "error"
+    assert res.entry is None and res.model_dir is None
+    assert len(res.reason or "") < 500
+
+
+def test_build_captioner_manifest_non_regular_file_is_error_not_missing(tmp_path):
+    root = tmp_path / "models"
+    fixture_dir = _write_captioner_fixture(root, "fixture-nonregular", layers=1)
+    target = fixture_dir / "onnx" / "vision_encoder_quantized.onnx"
+    target.unlink()
+    target.mkdir()
+    res = build_captioner("fixture-nonregular", root)
+    assert res.kind == "error"
+    assert res.entry is not None and res.model_dir == fixture_dir
+    assert "must be a regular file" in (res.reason or "")
+    target.rmdir()
+    res = build_captioner("fixture-nonregular", root)
+    assert res.kind == "missing"
+
+
+def test_captioner_direct_argument_types_and_tokenizer_duplicate(tmp_path):
+    root = tmp_path / "models"
+    fixture_dir = _write_captioner_fixture(root, "fixture-direct-args", layers=1)
+    manifest = json.loads((fixture_dir / "model_config.json").read_text(encoding="utf-8"))
+    cfg = build_captioner_config(fixture_dir, manifest)
+    decoder_path = fixture_dir / "onnx" / "decoder_model_merged_quantized.onnx"
+    with pytest.raises(ValueError, match="same file"):
+        Florence2Captioner(cfg, tokenizer_path=decoder_path)
+    hardlink = fixture_dir / "tokenizer_hardlink.json"
+    os.link(decoder_path, hardlink)
+    try:
+        with pytest.raises(ValueError, match="same file"):
+            Florence2Captioner(cfg, tokenizer_path=hardlink)
+    finally:
+        hardlink.unlink()
+    with pytest.raises(ValueError, match="get_string must be callable"):
+        Florence2Captioner(cfg, get_string=cast(Any, "not-callable"))
+    with pytest.raises(ValueError, match="base_dir must be a path"):
+        Florence2Captioner(cfg, base_dir=cast(Any, object()))
+    with pytest.raises(ValueError, match="must be a mapping"):
+        Florence2Captioner(cfg, model_files=cast(Any, ["vision_encoder"]))
+    with pytest.raises(ValueError, match=r"model_files\[vision_encoder\] must be a path"):
+        Florence2Captioner(
+            cfg, model_files=cast(Any, {"vision_encoder": 123}))
+    with pytest.raises(ValueError, match="tokenizer_path must be a path"):
+        Florence2Captioner(cfg, tokenizer_path=cast(Any, 123))

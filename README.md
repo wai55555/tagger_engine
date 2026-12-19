@@ -270,7 +270,8 @@ if not cancelled:
   `decoder_start_token_id` must be non-negative signed 64-bit integers (the
   parsed tokenizer's vocabulary range is checked at construction); `tasks`,
   when present, must be an object mapping task names to non-empty prompt
-  strings (`null` is rejected; omit it or use `{}` for no tasks); `default_task`
+  strings (`null` is rejected; omit it or use `{}` for no tasks) and is exposed
+  as a read-only mapping, with `CaptionerConfig` hashable; `default_task`
   must be a string. The unused fields
   `image_seq_length`, `bos_token_id` and `pad_token_id` are not validated. The
   `preprocessor_config.json` is opened with `O_NONBLOCK`, checked as a regular
@@ -282,10 +283,12 @@ if not cancelled:
   back to `bilinear`. The resampling name table is imported from the engine
   core's single definition. Role file duplicates are detected both by resolved
   path and by `(st_dev, st_ino)` for existing regular files (hardlinks are
-  rejected). All build/validation diagnostics are bounded and single-line:
-  displayed names are truncated to 100 characters, paths to 200, exception
-  details to 500, control characters are escaped, and list diagnostics show at
-  most five items plus a count; this covers unknown `model_id`/model type,
+  rejected), and a tokenizer path that resolves to or shares an inode with a
+  role file is rejected in the same way. All build/validation diagnostics are
+  bounded and single-line: displayed names are truncated to 100 characters,
+  paths to 200, exception type names to 100 and exception details to 500,
+  control characters are escaped, and list diagnostics show at most five items
+  plus a count; this covers unknown `model_id`/model type,
   missing paths, unsafe/ambiguous names, invalid KV names, unknown manifest or
   `model_files` keys, and tokenizer/ONNX Runtime exception text. The remaining
   tokenizer files (`vocab.json`, `merges.txt`, `tokenizer_config.json`, …) are
@@ -306,6 +309,10 @@ if not cancelled:
   path, and omitted values use the fixed layout under `config.model_dir`.
   Directly supplied model files and the tokenizer path must not be FIFOs or
   device files; existing non-regular files are rejected with `ValueError`.
+  `model_files` must be a mapping whose keys are the four role names and whose
+  values are paths, `tokenizer_path` and `base_dir` must be paths, and
+  `get_string` must be callable when provided; these argument errors raise
+  `ValueError`.
   Direct `intra_op_num_threads` is normalized and clamped like
   `build_captioner`'s `onnx_threads` rather than passed raw to ONNX Runtime.
   `CaptionerConfig` validates the same consumed fields at construction
@@ -340,8 +347,9 @@ if not cancelled:
   bool `use_cache_branch`, KV batch/heads/head_dim and empty past length when
   static, `logits` last dimension equal to the parsed tokenizer vocabulary
   size when static, and float `logits`/`present.*`); static negative dimensions
-  and empty shape lists (rank 0) mismatch the expected rank, while symbolic /
-  `None` / dynamic dimensions and unknown types are skipped. Because ONNX
+  (including at otherwise unconstrained positions) and empty shape lists
+  (rank 0) mismatch the expected rank, while symbolic / `None` / dynamic
+  dimensions and unknown types are skipped. Because ONNX
   Runtime's Python API does not expose whether an extra graph input is optional,
   other extra input names (including non-KV decoder inputs) are not rejected.
   Any mismatch raises `ValueError` (which `build_captioner` reports as
@@ -349,9 +357,10 @@ if not cancelled:
   a non-string or blank task prompt before image preprocessing, rejects a
   prompt that encodes to zero tokens before running the vision encoder,
   validates the tokenizer's encode result (`.ids` must be a list/tuple of
-  integer ids in `[0, vocab_size)`), validates generated ids and the decode
-  result (must be `str`), and normalizes broken tokenizer encode/decode results
-  or exceptions into `ImportError`. ONNX Runtime import errors of any exception
+  integer ids in `[0, vocab_size)`), validates generated ids before they are fed
+  back into decoding and validates the decode result (must be `str`), and
+  normalizes broken tokenizer encode/decode results, invalid logits shapes or
+  exceptions into `ImportError`. ONNX Runtime import errors of any exception
   type are normalized into the missing-dependency `ImportError`.
   `CaptionerConfig`'s field names and defaults are part of the guaranteed
   Layer A surface (listed under Public API contract).
@@ -498,8 +507,8 @@ if not cancelled:
   （subnormal std や商がオーバーフローする組は拒否）、`eos_token_id` /
   `decoder_start_token_id` は非負の符号付き 64-bit 整数（語彙範囲は構築時に
   解析済み tokenizer のサイズと照合）、`tasks` はある場合に文字列から空でない
-  文字列への dict（`null` は拒否、無指定か `{}` が空）、`default_task` は
-  文字列。未使用の `image_seq_length` / `bos_token_id` / `pad_token_id` は
+  文字列への dict（`null` は拒否、無指定か `{}` が空）で、読み取り専用として
+  公開し `CaptionerConfig` はハッシュ可能、`default_task` は文字列。未使用の `image_seq_length` / `bos_token_id` / `pad_token_id` は
   検証しません。`preprocessor_config.json` は `O_NONBLOCK` で開いて `fstat` で
   開いた実体が通常ファイルであることを確認し（stat→open の差し替え競合を閉じる）、
   実読込上限 64 KiB（最大 64 KiB + 1 バイトだけ読み、FIFO・デバイス symlink・
@@ -507,8 +516,10 @@ if not cancelled:
   解析不能（深いネストの `RecursionError` や桁数超過の `ValueError` を含む）も
   `bilinear` にフォールバックします。resampling の許容名は core の単一表を
   import します。役割ファイル重複は解決パスと既存通常ファイルの
-  `(st_dev, st_ino)` の両方で検出し（hardlink も拒否）、全構築・検証診断は
-  単一行かつ有界（表示名 100 文字、パス 200 文字、例外詳細 500 文字に切り詰め、
+  `(st_dev, st_ino)` の両方で検出し（hardlink も拒否）、役割ファイルと同じ解決パス
+  または inode を指す tokenizer パスも同様に拒否します。全構築・検証診断は
+  単一行かつ有界（表示名 100 文字、パス 200 文字、例外型名 100 文字、例外詳細
+  500 文字に切り詰め、
   制御文字を escape、一覧は先頭 5 件＋残件数。unknown `model_id`/model type、
   欠落パス、安全でない/曖昧な名前、不正 KV 名、manifest/`model_files` 未知キー、
   tokenizer/ONNX Runtime 例外文を含む）です。
@@ -525,7 +536,9 @@ if not cancelled:
   `model_files` は役割ごとの ONNX パス、`tokenizer_path` は tokenizer パスの上書きで、
   省略時は `config.model_dir` 配下の固定配置）。直接渡すモデルファイルと
   tokenizer パスは FIFO・デバイスファイルを拒否し（既存の非通常ファイルは
-  `ValueError`）、直接指定の `intra_op_num_threads` も `build_captioner` の
+  `ValueError`）、`model_files` は 4 役割名をキーとするマッピングで値はパス必須、
+  `tokenizer_path` と `base_dir` はパス必須、`get_string` は指定時に callable 必須
+  （不正は `ValueError`）、直接指定の `intra_op_num_threads` も `build_captioner` の
   `onnx_threads` と同様に正規化・クランプします。`CaptionerConfig` は構築時に
   同じ消費フィールドを検証し（`max_new_tokens <= 0`、`image_size <= 0`、dict でない
   `tasks`、空の task prompt、未知の `resampling` 名、範囲外の token id 等は
@@ -552,16 +565,17 @@ if not cancelled:
   最終次元は `decoder_attention_heads * decoder_head_dim`、bool の
   `use_cache_branch`、静的なら KV の batch/heads/head_dim と past 長 0、静的なら
   `logits` 最終次元は解析済み tokenizer の語彙サイズ、float の
-  `logits`/`present.*`）。静的な負次元と空 shape リスト（rank 0）は期待 rank・
-  次元不一致として拒否し、symbolic/`None`/動的次元と未知の型は照合しません。
+  `logits`/`present.*`）。静的な負次元（制約の無い位置も含む）と空 shape リスト
+  （rank 0）は期待 rank・次元不一致として拒否し、symbolic/`None`/動的次元と
+  未知の型は照合しません。
   ONNX Runtime の Python API は余剰グラフ入力が任意入力かを区別できないため、
   その他の余剰入力名（decoder の非 KV 入力を含む）は拒否しません。不一致は
   `ValueError`（`build_captioner` では `kind="error"`、診断は短い一覧に上限）です。
   `generate` は非文字列・空・空白のみの task prompt を画像前処理前に拒否し、
   トークン 0 件に符号化される prompt も vision encoder 実行前に拒否します。
   tokenizer の encode 戻り値（`.ids` が `[0, vocab_size)` の int の list/tuple）、
-  生成 id、decode 戻り値（`str` 必須）も検証し、破損・例外は `ImportError` に
-  正規化します。ONNX Runtime の import も任意例外を欠落依存の `ImportError` に
+  生成 id（デコードで再利用する前に検証）、logits の形状、decode 戻り値（`str` 必須）
+  も検証し、破損・例外は `ImportError` に正規化します。ONNX Runtime の import も任意例外を欠落依存の `ImportError` に
   正規化します。
   `CaptionerConfig` のフィールド名と既定値は層A の保証対象です
   （Public API contract を参照）。
@@ -679,21 +693,23 @@ may alter these names, their argument meanings/defaults, or their return values.
   constructor is `(config, get_string=None, intra_op_num_threads=0, *,
   model_files=None, tokenizer_path=None, base_dir=None)`; its `get_string`,
   `intra_op_num_threads`, and keyword-only `model_files`, `tokenizer_path` and
-  `base_dir` arguments are guaranteed (`model_files` maps a role to its ONNX
-  path and accepts only the four role keys, rejecting an unknown key or the
-  same resolved path/inode assigned to two roles with `ValueError`;
-  `tokenizer_path` overrides the tokenizer path; non-regular direct files are
-  rejected, direct `intra_op_num_threads` is normalized/clamped, and the config
-  argument must be a `CaptionerConfig` instance with a `pathlib.Path`
-  `model_dir`). `CaptionerConfig`'s
+  `base_dir` arguments are guaranteed (`model_files` must be a mapping from a
+  role to its ONNX path and accepts only the four role keys, rejecting an
+  unknown key, a non-path value, or the same resolved path/inode assigned to
+  two roles with `ValueError`; `tokenizer_path` overrides the tokenizer path
+  and is rejected when it resolves to or shares an inode with a role file;
+  non-regular direct files are rejected, direct `intra_op_num_threads` is
+  normalized/clamped, `get_string` must be callable when provided, `base_dir`
+  must be a path, and the config argument must be a `CaptionerConfig` instance
+  with a `pathlib.Path` `model_dir`). `CaptionerConfig`'s
   field names and defaults are fixed (model_dir, image_size, normalize_mean,
   normalize_std, image_seq_length, bos_token_id, eos_token_id, pad_token_id,
   decoder_start_token_id, max_new_tokens, decoder_layers,
   decoder_attention_heads, decoder_head_dim, tasks, default_task, resampling),
-  and direct construction validates the consumed fields with `ValueError` just
-  like the manifest path (including the six allowed resampling names,
-  non-empty task prompts, float32-safe normalize values and signed 64-bit
-  token ids).
+  with read-only `tasks` and a working hash, and direct construction validates
+  the consumed fields with `ValueError` just like the manifest path (including
+  the six allowed resampling names, non-empty task prompts, float32-safe
+  normalize values and signed 64-bit token ids).
   `build_captioner(model_id, models_root, *, onnx_threads=0, resource_root=None,
   get_string=None, base_dir=None)` builds a captioner on CPU only
   (`CPUExecutionProvider`; no `device` argument): `onnx_threads` caps the
@@ -742,7 +758,9 @@ may alter these names, their argument meanings/defaults, or their return values.
   `preprocessor_config.json` (regular file verified after a non-blocking open
   with `fstat`, real read cap 64 KiB; missing/non-regular/replaced/oversized/
   unparseable or unknown falls back to `bilinear`). Duplicate role files are
-  detected by resolved path and by `(st_dev, st_ino)` hardlink identity. Token
+  detected by resolved path and by `(st_dev, st_ino)` hardlink identity, and a
+  tokenizer path sharing a resolved path or inode with a role file is rejected.
+  Token
   ids are checked against the parsed tokenizer vocabulary at construction;
   `tokenizer.from_file` exceptions and invalid return objects are normalized to
   `ImportError`; `generate` validates encode `.ids` and decode string results
@@ -751,18 +769,21 @@ may alter these names, their argument meanings/defaults, or their return values.
   `inputs_embeds` plus `attention_mask`; extra inputs are not rejected) and
   comparable static integer dimensions/tensor types are checked including the
   hidden dimension (`decoder_attention_heads * decoder_head_dim`) and static
-  logits vocabulary size (empty shape lists/negative static dimensions fail
-  rank/dimension checks; symbolic/`None` dimensions and unknown types are
-  skipped); the decoder KV layer indices must be canonical decimal names
+  logits vocabulary size (empty shape lists and negative static dimensions,
+  including at unconstrained positions, fail rank/dimension checks;
+  symbolic/`None` dimensions and unknown types are skipped); the decoder KV layer indices must be canonical decimal names
   matching `decoder_layers` exactly in both directions (a mismatch is an
   error). A non-string/blank task prompt is rejected by `generate` before
   image preprocessing, and a prompt that encodes to zero tokens is rejected
   before the vision encoder runs. All diagnostics are bounded and single-line:
-  display names 100 characters, paths 200, exception details 500, control
-  characters escaped, list diagnostics at most five items plus a count. `Florence2Captioner`'s
+  display names 100 characters, paths 200, exception type names 100 and
+  exception details 500, control characters escaped, list diagnostics at most
+  five items plus a count. `Florence2Captioner`'s
   `generate(image, task_prompt, stop_checker=None)` is the single-image entry
   returning `(text, cancelled)` and polling `stop_checker` once per decoded
-  token; `cancelled=True` means `text` is a truncated fragment. Image loops,
+  token; generated ids are checked before reuse and invalid logits shapes are
+  rejected as `ImportError`; `cancelled=True` means `text` is a truncated
+  fragment. Image loops,
   file writes and stop UI remain in the caller; concurrent calls on one
   captioner instance are not guaranteed. The `tokenizers` dependency is only in
   the optional `captioner` extra (not the base install), and importing the

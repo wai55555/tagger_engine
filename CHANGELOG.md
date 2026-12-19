@@ -6,6 +6,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Florence-2 captioner edge hardening: `CaptionerConfig` exposes `tasks` as a
+  read-only mapping and is hashable; diagnostics bound dynamic exception type
+  names, broken exception stringification and preprocessor log messages and
+  open the preprocessor config in binary mode; static negative dimensions are
+  rejected even at otherwise unconstrained positions; generated token ids are
+  validated before reuse and invalid logits shapes are reported as
+  `ImportError`; invalid roots return a bounded error result instead of
+  raising; manifest entries that exist but are not regular files are reported
+  as `error`; direct constructor argument types are validated and a tokenizer
+  path sharing a role file path or inode is rejected.
+- Florence-2 captioner の境界強化: `CaptionerConfig` の `tasks` を読み取り専用
+  として公開しハッシュ可能にした。診断は動的な例外型名・壊れた例外文字列化・
+  preprocessor ログも有界化し、preprocessor 設定をバイナリモードで開く。
+  静的な負次元は制約の無い位置でも拒否し、生成トークン ID は再利用前に検証して
+  不正な logits 形状は `ImportError` で報告する。不正なルートは例外を投げず
+  有界な error 結果で返し、manifest 上で存在する非通常ファイルは `error` と
+  して報告する。直接構築の引数型を検証し、役割ファイルとパスまたは inode を
+  共有する tokenizer パスを拒否する。
+
 ## [0.4.0] - 2026-12-19
 
 ### Added
