@@ -1491,9 +1491,11 @@ Fixed definitions:
   before it, never including inference or writes), and they are never added to
   the total. The **measurement interval** is from the first item submission to
   the last result being fixed (streaming closes after the last delivered item is
-  consumed by the caller; consumer processing time between yields is included in
-  the interval as `other`, symmetrically for the last item as well);
-  its wall clock (`measurement.wall_s`) is the denominator. Session creation,
+  consumed by the caller, or in the generator's close/break/islice cleanup when
+  all items have already been delivered; consumer processing time between
+  yields is included in the interval as `other`, symmetrically for the last item
+  as well); its wall clock (`measurement.wall_s`) is the denominator. Session
+  creation,
   warm-up and startup are recorded separately (`session_create_s`,
   `warmup_s`, `startup_s`) and stay outside the interval. Delivery,
   finalisation, logging and progress callbacks are outside the `inference`
@@ -1513,9 +1515,14 @@ Fixed definitions:
   (including unmeasured runs and `no_submission`), so reused stats dicts never
   retain stale values from a previous run. A run with no submitted item has no
   interval and both `measurement` and the coordinator flag report
-  `no_submission`. Streaming stop and errorize sweeps close the interval as
-  unmeasured with `stream_stopped` / `stream_errorized` respectively (normal
-  completion remains judged). If `other` exceeds 5 % of the interval or the
+  `no_submission`. Streaming stop sweeps mark the interval `stream_stopped`
+  only when a cancelled item is actually produced: a stop after all remaining
+  results are already ready as success is a normal completion, and a stop or
+  error delivery before any submission reports `no_submission` rather than a
+  sweep reason. Errorize sweeps mark `stream_errorized`; normal completion
+  remains judged. The 5 % `other` boundary and
+  `other_ratio_check_applies` are evaluated from the same rounded `wall_s` that
+  is stored in the payload. If `other` exceeds 5 % of the interval or the
   interval states do not close to the interval wall (within
   `max(1 % of wall, 100 µs)` rounding allowance), the measurement is marked
   unmeasured with a reason and the stage thresholds are not judged
@@ -1527,7 +1534,11 @@ Fixed definitions:
   `infer_prepared_with_scores`) is recorded as unmeasured with reason
   `raw_scores_fallback_uninstrumented`. Even when a run is unmeasured, observed
   fields such as `head_blocked_s`, `budget_wait_s`, `coordinator_postprocess_s`
-  and `queue_depth_max` are retained.
+  and `queue_depth_max` are retained. Reusing a stats dict resets
+  `preprocess_wall_s` to the current run's value (0 without a submission) and
+  removes stale `pixel_budget*` keys when the current run has no budget;
+  `coordinator_postprocess_s` is the whole-run postprocess state total (the
+  interval value is `measurement.state_s.postprocess`).
 - **Stage judgement (double numerator)**: each interval measurement records
   both `exclusive_ratio` (each exclusive state's seconds / interval wall) and
   `second_indicator` = `(preprocess_total_s / workers) / interval wall`, where
@@ -1538,7 +1549,8 @@ Fixed definitions:
   `select_s`, plus `preprocess_worker_s`, `preprocess_total_s`, `inference_s`,
   `postprocess_s` and their `ratio_to_wall` map; the `_n` / `_avg_s` / `_max_s`
   timers remain in `stats` / `stats_per_iteration`, not inside
-  `stage_breakdown`. Threshold checks compare inference >= 70 %, preprocess +
+  `stage_breakdown` (the per-stage `_n` counts are stored in
+  `stage_breakdown.counts`). Threshold checks compare inference >= 70 %, preprocess +
   postprocess <= 15 % (second indicator + postprocess exclusive ratio), and
   preprocess alone <= 25 % / <= 20 % (S1 after) against the second indicator.
   Measurements also carry the condition and fixture fingerprints, environment
@@ -1553,14 +1565,25 @@ Fixed definitions:
   interval cannot fail validation from independent rounding. Result payloads
   are schema validated before execution on `run --resume` targets, on CLI
   `run` output, and on the `compare --current` input: missing/invalid keys
-  (including requested/applied conditions, `condition_clamped` and
-  `applied_condition_model`), non-finite numbers, inconsistent ratios or
+  (including requested/applied conditions, `condition_clamped`,
+  `applied_condition_model`, `run.contract.condition`, `interval_closed` and
+  `other_ratio_check_applies`), non-finite numbers, inconsistent ratios or
   stage/residual accounting, canonical representative definition/index,
-  top/representative measurement mismatch, iteration wall vs measurement wall,
+  top/representative measurement mismatch, `measurement.workers` differing
+  from `applied_condition.workers`, iteration wall vs measurement wall,
   threshold mismatches, missing contract fingerprints, or an interval state
   sum differing from `wall_s` by more than `max(1 %, 100 µs)` exit non-zero
   (direct Python `compare()` / `resume_check()` keep their primitive contract
-  checks). Sweep conditions are
+  checks). `condition_model` must match the requested batch/workers and
+  `run.contract.condition` is mandatory. Stage identities are checked with
+  rounding-derived tolerances: inference/postprocess equality and state-vs-stage
+  use rounding tolerance, while `preprocess_worker_s` vs
+  `resize_s + normalize_s` allows the measured per-item timing-boundary
+  overhead (0.1 ms per resize count plus 0.05 ms rounding/timing allowance) and is still checked when a
+  run is unmeasured (except the explicitly uninstrumented raw_scores fallback).
+  Iteration `wall_s` is the measurement-interval wall (used for representative
+  selection and throughput), while the whole collect call wall is recorded as
+  `raw_wall_s` and validated to be at least the interval wall. Sweep conditions are
   clamped to the fixture: `batch <= image count` and
   `workers <= floor(image count / batch)`; requested and applied batch/workers
   are both recorded (`condition_clamped`), and `plan` deduplicates collapsed
