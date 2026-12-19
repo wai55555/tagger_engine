@@ -34,7 +34,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-S0_SCHEMA_VERSION = 3
+S0_SCHEMA_VERSION = 4
 
 # --- コーディネータの排他的状態 ---------------------------------------------
 # 時間はこの 8 状態のどれか 1 つに必ず属する（後処理も独立した排他状態）。
@@ -95,6 +95,22 @@ RESIDUAL_TOLERANCE_S = ROUNDING_ALLOWANCE_S
 MIN_TOTAL_FOR_RATIO = 0.05
 # 第二指標の異常値（負値・巨大値）を弾く上限。
 MAX_SECOND_INDICATOR = 10.0
+# 実効 workers の上限（core の _AUTO_WORKER_MAX と同じ）。非対応モデルは 1 固定。
+MAX_EFFECTIVE_WORKERS = 16
+# 未計測理由として生成側が記録しうる値（任意文字列を拒否する）。
+MEASUREMENT_UNMEASURED_REASONS = frozenset({
+    "no_submission",
+    "interval_incomplete",
+    "residual",
+    "other_ratio",
+    "reclassify_overflow",
+    "teardown_before_last_result",
+    "stream_stopped",
+    "stream_errorized",
+    "raw_scores_fallback_uninstrumented",
+    "missing_stage_stats",
+    "unbalanced_pop",
+})
 
 
 def interval_sum_tolerance_s(wall_s: float) -> float:
@@ -362,7 +378,8 @@ class CoordinatorClock:
         full_mismatch = abs(total - measured)
         rounded_total = round(total, 6)
         full_other_ratio = (
-            (round(self.totals["other"], 6) + round(residual, 6)) / rounded_total
+            round((round(self.totals["other"], 6) + round(residual, 6))
+                  / rounded_total, 6)
             if rounded_total > 0 else 0.0)
         full_reason = self.unmeasured_reason
         if full_reason is None:
@@ -392,8 +409,9 @@ class CoordinatorClock:
             measure_mismatch = abs(measure_wall - measure_sum)
             rounded_measure_wall = round(measure_wall, 6)
             measure_other_ratio = (
-                (round(measure_state["other"], 6) + round(measure_residual, 6))
-                / rounded_measure_wall if rounded_measure_wall > 0 else 0.0)
+                round((round(measure_state["other"], 6) + round(measure_residual, 6))
+                      / rounded_measure_wall, 6)
+                if rounded_measure_wall > 0 else 0.0)
             closed = self.measurement_ended_at is not None
             measurement_reason = None
             if not closed:
@@ -1749,6 +1767,17 @@ def _compare_check_value(left: Any, right: Any) -> bool:
     return left == right
 
 
+def _parse_condition_model(model: Any, label: str, problems: list[str]) -> tuple[str, int, int] | None:
+    if not isinstance(model, str) or not model:
+        problems.append(f"{label} must be a non-empty string")
+        return None
+    match = re.match(r"^(?P<provider>.+)-b(?P<batch>\d+)-w(?P<workers>\d+)$", model)
+    if match is None:
+        problems.append(f"{label} must be <provider>-b<batch>-w<workers>")
+        return None
+    return match.group("provider"), int(match.group("batch")), int(match.group("workers"))
+
+
 def _validate_condition_records(payload: dict[str, Any]) -> list[str]:
     problems: list[str] = []
     requested = payload.get("requested_condition")
@@ -1768,30 +1797,26 @@ def _validate_condition_records(payload: dict[str, Any]) -> list[str]:
     if not isinstance(clamped, bool):
         problems.append("condition_clamped must be a boolean")
         clamped = None
+    model_parsed = _parse_condition_model(
+        payload.get("condition_model"), "condition_model", problems)
+    applied_model_parsed = _parse_condition_model(
+        payload.get("applied_condition_model"), "applied_condition_model", problems)
+    if model_parsed is not None and blocks_ok:
+        assert isinstance(requested, dict)
+        _, model_batch, model_workers = model_parsed
+        if model_batch != requested["batch"] or model_workers != requested["workers"]:
+            problems.append("condition_model does not match requested_condition")
+    if applied_model_parsed is not None and blocks_ok:
+        assert isinstance(applied, dict)
+        _, applied_batch, applied_workers = applied_model_parsed
+        if applied_batch != applied["batch"] or applied_workers != applied["workers"]:
+            problems.append("applied_condition_model does not match applied_condition")
     if blocks_ok:
         assert isinstance(requested, dict) and isinstance(applied, dict)
         expected_clamped = (requested["batch"] != applied["batch"]
                             or requested["workers"] != applied["workers"])
         if clamped is not None and clamped != expected_clamped:
             problems.append("condition_clamped does not match requested/applied conditions")
-        model = payload.get("condition_model")
-        if not isinstance(model, str) or not model:
-            problems.append("condition_model must be a non-empty string")
-        else:
-            match = re.match(r"^(?P<provider>.+)-b(?P<batch>\d+)-w(?P<workers>\d+)$", model)
-            if match is None:
-                problems.append("condition_model must be <provider>-b<batch>-w<workers>")
-            else:
-                provider = match.group("provider")
-                model_batch = int(match.group("batch"))
-                model_workers = int(match.group("workers"))
-                if (model_batch != requested["batch"]
-                        or model_workers != requested["workers"]):
-                    problems.append("condition_model does not match requested_condition")
-                expected_applied_model = (
-                    f"{provider}-b{applied['batch']}-w{applied['workers']}")
-                if payload.get("applied_condition_model") != expected_applied_model:
-                    problems.append("applied_condition_model does not match applied_condition")
     contract = (payload.get("run") or {}).get("contract") if isinstance(payload.get("run"), dict) else None
     if isinstance(contract, dict):
         cond = contract.get("condition")
@@ -1803,6 +1828,10 @@ def _validate_condition_records(payload: dict[str, Any]) -> list[str]:
             app_b = cond.get("batch")
             app_w = cond.get("workers")
             cond_clamped = cond.get("clamped")
+            cond_provider = cond.get("provider")
+            if not isinstance(cond_provider, str) or not cond_provider:
+                problems.append("run.contract.condition.provider must be a non-empty string")
+                cond_provider = None
             for field_name, value in (("requested_batch", req_b),
                                       ("requested_workers", req_w),
                                       ("batch", app_b), ("workers", app_w)):
@@ -1819,6 +1848,15 @@ def _validate_condition_records(payload: dict[str, Any]) -> list[str]:
                     problems.append("run.contract.condition applied values differ")
                 if isinstance(cond_clamped, bool) and clamped is not None and cond_clamped != clamped:
                     problems.append("run.contract.condition.clamped differs")
+            if cond_provider is not None:
+                for parsed, label in ((model_parsed, "condition_model"),
+                                      (applied_model_parsed, "applied_condition_model")):
+                    if parsed is not None and parsed[0] != cond_provider:
+                        problems.append(
+                            f"{label} provider differs from run.contract.condition.provider")
+    if (model_parsed is not None and applied_model_parsed is not None
+            and model_parsed[0] != applied_model_parsed[0]):
+        problems.append("applied_condition_model provider differs from condition_model")
     return problems
 
 
@@ -1855,16 +1893,41 @@ def validate_result_payload(payload: Any) -> list[str]:
     if (isinstance(applied_workers, bool) or not isinstance(applied_workers, int)
             or applied_workers <= 0):
         applied_workers = None
+    fixture_meta = payload.get("fixture")
+    fixture_count: int | None = None
+    if isinstance(fixture_meta, dict):
+        fixture_count_raw = fixture_meta.get("count")
+        if (isinstance(fixture_count_raw, int) and not isinstance(fixture_count_raw, bool)
+                and fixture_count_raw >= 0):
+            fixture_count = fixture_count_raw
+    effective_block = payload.get("effective")
+    top_effective_workers: int | None = None
+    if not isinstance(effective_block, dict):
+        problems.append("effective must be an object")
+    else:
+        top_effective_raw = effective_block.get("workers")
+        if (isinstance(top_effective_raw, bool) or not isinstance(top_effective_raw, int)
+                or top_effective_raw <= 0):
+            problems.append("effective.workers must be a positive integer")
+        else:
+            top_effective_workers = top_effective_raw
+            if (applied_workers is not None
+                    and top_effective_workers > min(applied_workers, MAX_EFFECTIVE_WORKERS)):
+                problems.append(
+                    "effective.workers exceeds min(applied_condition.workers, "
+                    f"{MAX_EFFECTIVE_WORKERS})")
 
     measurement = payload.get("measurement")
-    problems.extend(_validate_measurement(measurement, prefix="measurement"))
+    problems.extend(_validate_measurement(
+        measurement, prefix="measurement", fixture_count=fixture_count))
     if isinstance(measurement, dict):
         if measurement.get("condition_fingerprint") != top_condition_fp:
             problems.append("measurement.condition_fingerprint differs from top-level")
         if measurement.get("fixture_fingerprint") != top_fixture_fp:
             problems.append("measurement.fixture_fingerprint differs from top-level")
-        if applied_workers is not None and measurement.get("workers") != applied_workers:
-            problems.append("measurement.workers does not match applied_condition.workers")
+        if (top_effective_workers is not None
+                and measurement.get("workers") != top_effective_workers):
+            problems.append("measurement.workers does not match effective.workers")
 
     run = payload.get("run")
     if not isinstance(run, dict):
@@ -1905,15 +1968,32 @@ def validate_result_payload(payload: Any) -> list[str]:
                 raw_wall_num = _number_value(iteration.get("raw_wall_s"))
                 if raw_wall_num is None or raw_wall_num < 0:
                     problems.append(f"{prefix}.raw_wall_s must be a finite non-negative number")
-                elif (wall_num is not None
-                      and raw_wall_num < wall_num - interval_sum_tolerance_s(raw_wall_num)):
+                elif wall_num is not None and raw_wall_num < wall_num - 1e-6:
                     problems.append(f"{prefix}.raw_wall_s is smaller than interval wall_s")
+                elif (wall_num is not None
+                      and raw_wall_num > wall_num + max(2.0, wall_num * 0.5) + 1e-6):
+                    problems.append(
+                        f"{prefix}.raw_wall_s exceeds interval wall_s + max(2s, 50%)")
+                iter_effective_raw = iteration.get("effective_workers")
+                iter_effective: int | None = None
+                if (isinstance(iter_effective_raw, bool)
+                        or not isinstance(iter_effective_raw, int)
+                        or iter_effective_raw <= 0):
+                    problems.append(f"{prefix}.effective_workers must be a positive integer")
+                else:
+                    iter_effective = iter_effective_raw
+                    if (applied_workers is not None
+                            and iter_effective > min(applied_workers, MAX_EFFECTIVE_WORKERS)):
+                        problems.append(
+                            f"{prefix}.effective_workers exceeds "
+                            f"min(applied_condition.workers, {MAX_EFFECTIVE_WORKERS})")
                 if "measurement" not in iteration:
                     problems.append(f"{prefix} missing measurement")
                     continue
                 iter_measurement = iteration.get("measurement")
                 problems.extend(_validate_measurement(
-                    iter_measurement, prefix=f"{prefix}.measurement"))
+                    iter_measurement, prefix=f"{prefix}.measurement",
+                    fixture_count=fixture_count))
                 if isinstance(iter_measurement, dict):
                     meas_wall = _number_value(iter_measurement.get("wall_s"))
                     if (wall_num is not None and meas_wall is not None
@@ -1923,10 +2003,10 @@ def validate_result_payload(payload: Any) -> list[str]:
                         problems.append(f"{prefix}.measurement.condition_fingerprint differs")
                     if iter_measurement.get("fixture_fingerprint") != top_fixture_fp:
                         problems.append(f"{prefix}.measurement.fixture_fingerprint differs")
-                    if (applied_workers is not None
-                            and iter_measurement.get("workers") != applied_workers):
+                    if (iter_effective is not None
+                            and iter_measurement.get("workers") != iter_effective):
                         problems.append(
-                            f"{prefix}.measurement.workers does not match applied_condition.workers")
+                            f"{prefix}.measurement.workers does not match effective_workers")
 
     representative = payload.get("representative")
     if not isinstance(representative, dict):
@@ -1962,17 +2042,31 @@ def validate_result_payload(payload: Any) -> list[str]:
         else:
             rep_measurement = representative.get("measurement")
             problems.extend(_validate_measurement(
-                rep_measurement, prefix="representative.measurement"))
+                rep_measurement, prefix="representative.measurement",
+                fixture_count=fixture_count))
             if isinstance(rep_measurement, dict):
                 if rep_measurement.get("condition_fingerprint") != top_condition_fp:
                     problems.append("representative.measurement.condition_fingerprint differs")
                 if rep_measurement.get("fixture_fingerprint") != top_fixture_fp:
                     problems.append("representative.measurement.fixture_fingerprint differs")
-                if (applied_workers is not None
-                        and rep_measurement.get("workers") != applied_workers):
+                rep_effective_raw = (
+                    rep_iteration.get("effective_workers")
+                    if isinstance(rep_iteration, dict) else None)
+                if (isinstance(rep_effective_raw, bool)
+                        or not isinstance(rep_effective_raw, int)
+                        or rep_effective_raw <= 0):
                     problems.append(
-                        "representative.measurement.workers does not match "
-                        "applied_condition.workers")
+                        "representative iteration effective_workers must be a positive integer")
+                else:
+                    if (top_effective_workers is not None
+                            and rep_effective_raw != top_effective_workers):
+                        problems.append(
+                            "effective.workers does not match representative "
+                            "iteration effective_workers")
+                    if rep_measurement.get("workers") != rep_effective_raw:
+                        problems.append(
+                            "representative.measurement.workers does not match "
+                            "effective_workers")
                 if (isinstance(rep_iteration, dict)
                         and isinstance(rep_iteration.get("measurement"), dict)
                         and rep_measurement != rep_iteration.get("measurement")):
@@ -1982,7 +2076,8 @@ def validate_result_payload(payload: Any) -> list[str]:
     return problems
 
 
-def _validate_measurement(measurement: Any, *, prefix: str) -> list[str]:
+def _validate_measurement(measurement: Any, *, prefix: str,
+                          fixture_count: int | None = None) -> list[str]:
     problems: list[str] = []
     if not isinstance(measurement, dict):
         return [f"{prefix} must be an object"]
@@ -2071,13 +2166,20 @@ def _validate_measurement(measurement: Any, *, prefix: str) -> list[str]:
         problems.append(f"{prefix}.unmeasured_reason must be a string or null")
     if unmeasured is False and reason is not None:
         problems.append(f"{prefix}.unmeasured_reason must be null when unmeasured is false")
+    elif unmeasured is True:
+        if not isinstance(reason, str) or not reason:
+            problems.append(
+                f"{prefix}.unmeasured_reason must be a non-empty string when unmeasured=true")
+        elif reason not in MEASUREMENT_UNMEASURED_REASONS:
+            problems.append(
+                f"{prefix}.unmeasured_reason {reason!r} is not an allowed reason")
     interval_closed = measurement.get("interval_closed")
     if not isinstance(interval_closed, bool):
         problems.append(f"{prefix}.interval_closed must be a boolean")
     elif interval_closed is False and unmeasured is False:
         problems.append(f"{prefix}.interval_closed=false requires unmeasured=true")
     flag = measurement.get("other_ratio_check_applies")
-    if flag is not None and not isinstance(flag, bool):
+    if not isinstance(flag, bool):
         problems.append(f"{prefix}.other_ratio_check_applies must be a boolean")
     if wall_value is not None:
         expected_applies = wall_value >= MIN_TOTAL_FOR_RATIO
@@ -2086,7 +2188,7 @@ def _validate_measurement(measurement: Any, *, prefix: str) -> list[str]:
                 f"{prefix}.other_ratio_check_applies does not match wall_s boundary")
         other_rule_applies = expected_applies
     else:
-        other_rule_applies = True
+        other_rule_applies = flag if isinstance(flag, bool) else True
     if (other_rule_applies and other_value is not None and other_value > OTHER_MAX_RATIO
             and unmeasured is False):
         problems.append(
@@ -2106,8 +2208,8 @@ def _validate_measurement(measurement: Any, *, prefix: str) -> list[str]:
                 problems.append(f"{prefix}.second_indicator out of range")
     workers = measurement.get("workers")
     workers_value: int | None = None
-    if isinstance(workers, bool) or not isinstance(workers, int) or workers < 0:
-        problems.append(f"{prefix}.workers must be a non-negative integer")
+    if isinstance(workers, bool) or not isinstance(workers, int) or workers <= 0:
+        problems.append(f"{prefix}.workers must be a positive integer")
     else:
         workers_value = workers
     pre_total = measurement.get("preprocess_total_s")
@@ -2162,14 +2264,38 @@ def _validate_measurement(measurement: Any, *, prefix: str) -> list[str]:
                     and select_value is not None and inference_stage is not None
                     and postprocess_stage is not None)
             counts_raw = stage.get("counts")
-            counts: dict[str, Any] = counts_raw if isinstance(counts_raw, dict) else {}
-            if counts_raw is not None and not isinstance(counts_raw, dict):
-                problems.append(f"{prefix}.stage_breakdown.counts must be an object")
-            for count_key, count_val in counts.items():
-                if (isinstance(count_val, bool) or not isinstance(count_val, int)
-                        or count_val < 0):
+            counts: dict[str, Any] = {}
+            if not isinstance(counts_raw, dict):
+                problems.append(f"{prefix}.stage_breakdown.counts is required")
+            else:
+                counts = counts_raw
+                required_count_keys = [f"{name}_n" for name in STAGE_NAMES]
+                if set(counts.keys()) != set(required_count_keys):
                     problems.append(
-                        f"{prefix}.stage_breakdown.counts.{count_key} must be a non-negative integer")
+                        f"{prefix}.stage_breakdown.counts keys must be exactly "
+                        f"{sorted(required_count_keys)}")
+                counts_valid = True
+                for count_key in required_count_keys:
+                    count_val = counts.get(count_key)
+                    if (isinstance(count_val, bool) or not isinstance(count_val, int)
+                            or count_val < 0):
+                        problems.append(
+                            f"{prefix}.stage_breakdown.counts.{count_key} "
+                            "must be a non-negative integer")
+                        counts_valid = False
+                if counts_valid:
+                    decode_n = counts["decode_n"]
+                    resize_n = counts["resize_n"]
+                    normalize_n = counts["normalize_n"]
+                    if not (decode_n == resize_n == normalize_n):
+                        problems.append(
+                            f"{prefix}.stage_breakdown.counts decode/resize/normalize must match")
+                    if fixture_count is not None:
+                        for count_key in required_count_keys:
+                            if counts[count_key] > fixture_count:
+                                problems.append(
+                                    f"{prefix}.stage_breakdown.counts.{count_key} "
+                                    "exceeds fixture count")
             resize_count = counts.get("resize_n", 1)
             resize_count_val = (
                 int(resize_count) if isinstance(resize_count, int)
@@ -2336,6 +2462,8 @@ def stats_schema() -> dict[str, Any]:
             "rounding_allowance_s": ROUNDING_ALLOWANCE_S,
             "min_total_for_ratio": MIN_TOTAL_FOR_RATIO,
             "max_second_indicator": MAX_SECOND_INDICATOR,
+            "max_effective_workers": MAX_EFFECTIVE_WORKERS,
+            "unmeasured_reasons": sorted(MEASUREMENT_UNMEASURED_REASONS),
             "thresholds": STAGE_THRESHOLDS,
             "representative_definition": REPRESENTATIVE_DEFINITION,
         },

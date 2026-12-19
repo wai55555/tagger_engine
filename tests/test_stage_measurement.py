@@ -195,52 +195,7 @@ def test_measurement_interval_starts_at_first_submit_and_ends_at_last_result(tmp
 
 def test_schema_validation_requires_keys_and_interval_sum_consistency(tmp_path):
     stats = _run_synthetic(tmp_path, preprocess_delay=0.01, inference_delay=0.01)
-    measurement = measure.attach_measurement_context(
-        stats["measurement"],
-        condition_fingerprint="cond",
-        fixture_fingerprint="fixture",
-        environment_summary={"python": "3.12"},
-        representative_definition=measure.REPRESENTATIVE_DEFINITION,
-    )
-    iteration = {
-        "wall_s": measurement["wall_s"],
-        "raw_wall_s": measurement["wall_s"],
-        "measurement": measurement,
-    }
-    payload = {
-        "schema": measure.S0_SCHEMA_VERSION,
-        "generated_by": "test",
-        "model_id": "m",
-        "condition_model": "cpu-b1-w1",
-        "requested_condition": {"batch": 1, "workers": 1},
-        "applied_condition": {"batch": 1, "workers": 1},
-        "condition_clamped": False,
-        "applied_condition_model": "cpu-b1-w1",
-        "condition_fingerprint": "cond",
-        "fixture_fingerprint": "fixture",
-        "environment_summary": {"python": "3.12"},
-        "representative_definition": measure.REPRESENTATIVE_DEFINITION,
-        "representative": {
-            "index": 0,
-            "wall_s": measurement["wall_s"],
-            "definition": measure.REPRESENTATIVE_DEFINITION,
-            "measurement": measurement,
-        },
-        "measurement": measurement,
-        "fixture": {},
-        "environment": {},
-        "effective": {},
-        "run": {"contract": {
-            "condition": {
-                "requested_batch": 1, "requested_workers": 1,
-                "batch": 1, "workers": 1, "clamped": False,
-            },
-            "condition_fingerprint": "cond",
-            "fixture_fingerprint": "fixture",
-            "iterations": [iteration],
-        }},
-        "resume_key": {},
-    }
+    payload = _valid_result_payload(stats)
     assert measure.validate_result_payload(payload) == []
     missing = copy.deepcopy(payload)
     del missing["measurement"]["second_indicator"]
@@ -329,10 +284,22 @@ def _valid_result_payload(stats: dict) -> dict:
         environment_summary={"python": "3.12"},
         representative_definition=measure.REPRESENTATIVE_DEFINITION,
     )
+    workers = int(measurement.get("workers") or 1)
+    stage = measurement.get("stage_breakdown")
+    counts = stage.get("counts") if isinstance(stage, dict) else None
+    count_values = [
+        value for value in (counts or {}).values()
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0
+    ] if isinstance(counts, dict) else []
+    fixture_count = max([1] + count_values)
+    top_measurement = copy.deepcopy(measurement)
+    iter_measurement = copy.deepcopy(measurement)
+    rep_measurement = copy.deepcopy(measurement)
     iteration = {
-        "wall_s": measurement["wall_s"],
-        "raw_wall_s": measurement["wall_s"],
-        "measurement": measurement,
+        "wall_s": iter_measurement["wall_s"],
+        "raw_wall_s": iter_measurement["wall_s"],
+        "effective_workers": workers,
+        "measurement": iter_measurement,
     }
     return {
         "schema": measure.S0_SCHEMA_VERSION,
@@ -349,16 +316,22 @@ def _valid_result_payload(stats: dict) -> dict:
         "representative_definition": measure.REPRESENTATIVE_DEFINITION,
         "representative": {
             "index": 0,
-            "wall_s": measurement["wall_s"],
+            "wall_s": rep_measurement["wall_s"],
             "definition": measure.REPRESENTATIVE_DEFINITION,
-            "measurement": measurement,
+            "measurement": rep_measurement,
         },
-        "measurement": measurement,
-        "fixture": {},
+        "measurement": top_measurement,
+        "fixture": {"count": fixture_count},
         "environment": {},
-        "effective": {},
+        "effective": {
+            "batch": 1,
+            "workers": workers,
+            "provider": "CPUExecutionProvider",
+            "cell": "cpu",
+        },
         "run": {"contract": {
             "condition": {
+                "provider": "cpu",
                 "requested_batch": 1, "requested_workers": 1,
                 "batch": 1, "workers": 1, "clamped": False,
             },
@@ -1047,10 +1020,16 @@ def _measurement_for_wall(wall: float) -> dict:
 def _payload_from_measurements(walls: list[float], rep_index: int) -> dict:
     measurements = [_measurement_for_wall(wall) for wall in walls]
     iterations = [
-        {"wall_s": m["wall_s"], "raw_wall_s": m["wall_s"], "measurement": m}
+        {
+            "wall_s": m["wall_s"],
+            "raw_wall_s": m["wall_s"],
+            "effective_workers": 1,
+            "measurement": m,
+        }
         for m in measurements
     ]
-    rep = measurements[rep_index]
+    top_measurement = copy.deepcopy(measurements[rep_index])
+    rep_measurement = copy.deepcopy(measurements[rep_index])
     return {
         "schema": measure.S0_SCHEMA_VERSION,
         "generated_by": "test",
@@ -1066,16 +1045,20 @@ def _payload_from_measurements(walls: list[float], rep_index: int) -> dict:
         "representative_definition": measure.REPRESENTATIVE_DEFINITION,
         "representative": {
             "index": rep_index,
-            "wall_s": rep["wall_s"],
+            "wall_s": rep_measurement["wall_s"],
             "definition": measure.REPRESENTATIVE_DEFINITION,
-            "measurement": rep,
+            "measurement": rep_measurement,
         },
-        "measurement": rep,
-        "fixture": {},
+        "measurement": top_measurement,
+        "fixture": {"count": 1},
         "environment": {},
-        "effective": {},
+        "effective": {
+            "batch": 1, "workers": 1,
+            "provider": "CPUExecutionProvider", "cell": "cpu",
+        },
         "run": {"contract": {
             "condition": {
+                "provider": "cpu",
                 "requested_batch": 1, "requested_workers": 1,
                 "batch": 1, "workers": 1, "clamped": False,
             },
@@ -1543,7 +1526,7 @@ def test_schema_checks_measurement_workers_against_applied_condition(tmp_path):
                 (float(m["preprocess_total_s"]) / 999.0) / float(m["wall_s"]), 6)
         m["threshold_checks"] = measure.evaluate_stage_thresholds(m)
         problems = measure.validate_result_payload(bad)
-        assert any("workers does not match applied_condition.workers" in p
+        assert any("workers does not match" in p and "effective" in p
                    for p in problems)
 
 
@@ -1671,8 +1654,8 @@ def test_raw_wall_validation_and_representative_selection_use_interval_wall():
     walls = [1.0, 2.0, 3.0, 100.0]
     payload = _payload_from_measurements(walls, 1)
     # raw wall の並びを変えても代表選択は区間 wall に従う。
-    # raw=[100,2,3,100] なら raw 基準では index 0 が近いが、区間 wall では index 1。
-    for index, raw in enumerate([100.0, 2.0, 3.0, 100.0]):
+    # raw=[3,2,4,100] なら raw 基準では index 0 が近いが、区間 wall では index 1。
+    for index, raw in enumerate([3.0, 2.0, 4.0, 100.0]):
         payload["run"]["contract"]["iterations"][index]["raw_wall_s"] = raw
     assert measure.validate_result_payload(payload) == []
 
@@ -1689,6 +1672,16 @@ def test_raw_wall_validation_and_representative_selection_use_interval_wall():
     bad_raw["run"]["contract"]["iterations"][0]["raw_wall_s"] = 0.5
     assert any("raw_wall_s is smaller than interval wall_s" in p
                for p in measure.validate_result_payload(bad_raw))
+
+    slightly_smaller = copy.deepcopy(payload)
+    slightly_smaller["run"]["contract"]["iterations"][3]["raw_wall_s"] = 99.0
+    assert any("raw_wall_s is smaller than interval wall_s" in p
+               for p in measure.validate_result_payload(slightly_smaller))
+
+    huge_raw = copy.deepcopy(payload)
+    huge_raw["run"]["contract"]["iterations"][1]["raw_wall_s"] = 99999.0
+    assert any("raw_wall_s exceeds interval wall_s + max(2s, 50%)" in p
+               for p in measure.validate_result_payload(huge_raw))
 
     missing_raw = copy.deepcopy(payload)
     del missing_raw["run"]["contract"]["iterations"][0]["raw_wall_s"]
@@ -1753,3 +1746,327 @@ def test_pre_submission_stop_and_error_keep_no_submission_reason(tmp_path):
     assert error_stats["measurement"]["unmeasured"] is True
     assert error_stats["measurement"]["unmeasured_reason"] == "no_submission"
     assert error_stats["coordinator_unmeasured_reason"] == "no_submission"
+
+
+# --- R7 review regression tests ---------------------------------------------
+def _update_all_measurements(payload: dict, *, workers: int | None = None) -> None:
+    blocks = [
+        payload["measurement"],
+        payload["run"]["contract"]["iterations"][0]["measurement"],
+        payload["representative"]["measurement"],
+    ]
+    for m in blocks:
+        if workers is not None:
+            m["workers"] = workers
+        if m.get("wall_s", 0) > 0 and isinstance(m.get("preprocess_total_s"), (int, float)):
+            m["second_indicator"] = round(
+                (float(m["preprocess_total_s"]) / max(1, int(m["workers"])))
+                / float(m["wall_s"]), 6)
+        m["threshold_checks"] = measure.evaluate_stage_thresholds(m)
+
+
+def test_schema_accepts_effective_workers_below_applied_cap(tmp_path):
+    stats = _run_synthetic(tmp_path, preprocess_delay=0.02, inference_delay=0.02)
+    valid = _valid_result_payload(stats)
+    assert measure.validate_result_payload(valid) == []
+
+    payload = copy.deepcopy(valid)
+    payload["condition_model"] = "cpu-b1-w32"
+    payload["requested_condition"] = {"batch": 1, "workers": 32}
+    payload["applied_condition"] = {"batch": 1, "workers": 32}
+    payload["condition_clamped"] = False
+    payload["applied_condition_model"] = "cpu-b1-w32"
+    payload["effective"]["workers"] = 16
+    payload["run"]["contract"]["condition"] = {
+        "provider": "cpu",
+        "requested_batch": 1, "requested_workers": 32,
+        "batch": 1, "workers": 32, "clamped": False,
+    }
+    payload["run"]["contract"]["iterations"][0]["effective_workers"] = 16
+    _update_all_measurements(payload, workers=16)
+    assert measure.validate_result_payload(payload) == []
+
+    too_high = copy.deepcopy(payload)
+    too_high["effective"]["workers"] = 17
+    too_high["run"]["contract"]["iterations"][0]["effective_workers"] = 17
+    _update_all_measurements(too_high, workers=17)
+    problems = measure.validate_result_payload(too_high)
+    assert any("exceeds min(applied_condition.workers, 16)" in p for p in problems)
+
+    forged = copy.deepcopy(valid)
+    forged["measurement"]["workers"] = 999
+    _recompute_ratios_and_checks(forged["measurement"])
+    assert any("measurement.workers does not match effective.workers" in p
+               for p in measure.validate_result_payload(forged))
+
+
+def test_stop_sweep_pending_reason_preserved_when_closed_before_cancel(tmp_path, monkeypatch):
+    from tagger_engine import pipeline as pipeline_mod
+    from tagger_engine.pipeline import iter_tag_results
+
+    def collect_after_all_workers(self):
+        with self.clock.state("wait"):
+            time.sleep(0.05)
+            self._collect_done()
+
+    monkeypatch.setattr(
+        pipeline_mod._TaggingPipeline, "_wait_some_checked", collect_after_all_workers)
+    paths = _paths(tmp_path, 3)
+    stats: dict = {}
+    stopped = [False]
+    iterator = iter_tag_results(
+        _SyntheticTagger(preprocess_delay=0.01, inference_delay=0.01),
+        paths, batch_setting=2, workers_setting=2,
+        stop_checker=lambda: stopped[0], stats=stats)
+    first = next(iterator)
+    assert first.status == "success"
+    stopped[0] = True
+    second = next(iterator)
+    assert second.status == "success"
+    iterator.close()
+    m = stats["measurement"]
+    assert m["unmeasured"] is True
+    assert m["unmeasured_reason"] == "stream_stopped"
+    assert m["unmeasured_reason"] != "teardown_before_last_result"
+    assert m["threshold_checks"]["judged"] is False
+
+
+def test_stage_counts_are_required_consistent_and_bounded(tmp_path):
+    stats = _run_synthetic(tmp_path, preprocess_delay=0.02, inference_delay=0.02)
+    valid = _valid_result_payload(stats)
+    assert measure.validate_result_payload(valid) == []
+
+    inflated = copy.deepcopy(valid)
+    stage = inflated["measurement"]["stage_breakdown"]
+    stage["counts"]["resize_n"] = 100000
+    stage["resize_s"] += 0.5
+    stage["ratio_to_wall"]["resize_s"] = round(
+        stage["resize_s"] / inflated["measurement"]["wall_s"], 6)
+    problems = measure.validate_result_payload(inflated)
+    assert any("decode/resize/normalize must match" in p for p in problems)
+    assert any("exceeds fixture count" in p for p in problems)
+
+    all_inflated = copy.deepcopy(valid)
+    stage2 = all_inflated["measurement"]["stage_breakdown"]
+    for key in list(stage2["counts"]):
+        stage2["counts"][key] = 100000
+    assert any("exceeds fixture count" in p
+               for p in measure.validate_result_payload(all_inflated))
+
+    missing = copy.deepcopy(valid)
+    del missing["measurement"]["stage_breakdown"]["counts"]
+    assert any("counts is required" in p
+               for p in measure.validate_result_payload(missing))
+
+    mismatched_counts = copy.deepcopy(valid)
+    mismatched_counts["measurement"]["stage_breakdown"]["counts"]["decode_n"] += 1
+    assert any("decode/resize/normalize must match" in p
+               for p in measure.validate_result_payload(mismatched_counts))
+
+    old_schema = copy.deepcopy(valid)
+    old_schema["schema"] = measure.S0_SCHEMA_VERSION - 1
+    del old_schema["measurement"]["stage_breakdown"]["counts"]
+    old_problems = measure.validate_result_payload(old_schema)
+    assert any("schema" in p for p in old_problems)
+    assert any("counts is required" in p for p in old_problems)
+
+
+def test_schema_rejects_null_flag_provider_mismatch_and_bad_reasons(tmp_path):
+    stats = _run_synthetic(tmp_path, preprocess_delay=0.02, inference_delay=0.02)
+    valid = _valid_result_payload(stats)
+    assert measure.validate_result_payload(valid) == []
+
+    null_flag = copy.deepcopy(valid)
+    null_flag["measurement"]["other_ratio_check_applies"] = None
+    assert any("other_ratio_check_applies must be a boolean" in p
+               for p in measure.validate_result_payload(null_flag))
+
+    bad_provider = copy.deepcopy(valid)
+    bad_provider["condition_model"] = "cuda-b1-w1"
+    bad_provider["applied_condition_model"] = "cuda-b1-w1"
+    problems = measure.validate_result_payload(bad_provider)
+    assert any("condition_model provider differs" in p for p in problems)
+    assert any("applied_condition_model provider differs" in p for p in problems)
+
+    null_reason = copy.deepcopy(valid)
+    null_reason["measurement"]["interval_closed"] = False
+    null_reason["measurement"]["unmeasured"] = True
+    null_reason["measurement"]["unmeasured_reason"] = None
+    null_reason["measurement"]["threshold_checks"] = measure.evaluate_stage_thresholds(
+        null_reason["measurement"])
+    assert any("must be a non-empty string" in p
+               for p in measure.validate_result_payload(null_reason))
+
+    bogus_reason = copy.deepcopy(valid)
+    bogus_reason["measurement"]["interval_closed"] = False
+    bogus_reason["measurement"]["unmeasured"] = True
+    bogus_reason["measurement"]["unmeasured_reason"] = "bogus_reason"
+    bogus_reason["measurement"]["threshold_checks"] = measure.evaluate_stage_thresholds(
+        bogus_reason["measurement"])
+    assert any("is not an allowed reason" in p
+               for p in measure.validate_result_payload(bogus_reason))
+
+
+def test_other_ratio_boundary_uses_rounded_ratio_consistently():
+    now = [0.0]
+    clock = measure.CoordinatorClock(clock=lambda: now[0])
+    clock.start()
+    clock.push("other")
+    clock.mark_measure_start(now=0.0)
+    now[0] = 0.500004
+    clock.pop()
+    clock.push("wait")
+    now[0] = 10.0
+    clock.pop()
+    clock.mark_measure_end(now=10.0)
+    stats = clock.as_stats()
+    m = stats["measurement"]
+    assert m["wall_s"] == 10.0
+    assert m["other_ratio"] == 0.05
+    assert m["other_ratio_check_applies"] is True
+    assert m["unmeasured"] is False
+    assert m["unmeasured_reason"] is None
+    completed = measure.complete_measurement(
+        m, stage_stats={}, workers=1, preprocess_worker_s=0.0)
+    payload = _valid_result_payload({"measurement": completed})
+    assert measure.validate_result_payload(payload) == []
+
+
+def test_valid_payload_measurements_are_independent_objects(tmp_path):
+    stats = _run_synthetic(tmp_path, preprocess_delay=0.02, inference_delay=0.02)
+    valid = _valid_result_payload(stats)
+    top_m = valid["measurement"]
+    iter_m = valid["run"]["contract"]["iterations"][0]["measurement"]
+    rep_m = valid["representative"]["measurement"]
+    assert top_m is not iter_m and top_m is not rep_m and iter_m is not rep_m
+    assert top_m == iter_m == rep_m
+    valid["measurement"]["workers"] = 999
+    assert valid["run"]["contract"]["iterations"][0]["measurement"]["workers"] != 999
+    assert valid["representative"]["measurement"]["workers"] != 999
+
+
+def test_stats_reuse_resets_serial_and_unstarted_paths(tmp_path):
+    from tagger_engine.pipeline import iter_tag_results
+
+    class _SerialTagger:
+        unsupported_reason = None
+
+        def infer_batch(self, images, thresholds=None, max_tags=None):
+            return [tagger_engine.TagResult(tags=[]) for _ in images]
+
+    def stale_stats() -> dict:
+        return {
+            "preprocess_wall_s": 5.0,
+            "pixel_budget_bytes": 1234,
+            "pixel_budget_oversize_active": True,
+            "measurement": {"wall_s": 99.0},
+            "coordinator_unmeasured_reason": "old",
+            123: "non-string-key",
+        }
+
+    paths = _write_pngs(tmp_path / "serial", 2)
+    stats = stale_stats()
+    result = run_tagging(
+        _SerialTagger(), paths, thresholds={}, max_tags={}, hooks=_hooks(),
+        stats=stats)
+    assert result.written == 2
+    assert stats["preprocess_wall_s"] == 0.0
+    assert "measurement" not in stats
+    assert not any(isinstance(k, str) and k.startswith("pixel_budget") for k in stats)
+    assert stats[123] == "non-string-key"
+
+    stream_stats = stale_stats()
+    items = list(iter_tag_results(_SerialTagger(), paths, stats=stream_stats))
+    assert len(items) == 2 and all(item.status == "success" for item in items)
+    assert stream_stats["preprocess_wall_s"] == 0.0
+    assert "measurement" not in stream_stats
+    assert not any(isinstance(k, str) and k.startswith("pixel_budget")
+                   for k in stream_stats)
+    assert stream_stats[123] == "non-string-key"
+
+    unstarted = stale_stats()
+    iterator = iter_tag_results(
+        _SyntheticTagger(preprocess_delay=0.001, inference_delay=0.001),
+        paths, batch_setting=1, stats=unstarted)
+    iterator.close()
+    assert unstarted["preprocess_wall_s"] == 0.0
+    assert "measurement" not in unstarted
+    assert not any(isinstance(k, str) and k.startswith("pixel_budget")
+                   for k in unstarted)
+    assert unstarted[123] == "non-string-key"
+
+    bad_input = stale_stats()
+    try:
+        list(iter_tag_results(
+            _SyntheticTagger(preprocess_delay=0.001, inference_delay=0.001),
+            "not-a-sequence", stats=bad_input))
+    except TypeError:
+        pass
+    else:  # pragma: no cover
+        raise AssertionError("expected TypeError")
+    assert bad_input["preprocess_wall_s"] == 0.0
+    assert "measurement" not in bad_input
+    assert not any(isinstance(k, str) and k.startswith("pixel_budget")
+                   for k in bad_input)
+    assert bad_input[123] == "non-string-key"
+
+
+def test_pipeline_submitted_without_collect_and_nonstring_keys(tmp_path):
+    paths = _write_pngs(tmp_path / "normal", 2)
+    stats: dict = {
+        123: "keep",
+        "preprocess_wall_s": 5.0,
+        "pixel_budget_oversize_active": True,
+        "pixel_budget_bytes": 999,
+    }
+    run_tagging(
+        _SyntheticTagger(preprocess_delay=0.01, inference_delay=0.01),
+        paths, thresholds={}, max_tags={}, batch_setting=1, workers_setting=1,
+        hooks=_hooks(), stats=stats)
+    assert stats[123] == "keep"
+    assert stats["preprocess_wall_s"] > 0.0
+    assert "pixel_budget_oversize_active" not in stats
+
+    class _ExplodingTagger(_SyntheticTagger):
+        def prepare_one(self, image_path):
+            raise RuntimeError("worker exploded")
+
+    fatal_stats: dict = {123: "keep", "pixel_budget_oversize_active": True}
+    try:
+        run_tagging(
+            _ExplodingTagger(preprocess_delay=0.001, inference_delay=0.001),
+            paths, thresholds={}, max_tags={}, batch_setting=1, workers_setting=1,
+            hooks=_hooks(), stats=fatal_stats)
+    except RuntimeError as error:
+        assert "worker exploded" in str(error)
+    else:  # pragma: no cover
+        raise AssertionError("expected RuntimeError")
+    assert fatal_stats[123] == "keep"
+    assert fatal_stats["preprocess_wall_s"] > 0.0
+    assert "pixel_budget_oversize_active" not in fatal_stats
+
+
+def test_measure_stats_budget_oversize_active_is_always_explicit() -> None:
+    from tagger_engine.pipeline import measure_stats
+
+    class _FakeBudget:
+        reserved_bytes = 0
+
+        def __init__(self, active: bool) -> None:
+            self.oversize_active = active
+
+        def as_stats(self):
+            return {
+                "pixel_budget_bytes": 10,
+                "pixel_budget_reserved_bytes": 0,
+                "pixel_budget_acquired": 0,
+                "pixel_budget_oversize": 1 if self.oversize_active else 0,
+                "pixel_budget_released": 0,
+                "pixel_budget_leaked_bytes": 0,
+            }
+
+    clock = measure.CoordinatorClock()
+    stats_off = measure_stats(clock, _FakeBudget(False), 0)
+    assert stats_off["pixel_budget_oversize_active"] is False
+    stats_on = measure_stats(clock, _FakeBudget(True), 0)
+    assert stats_on["pixel_budget_oversize_active"] is True

@@ -8,6 +8,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Stage measurement round-seven fixes: `measurement.workers` is validated
+  against effective workers (`iteration.effective_workers` / top
+  `effective.workers`) with the `1 <= effective <= min(applied, 16)` relation
+  (unsupported models fixed at 1), so capped effective worker counts are valid
+  while forged 999 values still fail; pending `stream_stopped` is preserved
+  when a stopped streaming run is closed before cancelled sweep items are
+  generated; stage counts are required (exact key set, decode/resize/normalize
+  equality and fixture-count bound) and schema v4 documents that older payloads
+  must be regenerated or backfilled; null `other_ratio_check_applies`, provider
+  mismatches, null/unknown unmeasured reasons and open measured intervals are
+  rejected; the 5 % `other` boundary uses the rounded stored ratio; `raw_wall_s`
+  bounds are explicit; mutation tests isolate top/iteration/representative
+  objects; and reused stats are reset on serial, streaming, unstarted-close and
+  input-error paths with non-string keys preserved and submitted-without-collect
+  `preprocess_wall_s` defined to teardown.
+- 段別計測の第7回レビュー修正: `measurement.workers` を実効 workers
+  （`iteration.effective_workers` / トップ `effective.workers`）と照合し、
+  `1 <= effective <= min(applied, 16)`（非対応モデルは 1）の関係を検証。
+  実効値が上限で丸められた正当な payload を通しつつ 999 捏造は拒否。
+  cancelled 掃引生成前に close した停止ストリーミングでも保留中の
+  `stream_stopped` を保持。段件数 counts を必須化（キー集合・
+  decode/resize/normalize 一致・fixture 件数上限）し、スキーマ v4 で旧
+  payload は再生成または stats_per_iteration から補完する方針を明記。
+  `other_ratio_check_applies=null`、provider 不一致、null／未知の未計測理由、
+  未閉区間の計測済み扱いを拒否。5% other 境界は丸め後記録値で統一。
+  `raw_wall_s` の上下限を明示。変異テストはトップ／反復／代表を独立
+  オブジェクト化し、直列・ストリーミング・未開始 close・入力型エラー経路でも
+  stats をリセットし、非文字列キーを保持し、投入後未回収の
+  `preprocess_wall_s` を teardown までのスパンに定義。
 - Stage measurement round-six fixes: streaming close/break/islice completion
   paths finalize a fully delivered interval as normal (and preserve stop/error
   reasons when cancelled/error items were actually produced); stop with all
