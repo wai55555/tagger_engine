@@ -1521,9 +1521,10 @@ Fixed definitions:
   error delivery before any submission reports `no_submission` rather than a
   sweep reason. If a stopped streaming run is closed after receiving ready
   successes but before the sweep has generated a cancelled item, teardown still
-  uses the pending `stream_stopped` reason when cancelled items could have been
-  generated (not `teardown_before_last_result`), while a fully delivered
-  all-ready run remains normal completion. Errorize sweeps mark
+  uses `stream_stopped` when cancelled items could have been generated (or when
+  the stop checker is already true at teardown, including before sweep setup),
+  not `teardown_before_last_result`, while a fully delivered all-ready run
+  remains normal completion. Errorize sweeps mark
   `stream_errorized`; normal completion remains judged. The 5 % `other`
   boundary, its unmeasured reason and `other_ratio_check_applies` are evaluated
   from the same rounded `wall_s` and stored `other_ratio` (6 decimals) that the
@@ -1541,8 +1542,9 @@ Fixed definitions:
   fields such as `head_blocked_s`, `budget_wait_s`, `coordinator_postprocess_s`
   and `queue_depth_max` are retained. Reusing a stats dict resets a common
   per-run key set at every entry point (pipeline, serial fallback,
-  `collect_tag_results`, unsupported-model path, streaming including unstarted
-  close and input-type errors, and the pipeline teardown): `preprocess_wall_s`,
+  `collect_tag_results` before input `list()` validation, unsupported-model
+  path, streaming including unstarted close and input-type errors, and the
+  pipeline teardown): `preprocess_wall_s`,
   `effective_batch`, `effective_workers`, `final_cap`, `failed_items`,
   `measurement`, coordinator/measurement keys, `stream` / `stream_*` keys and
   `pixel_budget*` keys. Serial fallbacks write their current values
@@ -1612,9 +1614,11 @@ Fixed definitions:
   fingerprints, or an interval state sum differing from `wall_s` by more than
   `max(1 %, 100 µs)` exit non-zero (direct Python `compare()` /
   `resume_check()` keep their primitive contract checks).
-  `measurement.workers` must match the effective workers recorded in the
-  corresponding iteration (`iteration.effective_workers`, and top
-  `effective.workers` for the representative); effective workers must satisfy
+  Top `effective.batch` / `effective.workers` are generated from the selected
+  representative iteration (so iterations with different effective values do
+  not conflict); `measurement.workers` must match the effective workers
+  recorded in the corresponding iteration (`iteration.effective_workers`, and
+  top `effective.workers` for the representative); effective workers must satisfy
   `1 <= effective <= min(applied_condition.workers, 16)` (unsupported models
   use 1). Effective batch must satisfy
   `1 <= effective.batch <= min(applied_condition.batch, 64)` and match the

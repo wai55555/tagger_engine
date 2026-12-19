@@ -585,7 +585,7 @@ def run_condition(condition: Condition, *, model_id: str, models_root: Path,
     }
     contract["representative"] = representative
     contract["failed_attempts"] = measure.failed_attempts_from_stats(stats)
-    last = iterations[-1] if iterations else {}
+    representative_iteration = iterations[rep_index] if iterations else {}
     return {
         "ok": True,
         "kind": built.kind,
@@ -594,8 +594,8 @@ def run_condition(condition: Condition, *, model_id: str, models_root: Path,
         "provider": condition.provider,
         "mode": mode,
         "effective_provider": effective,
-        "effective_batch": last.get("effective_batch"),
-        "effective_workers": last.get("effective_workers"),
+        "effective_batch": representative_iteration.get("effective_batch"),
+        "effective_workers": representative_iteration.get("effective_workers"),
         "requested_batch": condition.batch,
         "requested_workers": condition.workers,
         "applied_batch": applied_condition.batch,

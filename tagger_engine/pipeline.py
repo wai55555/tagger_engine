@@ -1260,6 +1260,9 @@ class _TaggingPipeline:
                             or getattr(self, "_measurement_force_unmeasured_reason", None))
             if force_reason is None and self._has_unemitted_cancelled_sweep():
                 force_reason = getattr(self, "_pending_sweep_reason", None)
+            if (force_reason is None and hasattr(self, "_pending_sweep_reason")
+                    and self._stopped()):
+                force_reason = "stream_stopped"
             if force_reason is None:
                 force_reason = "teardown_before_last_result"
             self.clock.mark_measure_end(reason=force_reason)
@@ -2590,6 +2593,7 @@ def collect_tag_results(
     入力も欠落しない。既存ファイルの扱いは行わない
     （mode="overwrite" 固定で exists 判定も行わない）。
     """
+    _reset_per_run_stats(stats)
     paths = list(image_paths)
     captured: dict[int, TagResult] = {}
 
