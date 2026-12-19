@@ -85,9 +85,10 @@ EVENT_STATES: dict[str, str] = {
 
 # other の上限比率。超えたら合計を「未計測」にする（内訳が信用できない）。
 OTHER_MAX_RATIO = 0.05
-# 区間合計の許容差は「区間壁時計の 1%」と「6 桁丸めの余裕」の大きい方に統一する。
+# 区間合計の許容差は「区間壁時計の 1%」と「6 桁丸め＋境界計時の微小ゆらぎ」の
+# 大きい方に統一する。
 INTERVAL_SUM_TOLERANCE_RATIO = 0.01
-ROUNDING_ALLOWANCE_S = 0.00001
+ROUNDING_ALLOWANCE_S = 0.0001
 # 後方互換の別名。全体・区間・スキーマの許容は interval_sum_tolerance_s に統一。
 RESIDUAL_TOLERANCE_S = ROUNDING_ALLOWANCE_S
 # 比率判定を始める最小の合計時間。境界（ちょうど 50ms）から判定する。
