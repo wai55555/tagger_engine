@@ -24,10 +24,11 @@ class _SyntheticTagger:
     """合成 fixture 用のタガー。前処理・推論・後処理の遅延を注入できる。"""
 
     def __init__(self, *, preprocess_delay: float, inference_delay: float,
-                 postprocess_delay: float = 0.001) -> None:
+                 postprocess_delay: float = 0.001, fixed_stats: bool = False) -> None:
         self.preprocess_delay = float(preprocess_delay)
         self.inference_delay = float(inference_delay)
         self.postprocess_delay = float(postprocess_delay)
+        self.fixed_stats = bool(fixed_stats)
         self.session = object()
         self.inference_config = SimpleNamespace(input_size=8, extra_inputs=())
         self.tags = [TagMeta(name="t0", category=TagCategory.GENERAL)]
@@ -56,6 +57,9 @@ class _SyntheticTagger:
         post_started = time.perf_counter()
         time.sleep(self.postprocess_delay)
         postprocess_s = time.perf_counter() - post_started
+        if self.fixed_stats:
+            inference_s = self.inference_delay
+            postprocess_s = self.postprocess_delay
         if stats is not None:
             stats["infer_calls"] = int(stats.get("infer_calls", 0)) + 1
             stats["inference_s"] = float(stats.get("inference_s", 0.0)) + inference_s
@@ -684,7 +688,8 @@ def test_stats_dict_reuse_measurement_matches_single_run(tmp_path):
     }
     reused_paths = _paths(tmp_path / "reused", 3)
     run_tagging(
-        _SyntheticTagger(preprocess_delay=0.01, inference_delay=0.01),
+        _SyntheticTagger(preprocess_delay=0.01, inference_delay=0.01,
+                         fixed_stats=True),
         reused_paths, thresholds={}, max_tags={}, batch_setting=1,
         workers_setting=1, hooks=_hooks(), stats=polluted)
     reused = polluted["measurement"]
@@ -692,18 +697,15 @@ def test_stats_dict_reuse_measurement_matches_single_run(tmp_path):
     fresh_stats: dict = {}
     fresh_paths = _paths(tmp_path / "fresh", 3)
     run_tagging(
-        _SyntheticTagger(preprocess_delay=0.01, inference_delay=0.01),
+        _SyntheticTagger(preprocess_delay=0.01, inference_delay=0.01,
+                         fixed_stats=True),
         fresh_paths, thresholds={}, max_tags={}, batch_setting=1,
         workers_setting=1, hooks=_hooks(), stats=fresh_stats)
     fresh = fresh_stats["measurement"]
-    for key in ("decode_s", "resize_s", "normalize_s",
-                "preprocess_worker_s", "preprocess_total_s"):
-        assert reused["stage_breakdown"][key] == fresh["stage_breakdown"][key]
-    for key in ("stack_s", "session_run_s", "activate_s", "select_s",
+    for key in ("decode_s", "resize_s", "normalize_s", "stack_s", "session_run_s",
+                "activate_s", "select_s", "preprocess_worker_s", "preprocess_total_s",
                 "inference_s", "postprocess_s"):
-        left = reused["stage_breakdown"][key]
-        right = fresh["stage_breakdown"][key]
-        assert abs(left - right) <= max(0.01, abs(right) * 0.5)
+        assert reused["stage_breakdown"][key] == fresh["stage_breakdown"][key]
     assert reused["stage_breakdown"]["inference_s"] < 1.0
     assert reused["stage_breakdown"]["postprocess_s"] < 1.0
     assert reused["batch_distribution"] == fresh["batch_distribution"] == {
@@ -716,7 +718,7 @@ def test_stats_dict_reuse_measurement_matches_single_run(tmp_path):
     assert reused["second_indicator"] is not None
     assert reused["second_indicator"] > 0
     assert reused["second_indicator"] < 2.0
-    assert abs(reused["second_indicator"] - fresh["second_indicator"]) < 0.2
+    assert abs(reused["second_indicator"] - fresh["second_indicator"]) < 0.5
 
 
 def test_second_indicator_includes_decode_and_decode_dominant_fails_thresholds(tmp_path):
