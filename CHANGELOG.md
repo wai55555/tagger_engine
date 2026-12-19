@@ -18,14 +18,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   raising; manifest entries that exist but are not regular files are reported
   as `error`; direct constructor argument types are validated and a tokenizer
   path sharing a role file path or inode is rejected.
+- Florence-2 captioner follow-up hardening: ONNX Runtime completion checks
+  never leak attribute exceptions and pin non-module duck-typed adoption;
+  tokenizer vocabulary size is capped at 10,000,000 with bounded large-int
+  diagnostics and inode identity is skipped when `st_ino == 0`; all direct
+  argument type checks run before dependency checks, PathLike values returning
+  bytes and empty roots are rejected, and falsey callable `get_string` is
+  retained; diagnostics bound exception type-name retrieval, bounded-prefix
+  truncation scanning and `get_string`-derived text/logs; static checks cover
+  the three session outputs, dynamic/positive sequence rules and exact dynamic
+  logits shape `(1, 1, vocab)`; `CaptionerConfig` hash covers validated fields
+  only; tokenizer files are read through non-blocking open/`fstat`/bytes with
+  `from_buffer` when available to close the FIFO swap.
 - Florence-2 captioner の境界強化: `CaptionerConfig` の `tasks` を読み取り専用
-  として公開しハッシュ可能にした。診断は動的な例外型名・壊れた例外文字列化・
-  preprocessor ログも有界化し、preprocessor 設定をバイナリモードで開く。
-  静的な負次元は制約の無い位置でも拒否し、生成トークン ID は再利用前に検証して
-  不正な logits 形状は `ImportError` で報告する。不正なルートは例外を投げず
-  有界な error 結果で返し、manifest 上で存在する非通常ファイルは `error` と
-  して報告する。直接構築の引数型を検証し、役割ファイルとパスまたは inode を
-  共有する tokenizer パスを拒否する。
+  として公開しハッシュ可能にした（hash は検証済みフィールドのみ）。診断は動的な
+  例外型名・壊れた例外文字列化・`get_string` 由来文字列・preprocessor ログも
+  有界化し、表示名の切り詰めは入力全体を走査せず上限までで止め、preprocessor
+  設定をバイナリモードで開く。静的な負次元は制約の無い位置でも拒否し、3 セッション
+  の出力契約・可変長 sequence の固定/0 拒否・動的 logits の `(1, 1, vocab)` 完全
+  一致を検証し、生成トークン ID は再利用前に検証して不正な logits 形状は
+  `ImportError` で報告する。語彙サイズに上限を設け巨大 int の診断整形を有界化し、
+  `st_ino==0` では inode 同一判定を行わない。不正なルートは例外を投げず有界な
+  error 結果で返し、manifest 上で存在する非通常ファイルは `error` として報告する。
+  直接構築の全引数型を依存確認より前に検証し、bytes を返す PathLike・空ルートを
+  拒否し、falsey な callable `get_string` を保持する。役割ファイルとパスまたは
+  inode を共有する tokenizer パスを拒否し、tokenizer は非ブロッキング open と
+  `fstat`・バイト読み取り・`from_buffer` で stat→open の FIFO 差し替えを閉じる。
+  ONNX Runtime 完成判定は属性取得の例外を漏らさず、非モジュールのダックタイピング
+  採用をテストで固定する。
 
 ## [0.4.0] - 2026-12-19
 
