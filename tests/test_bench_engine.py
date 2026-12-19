@@ -829,3 +829,64 @@ def test_generated_known_condition_mismatch_payload_validates(tmp_path, monkeypa
     assert measure.validate_result_payload(payload) == []
     # 記録済み issue は成功判定ゲートで別途拒否される。
     assert expected_issue in payload["run"]["contract"]["provider_issues"]
+
+
+def test_coordinator_fallback_aligns_full_accounting_and_preserves_measurement(
+        tmp_path, monkeypatch):
+    """coordinator_total_s 欠落フォールバックの自己整合性と unmeasured 扱い。"""
+    import time
+
+    images = _write_images(tmp_path / "imgs", 1)
+    _fake_run(monkeypatch)
+
+    def run_case(setup_stats):
+        def fake_collect(tagger_obj, paths, **kwargs):
+            stats = kwargs.get("stats")
+            if stats is not None:
+                setup_stats(stats)
+            results = [tagger_engine.TagResult(tags=[]) for _ in paths]
+            statuses = [
+                tagger_engine.ItemStatus(
+                    index=i, path=Path(p), status="written")
+                for i, p in enumerate(paths)
+            ]
+            return SimpleNamespace(
+                results=results, statuses=statuses, written=len(paths),
+                errors=0, effective_batch=1, effective_workers=1)
+
+        monkeypatch.setattr(
+            bench.tagger_engine, "collect_tag_results", fake_collect)
+        condition = bench.Condition(
+            provider="cpu", batch=1, workers=1, iterations=1, warmup=0)
+        run = bench.run_condition(
+            condition, model_id="m", models_root=tmp_path, images=images)
+        return bench.build_payload(
+            condition, run, images=images, models_root=tmp_path, model_id="m",
+            env_summary=measure.env_summary(run["environment"]),
+            order=[condition.key], grouping={condition.key: condition.key})
+
+    def with_full_accounting(stats):
+        state_s = {state: 0.0 for state in measure.COORDINATOR_STATES}
+        state_s["wait"] = 1.0
+        stats["full_accounting"] = {
+            "wall_s": 1.0, "state_s": state_s, "residual_s": 0.0}
+        stats["coordinator_full"] = stats["full_accounting"]
+
+    full_payload = run_case(with_full_accounting)
+    full_entry = full_payload["run"]["contract"]["stats_per_iteration"][0]
+    assert "full_accounting" not in full_entry
+    assert "coordinator_full" not in full_entry
+    assert measure.validate_result_payload(full_payload) == []
+
+    def with_measured_interval(stats):
+        time.sleep(0.005)
+        state_s = {state: 0.0 for state in measure.COORDINATOR_STATES}
+        state_s["wait"] = 0.001
+        stats["measurement"] = measure.CoordinatorClock._measurement_dict(
+            state_s, 0.001, 0.0, unmeasured=False, reason=None, closed=True)
+
+    measured_payload = run_case(with_measured_interval)
+    measured_entry = measured_payload["run"]["contract"]["stats_per_iteration"][0]
+    assert "full_accounting" not in measured_entry
+    assert measured_payload["measurement"]["unmeasured"] is False
+    assert measure.validate_result_payload(measured_payload) == []

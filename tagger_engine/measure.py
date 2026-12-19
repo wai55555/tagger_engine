@@ -1297,13 +1297,13 @@ def validate_legacy_payload(payload: Any) -> list[str]:
         if key not in payload:
             problems.append(f"missing {key}")
     if payload.get("schema") != LEGACY_SCHEMA_VERSION:
-        problems.append(f"schema {payload.get('schema')!r} != {LEGACY_SCHEMA_VERSION}")
+        problems.append(f"schema {_safe_repr(payload.get('schema'))} != {LEGACY_SCHEMA_VERSION}")
     provider = payload.get("provider")
     if classify_provider_tristate(provider) is None:
         # null・不明値は provider 不明＝未計測。比較の土台にしない。
-        problems.append(f"provider {provider!r} is not cuda/directml/cpu")
+        problems.append(f"provider {_safe_repr(provider)} is not cuda/directml/cpu")
     elif provider != classify_provider_tristate(provider):
-        problems.append(f"provider {provider!r} is not the schema value cuda/directml/cpu")
+        problems.append(f"provider {_safe_repr(provider)} is not the schema value cuda/directml/cpu")
     if "results" in payload and not isinstance(payload.get("results"), (dict, list)):
         problems.append("results must be an object or list")
     return problems
@@ -1773,6 +1773,25 @@ def _safe_int_text(value: int) -> str | None:
         return None
 
 
+def _safe_repr(value: Any, limit: int = 120) -> str:
+    if isinstance(value, str):
+        if len(value) > limit:
+            return f"'<str len={len(value)}>'"
+        return repr(value)
+    if value is None or isinstance(value, bool):
+        return repr(value)
+    if isinstance(value, (int, float)):
+        text = _safe_int_text(value) if isinstance(value, int) else str(value)
+        if text is None:
+            return f"<{type(value).__name__}>"
+        if len(text) > limit:
+            return f"<{type(value).__name__} len={len(text)}>"
+        return text
+    if isinstance(value, (list, tuple, dict, set, frozenset)):
+        return f"<{type(value).__name__} len={len(value)}>"
+    return f"<{type(value).__name__}>"
+
+
 def _iter_nonfinite(value: Any, path: str = "payload", depth: int = 0):
     if isinstance(value, float):
         if not math.isfinite(value):
@@ -1782,7 +1801,7 @@ def _iter_nonfinite(value: Any, path: str = "payload", depth: int = 0):
         return
     if isinstance(value, dict):
         for key, item in value.items():
-            yield from _iter_nonfinite(item, f"{path}.{key}", depth + 1)
+            yield from _iter_nonfinite(item, f"{path}.{_safe_repr(key)}", depth + 1)
     elif isinstance(value, (list, tuple)):
         for index, item in enumerate(value):
             yield from _iter_nonfinite(item, f"{path}[{index}]", depth + 1)
@@ -1909,7 +1928,7 @@ def validate_result_payload(payload: Any) -> list[str]:
         if key not in payload:
             problems.append(f"missing top-level key: {key}")
     if payload.get("schema") != S0_SCHEMA_VERSION:
-        problems.append(f"schema {payload.get('schema')!r} != {S0_SCHEMA_VERSION}")
+        problems.append(f"schema {_safe_repr(payload.get('schema'))} != {S0_SCHEMA_VERSION}")
     for key in ("condition_fingerprint", "fixture_fingerprint"):
         value = payload.get(key)
         if not isinstance(value, str) or not value:
@@ -2102,7 +2121,8 @@ def validate_result_payload(payload: Any) -> list[str]:
                 elif contract_state != provider_state:
                     problems.append(
                         "run.contract.provider_state differs from top-level/provider/cell state")
-            elif isinstance(contract.get("node_assignment"), dict):
+            elif ("provider_state" in payload
+                  or isinstance(contract.get("node_assignment"), dict)):
                 problems.append("run.contract.provider_state is required")
             issues_raw = contract.get("provider_issues")
             issues_list: list[Any] | None = None
@@ -2142,6 +2162,37 @@ def validate_result_payload(payload: Any) -> list[str]:
                         problems.append(
                             "run.contract.node_assignment.unknown_classes must be a list")
                         unknown_classes = []
+                    else:
+                        for unknown_name in unknown_classes:
+                            if (not isinstance(unknown_name, str)
+                                    or classify_provider_tristate(unknown_name) is not None):
+                                problems.append(
+                                    "run.contract.node_assignment.unknown_classes "
+                                    "entries must be unknown provider strings")
+                                break
+                    if "providers" not in assignment:
+                        problems.append(
+                            "run.contract.node_assignment.providers is required")
+                    else:
+                        providers_raw = assignment.get("providers")
+                        if (not isinstance(providers_raw, list)
+                                or any(not isinstance(name, str)
+                                       for name in providers_raw)):
+                            problems.append(
+                                "run.contract.node_assignment.providers must be "
+                                "a list of strings")
+                        else:
+                            recomputed_assignment = node_assignment(providers_raw)
+                            for assignment_key in (
+                                    "providers", "classes", "effective_class",
+                                    "has_cpu_fallback", "gpu_classes",
+                                    "unknown_classes", "mixed"):
+                                if (assignment_key not in assignment
+                                        or assignment.get(assignment_key)
+                                        != recomputed_assignment[assignment_key]):
+                                    problems.append(
+                                        "run.contract.node_assignment."
+                                        f"{assignment_key} does not match providers")
                     if assign_eff is not None and assign_eff not in (
                             "cpu", "cuda", "directml"):
                         problems.append(
@@ -2648,7 +2699,7 @@ def _validate_measurement(measurement: Any, *, prefix: str,
                 f"{prefix}.unmeasured_reason must be a non-empty string when unmeasured=true")
         elif reason not in MEASUREMENT_UNMEASURED_REASONS:
             problems.append(
-                f"{prefix}.unmeasured_reason {reason!r} is not an allowed reason")
+                f"{prefix}.unmeasured_reason {_safe_repr(reason)} is not an allowed reason")
     interval_closed = measurement.get("interval_closed")
     if not isinstance(interval_closed, bool):
         problems.append(f"{prefix}.interval_closed must be a boolean")
@@ -2755,12 +2806,13 @@ def _validate_measurement(measurement: Any, *, prefix: str,
             for key, value in by_stage.items():
                 if key not in ALLOWED_FAILED_STAGES:
                     problems.append(
-                        f"{prefix}.failed_attempts.by_stage.{key} is not a known failed stage")
+                        f"{prefix}.failed_attempts.by_stage.{_safe_repr(key)} "
+                        "is not a known failed stage")
                     failed_valid = False
                 elif (isinstance(value, bool) or not isinstance(value, int)
                         or not _finite_int(value) or value < 0):
                     problems.append(
-                        f"{prefix}.failed_attempts.by_stage.{key} "
+                        f"{prefix}.failed_attempts.by_stage.{_safe_repr(key)} "
                         "must be a non-negative integer")
                     failed_valid = False
                 else:
@@ -2795,7 +2847,7 @@ def _validate_measurement(measurement: Any, *, prefix: str,
             for key, count in bucket_hist.items():
                 if not isinstance(key, str) or re.fullmatch(r"[1-9][0-9]*", key) is None:
                     problems.append(
-                        f"{prefix}.batch_distribution.{bucket} key {key!r} "
+                        f"{prefix}.batch_distribution.{bucket} key {_safe_repr(key)} "
                         "must be a positive decimal integer string")
                     batch_valid = False
                     continue

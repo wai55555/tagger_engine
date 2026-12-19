@@ -451,13 +451,17 @@ def run_condition(condition: Condition, *, model_id: str, models_root: Path,
         if "fixed_batch_dim" not in stats_copy:
             stats_copy["fixed_batch_dim"] = iteration_fixed_dim
         if "coordinator_total_s" not in stats_copy:
-            # 外部計測入口のフォールバック: 区間 wall と整合する全体会計を置く
-            # （measurement は missing_stage_stats で未計測のまま）。
+            # 外部計測入口のフォールバック: 区間 wall と整合する合成 coordinator
+            # 会計を置き、元の full_accounting は状態配分が食い違うため落とす。
             fallback_total = round(iteration_wall_s, 6)
             stats_copy["coordinator_total_s"] = fallback_total
             for state in measure.COORDINATOR_STATES:
                 stats_copy[measure.stats_totals_key(state)] = (
                     fallback_total if state == "other" else 0.0)
+            for full_key in ("full_accounting", "coordinator_full",
+                             "coordinator_full_unmeasured",
+                             "coordinator_full_unmeasured_reason"):
+                stats_copy.pop(full_key, None)
         stats_per_iteration.append(stats_copy)
         iteration = {
             "wall_s": iteration_wall_s,

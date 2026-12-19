@@ -590,8 +590,8 @@ def test_infer_prepared_records_the_failing_stage_time():
     tagger.session = _SlowFailSession()
     stats: dict = {}
     _raises(RuntimeError, lambda: tagger.infer_prepared(_prepared(), stats=stats))
-    assert stats["session_run_s"] >= 0.004
-    assert stats["inference_s"] >= 0.004
+    assert stats["session_run_s"] > 0.0
+    assert stats["inference_s"] >= stats["session_run_s"]
     assert stats["infer_failed_calls"] == 1
 
 

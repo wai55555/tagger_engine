@@ -8,6 +8,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Stage measurement round-thirteen fixes: timing-sensitive assertions in the
+  measurement/budget test suite were stabilized without weakening stale-key
+  detection (no upper elapsed-time bounds or tight Windows sleep thresholds);
+  huge-integer formatting in schema/error paths and dict-key path reporting is
+  now safe; `node_assignment` fields are recomputed from `providers` and
+  cross-checked, `unknown_classes` entries are restricted to unknown provider
+  strings, and `contract.provider_state` is mandatory when the top-level
+  provider state is present; the coordinator fallback drops inconsistent
+  full-accounting fields while preserving an existing measurement's unmeasured
+  flag as documented; residual acceptance, missing-stage time/error positions,
+  huge count/worker values, mixed evidence, and stale-key paths gained isolated
+  regression tests; historical changelog wording was made consistent with the
+  current contract.
+- 段別計測の第13回レビュー修正: 計測・予算テストの実時間依存アサーションを
+  stale 検出力を落とさず安定化（経過時間の上限比較や Windows の厳しい sleep
+  閾値を除去）。schema・エラー表示・辞書キー経路の巨大整数文字列化を安全化。
+  `node_assignment` を `providers` から再計算して照合し、`unknown_classes`
+  要素を未知 provider 文字列に限定、トップレベル provider_state がある場合は
+  `contract.provider_state` を必須化。coordinator フォールバックでは整合しない
+  full_accounting を落とし、既存 measurement の unmeasured フラグは保持する
+  実装に文書を一致。residual の陽性境界、missing_stage_stats の時間・エラー
+  位置別、巨大 count/worker、mixed 証拠、stale キー経路の個別回帰テストを追加。
+  履歴 CHANGELOG の旧仕様記述も現行契約に合わせて一貫化。
 - Stage measurement round-twelve fixes: recorded provider-condition mismatches
   in known payloads are schema-valid when the exact mismatch issue is present
   (missing records still reject); huge integers in numeric fields are reported
@@ -40,8 +63,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   boundary tampering (subsequently tightened to `5.5e-6`); oversized
   `batch_distribution` keys are rejected without integer-conversion crashes;
   broken `stats_per_iteration` entries are reported; condition and effective
-  provider classes must agree; `missing_stage_stats` also requires
-  `infer_calls=0`; `fixed_batch_dim` anchors cover run and stats entries;
+  provider classes must agree (later relaxed for exact recorded mismatch
+  issues); `missing_stage_stats` also requires `infer_calls=0` (later
+  extended to zero stage times and inference/failure/error counts);
+  `fixed_batch_dim` anchors cover run and stats entries;
   isolated mutation tests cover remaining validation sub-branches; and stale
   stats cleanup plus README now list `preprocess_total_s` and the enumerated
   preprocessing keys consistently.
@@ -54,8 +79,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   丸め許容を絞り other_ratio 境界の改ざんを遮断（後に `5.5e-6` へ厳格化）。
   巨大な batch_distribution キーを整数変換例外なしで拒否し、壊れた
   stats_per_iteration entry を problems 化。条件 provider と実効 provider の
-  クラス一致を検証し、`missing_stage_stats` に `infer_calls=0` を追加。
-  `fixed_batch_dim` アンカーを run・stats entry まで拡張し、残る検証
+  クラス一致を検証（後に完全一致の記録済み不一致 issue を例外化）し、
+  `missing_stage_stats` に `infer_calls=0` を追加（後に段時間・推論/失敗/
+  エラー件数ゼロまで拡張）。`fixed_batch_dim` アンカーを run・stats entry
+  まで拡張し、残る検証
   サブ分岐の孤立変異テストを追加。stale stats 全消去と README に
   `preprocess_total_s` と列挙キーを反映。
 - Stage measurement round-ten fixes: `fixed_batch_dim` is recorded per

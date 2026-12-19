@@ -1655,13 +1655,22 @@ Fixed definitions:
   in `run.contract`; validation derives it from provider/cell when the
   top-level key is absent, requires and matches `run.provider_state` when the
   top-level key is present, and requires/matches `run.contract.provider_state`
-  for generated contracts that include `node_assignment` (duplicates must
-  agree). `known` requires a known effective provider and a non-null cell
-  matching its class; `mixed` requires a known effective provider, a null
-  cell, non-empty string `run.contract.provider_issues`, and (when
-  `node_assignment` is present) mixed/unknown-class/effective-class-mismatch
-  evidence; `unknown` requires an unknown effective provider, a null cell,
-  and non-empty string issues. Known payloads cannot carry
+  when the top-level key is present or the contract includes
+  `node_assignment` (duplicates must agree; deleting both
+  `node_assignment` and `contract.provider_state` from a generated payload is
+  rejected). `node_assignment`, when present, must have a `providers` string
+  list and its `classes` / `effective_class` / `has_cpu_fallback` /
+  `gpu_classes` / `unknown_classes` / `mixed` fields must match a fresh
+  `node_assignment(providers)` recomputation; `unknown_classes` entries must
+  be unknown provider strings (non-strings and known classes are rejected).
+  Deleting only `node_assignment` is accepted when `contract.provider_state`
+  remains (documented limitation: the assignment evidence check applies when
+  the field is present). `known` requires a known effective provider and a
+  non-null cell matching its class; `mixed` requires a known effective
+  provider, a null cell, non-empty string `run.contract.provider_issues`, and
+  (when `node_assignment` is present) mixed/unknown-class/effective-class-
+  mismatch evidence; `unknown` requires an unknown effective provider, a null
+  cell, and non-empty string issues. Known payloads cannot carry
   `node_assignment.mixed=true`, non-empty `unknown_classes`, or a
   `mixed execution` issue. Provider issue entries must be non-empty strings.
   Mixed/unknown-provider payloads are schema-valid even when
@@ -1718,11 +1727,16 @@ Fixed definitions:
   implementations that omit coordinator or measurement stats), `bench.py`
   records explicit fallback anchors: a missing `coordinator_total_s` is filled
   with the rounded iteration wall and all wall time attributed to
-  `coordinator_other_s` (other states 0); a missing `measurement` is
-  synthesized with `state_s.other = wall_s`, zero residual and zero stage
-  stats/errors, marked `unmeasured=true` with reason `missing_stage_stats`.
-  Real pipeline stats are used unchanged, and these fallbacks remain
-  unmeasured.
+  `coordinator_other_s` (other states 0), and any supplied
+  `full_accounting` / `coordinator_full` is dropped so the synthetic
+  allocation cannot conflict with the original full accounting. If a
+  `measurement` block already exists, its own `unmeasured` flag and stage data
+  are preserved unchanged (coordinator fallback alone does not mark a measured
+  interval unmeasured). A missing `measurement` is synthesized with
+  `state_s.other = wall_s`, zero residual and zero stage stats/errors, marked
+  `unmeasured=true` with reason `missing_stage_stats`; only this
+  missing-measurement fallback is marked unmeasured. Real pipeline stats are
+  used unchanged.
 - **Histograms**: `batch_hist` = `{"ok": {"4": n}, "failed": {...}}` and
   `shape_hist` = `{"real": {"Bx3xHxW": n}, "padded": {...}}` (padded rows are
   counted separately from real rows). `infer_calls` counts attempts including
