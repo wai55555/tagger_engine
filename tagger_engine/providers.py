@@ -22,6 +22,7 @@ gpu_runtime.GpuRuntimeInstaller、起動時の preload 呼び出しは image_tag
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib.metadata
 import importlib.util
@@ -70,10 +71,21 @@ _ORT_REQUIRED_ATTRS = ("InferenceSession", "SessionOptions", "get_available_prov
 
 
 def _ort_module_complete(module: Any) -> bool:
-    """onnxruntime モジュールとして必須属性が揃った完成状態かを返す。"""
+    """必須属性が callable な完成オブジェクトかを返す（属性取得の例外で落ちない）。
+
+    ``sys.modules`` 由来の値は壊れた属性アクセスや非モジュール値であり得るため、
+    完成判定は例外を外へ漏らさず False に倒す。必須属性が揃ったダックタイピング
+    オブジェクトは従来どおり完成として扱う。
+    """
     if module is None:
         return False
-    return all(callable(getattr(module, name, None)) for name in _ORT_REQUIRED_ATTRS)
+    for name in _ORT_REQUIRED_ATTRS:
+        attr: Any = None
+        with contextlib.suppress(Exception):
+            attr = getattr(module, name, None)
+        if not callable(attr):
+            return False
+    return True
 
 
 def _load_ort():
