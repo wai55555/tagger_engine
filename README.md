@@ -710,6 +710,370 @@ an unrecognised value being silently accepted.
   `inference.resampling` to one of the six allowed names or remove the key.
   Valid values and manifests without the key are unaffected.
 
+### Adding a tagger model (English)
+
+A new tagger model does not need engine code changes when it fits the
+preprocessing and output contract below. Put a directory directly under a
+models root with `model_config.json`, the ONNX file and the tag file:
+
+```
+<models_root>/<directory>/
+    model_config.json
+    model.onnx                 # or the single .onnx file named in network.files
+    selected_tags.csv          # or tags_csv.file_name / selected_tags*.csv fallback
+```
+
+How `discover_models(models_roots, pixai_model_dir)` finds entries:
+
+- Roots are scanned in order (`models_root`, then optional `resource_root`).
+  Only **immediate child directories** containing a regular `model_config.json`
+  are considered, in directory-name order within each root. If the same
+  directory name exists in multiple roots, the first root wins. `model_dir` is
+  always `<models_root>/<directory>` (the first/user-writable root), even when
+  the config itself was read from `resource_root`.
+- `model_config.json` must be a UTF-8 JSON object. An unreadable/invalid JSON
+  file, non-object, invalid `model_id`, unknown `model_type`, or duplicate
+  `model_id` is skipped (with a debug log).
+- `model_id` (optional): defaults to the directory name; must be a non-empty
+  string after trimming; the first duplicate wins. `pixai-tagger-v0.9` is the
+  reserved synthesized pseudo-entry (no `model_config.json` on disk); a
+  manifest using that ID is skipped as a duplicate.
+- `model_type` (optional): defaults to `"tagger"` and accepts only `"tagger"` /
+  `"captioner"`. Set `"tagger"` (or omit) for a tagger; a captioner entry is
+  rejected by `build_tagger` as `unsupported`.
+- `model_name` (optional): display name string; defaults to `model_id` when
+  omitted, non-string, or blank.
+- **Display order**: listed IDs use the curated order in
+  `_MODEL_DISPLAY_ORDER`: `pixai-tagger-v1.0`, `pixai-tagger-v0.9`,
+  `wd_eva02_large_v3`, `oppaioracle_v1_1`, `camie_tagger_v2`,
+  `cl_tagger_1_02`, `cl_tagger_v2_01a`, `wd14_convnextv2`,
+  `wd_eva02_2026_canary`, `florence2_base_ft`. Any `model_id` not in that list
+  is accepted and sorted **after all listed IDs, alphabetically by
+  `model_id`** (`order.get(id, len(order)), id`). The relative order among
+  unlisted IDs can therefore change when another unlisted ID is added; adding a
+  model does not change the position of listed IDs.
+- `manual_download` (optional, truthy): hides the entry until all files declared
+  in `network.files` are present. When truthy, `network.files` must be a
+  non-empty object and every key must exist as a file under the resolved model
+  directory (`<models_root>/<directory>/<filename>`); otherwise the model is
+  omitted from `discover_models` (debug log). Once complete it behaves like any
+  other model.
+
+Manifest keys read by the tagger engine (only these keys have read sites in
+`tagger_engine`; consumer-only metadata such as `license`, `ui.supports_*`, or
+`tags_csv.default_category` is not read by this package):
+
+- **`network` / `network.files`** (object mapping filename to URL string): the
+  engine reads the mapping keys as the declared download/required file names;
+  values are used by the consumer/downloader. For ONNX resolution
+  (`primary_onnx_file_name`): exactly one key ending in `.onnx` is used; if
+  there are zero or multiple such keys, `"model.onnx"` is used when present,
+  otherwise the fallback is `"model.onnx"` (with a debug log). ONNX and
+  `tags_csv.file_name` must be safe single path components: non-empty string,
+  not `.` or `..`, and containing no `/`, `\`, or `:`; unsafe names make
+  `build_tagger` return `kind="error"`.
+- **`inference`** (object; missing/non-object means all defaults):
+
+  | Key | Type / allowed values | Default | Behavior on invalid value |
+  |---|---|---|---|
+  | `input_size` | positive integer (not bool) | `448` | falls back to 448 and records `unsupported_reason` |
+  | `layout` | `"nchw"` or `"nhwc"` | `"nchw"` | raises `ValueError` (build result `error`) |
+  | `channel_order` | `"rgb"` or `"bgr"` | `"rgb"` | raises `ValueError` (build result `error`) |
+  | `rescale_to_unit` | boolean | `true` | falls back to `true` and records `unsupported_reason` |
+  | `pad_color_rgb` | list/tuple of 3 integers 0–255; `null` also accepted | `[0, 0, 0]` | falls back to default and records `unsupported_reason` |
+  | `alpha_background_rgb` | list/tuple of 3 integers 0–255, or `null` | `[255, 255, 255]` | falls back to white and records `unsupported_reason`; `null` disables alpha flattening and uses `convert("RGB")` |
+  | `normalize_mean`, `normalize_std` | each `null` or list/tuple of exactly 3 non-bool numbers | `[0.485, 0.456, 0.406]`, `[0.229, 0.224, 0.225]` | wrong type/length raises `ValueError` (`error`); non-finite values or `std <= 0` disable both (set `null`) and record `unsupported_reason`; if either is `null`, normalization is skipped |
+  | `extra_inputs` | list/tuple of strings | `[]` | falls back to `[]` and records `unsupported_reason`; the only generated extra input is `padding_mask` (bool, `[N, input_size, input_size]`); any other name makes the session `unsupported` |
+  | `output_name` | string or `null` (stored as `InferenceConfig.output_name_hint`) | `null` | non-string falls back to `null` and records `unsupported_reason` |
+  | `output_activation` | `"sigmoid"` or `"none"` | `"sigmoid"` | raises `ValueError` (`error`) |
+  | `resampling` | `nearest`, `bilinear`, `bicubic`, `lanczos`, `box`, `hamming` (case/outer whitespace ignored for validation; original string kept) | `"lanczos"` | unknown/invalid falls back to `lanczos` and records `unsupported_reason` |
+  | `max_batch` | omitted = no cap; positive integer (all classes); or object with only `"gpu"`/`"cpu"` keys and positive integer values; `{}` = no cap | omitted (no cap) | explicit `null`, unknown keys, non-positive/non-integer/bool values disable the cap and record `unsupported_reason` |
+
+  `max_batch` caps automatic and explicit batch settings in the pipeline entry
+  points (`run_tagging`, `collect_tag_results`, `iter_tag_results`); direct
+  low-level calls (`infer_prepared`, `infer_prepared_scores`, `infer_batch`) are
+  not clamped. A fixed ONNX batch dimension takes precedence over the declared
+  cap in the pipeline (see the example in the `max_batch` bullet above).
+  `output_name` resolution order: use the hint if it is present in session
+  outputs; otherwise if there is exactly one output use it; otherwise try
+  `"prediction"` then `"logits"`; if still ambiguous the tagger is
+  `unsupported` (`出力テンソルを特定できません`).
+- **`tags_csv`** (object; missing/non-object means defaults):
+  - `file_name` (optional string): safe single path component resolved relative
+    to the model directory. Unsafe name -> `kind="error"`; missing file ->
+    `kind="missing"`. If omitted or empty, the engine searches the model
+    directory in order: `selected_tags.csv`, `selected_tags_v3.csv`,
+    `selected_tags_v3c.csv`, then sorted `selected_tags*.csv`; the first
+    existing file is used.
+  - `format` (default `"pixai6col"`): one of `pixai6col`, `simple3col`,
+    `wd4col`, `idx_json`, `pixai_v1_config`, `camie_metadata_json`. The builder
+    does not validate this value; an unknown format fails in
+    `load_selected_tags` with `ValueError` (build result `error`). Loader shapes:
+    - `pixai6col`: CSV with header skipped; columns by zero-based index: name
+      at 2, category at 3, count at 4 (non-integer/blank -> `None`), IPS JSON
+      list at 5.
+    - `simple3col`: header skipped; name at 1, category at 2.
+    - `wd4col`: header skipped; name at 1, category at 2, count at 3.
+    - `idx_json`: JSON index mapping in v1 form (`{"<idx>": {"tag": ..., "category": ...}}`),
+      v2 form (`idx_to_tag` / `tag_to_category` / optional `idx_to_category`),
+      a list of `{"tag"|"name": ..., "category": ...}`, or a dict with a `tags`
+      list; numeric index keys must be contiguous from 0 and duplicates are
+      rejected.
+    - `pixai_v1_config`: JSON object with ordered `tags` list and
+      `tags_split` list of `[category_name, count]` pairs covering all tags.
+    - `camie_metadata_json`: JSON with
+      `dataset_info.tag_mapping.idx_to_tag` and `tag_to_category` (contiguous
+      numeric indices).
+    Category names are matched case-insensitively; an unrecognized category is
+    mapped to `general` so tag rows are never dropped.
+- **`ui`** (object; defaults apply for missing keys):
+  - `categories`: list of category name strings (default
+    `["general", "character"]`); recognized names are `general`, `character`,
+    `rating`, `copyright`, `artist`, `meta`, `model`, `quality`, `year`,
+    `style`. These select which categories are seeded; in enum-keyed seeding an
+    unknown name is skipped.
+  - `default_threshold`: number; fallback threshold for categories without a
+    category-specific value; default `0.40` for `general`, otherwise `0.50`
+    (with the character rule below).
+  - `default_character_threshold`: number; character override; precedence is
+    `default_thresholds["character"]` (if present) -> this key ->
+    `default_threshold` -> `0.85`.
+  - `default_thresholds`: object mapping category name to number; highest
+    precedence per category (checked before `default_threshold` /
+    `default_character_threshold`).
+  - `default_limits`: object mapping category name to integer; highest
+    precedence per-category max-tag limit (fallbacks: `general` 55,
+    `character` 1, others 0).
+
+Example manifest for a manually downloaded tagger:
+
+```json
+{
+  "model_id": "my-tagger",
+  "model_name": "My Tagger",
+  "model_type": "tagger",
+  "manual_download": true,
+  "network": {
+    "files": {
+      "model.onnx": "https://example.invalid/my-tagger/model.onnx",
+      "selected_tags.csv": "https://example.invalid/my-tagger/selected_tags.csv"
+    }
+  },
+  "inference": {
+    "input_size": 448,
+    "layout": "nchw",
+    "channel_order": "rgb",
+    "rescale_to_unit": true,
+    "pad_color_rgb": [0, 0, 0],
+    "alpha_background_rgb": [255, 255, 255],
+    "normalize_mean": [0.485, 0.456, 0.406],
+    "normalize_std": [0.229, 0.224, 0.225],
+    "extra_inputs": [],
+    "output_name": null,
+    "output_activation": "sigmoid",
+    "resampling": "lanczos",
+    "max_batch": {"gpu": 2, "cpu": 1}
+  },
+  "tags_csv": {
+    "file_name": "selected_tags.csv",
+    "format": "pixai6col"
+  },
+  "ui": {
+    "categories": ["general", "character"],
+    "default_threshold": 0.40,
+    "default_character_threshold": 0.85,
+    "default_thresholds": {"general": 0.40},
+    "default_limits": {"general": 55, "character": 1}
+  }
+}
+```
+
+What configuration cannot express (these require code changes, not another
+manifest key): arbitrary preprocessing steps or image transforms (only the
+fixed Pillow decode/EXIF/alpha-flatten/aspect-fit resize/center-pad sequence
+above; normalization is a 3-element mean/std only); extra model inputs other
+than the generated `padding_mask` (an unknown extra input name makes the tagger
+unsupported); a different tag-file syntax (only the six formats above exist);
+a different output contract (the main input must be 4D `tensor(float)` with 3
+channels and fixed spatial dimensions matching `input_size`; fixed batch must
+be <= 64; the selected output must be a 2D score tensor whose runtime rows equal
+the batch and columns are at least the tag count, with float/float16/double/
+integer/bool metadata accepted; activations are only `sigmoid` and `none`;
+extra columns beyond the tag count are ignored); and changing the curated
+display-order position of an ID requires updating `_MODEL_DISPLAY_ORDER` in the
+engine. A model with special preprocessing or an incompatible output format
+needs a carefully reviewed engine extension rather than guessing new manifest
+fields.
+
+### tagger モデルの追加方法（日本語）
+
+新しい tagger モデルは、下記の前処理・出力契約に収まる範囲ならエンジン側の
+コード変更なしで追加できます。models ルート直下にディレクトリを作り、
+`model_config.json`、ONNX ファイル、タグファイルを置きます:
+
+```
+<models_root>/<directory>/
+    model_config.json
+    model.onnx                 # または network.files で指定した唯一の .onnx
+    selected_tags.csv          # または tags_csv.file_name / selected_tags*.csv
+```
+
+`discover_models(models_roots, pixai_model_dir)` の列挙規則:
+
+- ルートは指定順（`models_root`、必要なら `resource_root`）に走査します。
+  各ルート直下の**直接の子ディレクトリ**だけをディレクトリ名順に調べ、
+  通常ファイル `model_config.json` があるものだけを対象にします。同じ
+  ディレクトリ名が複数ルートにある場合は先のルートを採用し、`model_dir` は
+  常に `<models_root>/<directory>`（先頭のユーザー書き込み可能ルート）です
+  （`resource_root` から読んだ設定でも同じ）。
+- `model_config.json` は UTF-8 の JSON オブジェクトである必要があります。
+  読めない/不正 JSON、オブジェクト以外、不正な `model_id`、未知の
+  `model_type`、重複 `model_id` はデバッグログを残して列挙から除外されます。
+- `model_id`（任意）: 省略時はディレクトリ名。前後空白除去後の非空文字列が
+  必要で、重複時は最初の1件だけ採用。`pixai-tagger-v0.9` はコード内で合成
+  される予約済み疑似エントリ（ディスク上の `model_config.json` 不要）で、
+  同じ ID のマニフェストは重複として除外されます。
+- `model_type`（任意）: 既定は `"tagger"`、`"tagger"` / `"captioner"` のみ
+  有効。tagger では `"tagger"` 指定または省略にします（captioner エントリは
+  `build_tagger` で `unsupported` になります）。
+- `model_name`（任意）: 表示名の文字列。省略・文字列以外・空白のみなら
+  `model_id` にフォールバックします。
+- **表示順**: 登録済み ID は `_MODEL_DISPLAY_ORDER` の固定順
+  （`pixai-tagger-v1.0`, `pixai-tagger-v0.9`, `wd_eva02_large_v3`,
+  `oppaioracle_v1_1`, `camie_tagger_v2`, `cl_tagger_1_02`,
+  `cl_tagger_v2_01a`, `wd14_convnextv2`, `wd_eva02_2026_canary`,
+  `florence2_base_ft`）に並びます。リストに無い `model_id` も追加可能で、
+  **全登録 ID の後ろに `model_id` の昇順**（`order.get(id, len(order)), id`）
+  で並びます。未登録 ID 同士の相対順は別の未登録 ID 追加で変わり得ますが、
+  登録済み ID の位置は変わりません。
+- `manual_download`（任意、真値）: 真の間は `network.files` に宣言した全
+  ファイルが揃うまでエントリを表示しません。真の場合は `network.files` が
+  非空オブジェクトで、その全キーが解決後のモデルディレクトリ
+  （`<models_root>/<directory>/<filename>`）にファイルとして存在する必要が
+  あります。1つでも欠ける・`network.files` が無い/空なら列挙から隠され
+  ます（デバッグログ）。揃えば通常モデルと同じように表示・構築されます。
+
+tagger エンジンが実際に読むマニフェストキー（`tagger_engine` 内に読み取り
+箇所があるキーだけを記載します。`license`、`ui.supports_*`、
+`tags_csv.default_category` などの利用側メタデータは本パッケージでは読み
+ません）:
+
+- **`network` / `network.files`**（ファイル名 → URL 文字列のオブジェクト）:
+  エンジンはダウンロード/必須ファイル名としてキーを読み、値は利用側の
+  ダウンローダー向けです。ONNX 解決（`primary_onnx_file_name`）は、キーの
+  うち `.onnx` で終わるものがちょうど1件ならそれを採用し、0件または複数件
+  なら `"model.onnx"` があればそれを、無ければ `"model.onnx"` にフォール
+  バックします（デバッグログ）。ONNX 名と `tags_csv.file_name` は安全な単一
+  パス要素（空でない文字列、`.`/`..` 以外、`/`・`\`・`:` を含まない）が
+  必要で、不正なら `build_tagger` は `kind="error"` を返します。
+- **`inference`**（オブジェクト。無い/オブジェクト以外なら全項目既定値）:
+
+  | キー | 型・許容値 | 既定値 | 不正時の挙動 |
+  |---|---|---|---|
+  | `input_size` | 正の整数（bool 不可） | `448` | 448 に戻し `unsupported_reason` を記録 |
+  | `layout` | `"nchw"` / `"nhwc"` | `"nchw"` | `ValueError`（構築結果 `error`） |
+  | `channel_order` | `"rgb"` / `"bgr"` | `"rgb"` | `ValueError`（`error`） |
+  | `rescale_to_unit` | 真偽値 | `true` | `true` に戻し `unsupported_reason` |
+  | `pad_color_rgb` | 0–255 の整数3要素の配列/タプル、`null` も可 | `[0, 0, 0]` | 既定値に戻し `unsupported_reason` |
+  | `alpha_background_rgb` | 0–255 の整数3要素の配列/タプル、または `null` | `[255, 255, 255]` | 白に戻し `unsupported_reason`。`null` は透過合成を行わず `convert("RGB")` |
+  | `normalize_mean`, `normalize_std` | 各 `null` または非 bool 数値3要素の配列/タプル | `[0.485, 0.456, 0.406]`, `[0.229, 0.224, 0.225]` | 型/要素数不正は `ValueError`（`error`）。非有限・`std <= 0` は両方 `null` にして正規化無効＋`unsupported_reason`。どちらかが `null` なら正規化なし |
+  | `extra_inputs` | 文字列の配列/タプル | `[]` | `[]` に戻し `unsupported_reason`。エンジンが生成できる追加入力は `padding_mask`（bool、`[N, input_size, input_size]`）のみで、それ以外の名前はセッション `unsupported` |
+  | `output_name` | 文字列または `null`（`InferenceConfig.output_name_hint` に保持） | `null` | 文字列以外は `null` に戻し `unsupported_reason` |
+  | `output_activation` | `"sigmoid"` / `"none"` | `"sigmoid"` | `ValueError`（`error`） |
+  | `resampling` | `nearest` / `bilinear` / `bicubic` / `lanczos` / `box` / `hamming`（検証時は大小文字・前後空白を無視、保持は元文字列） | `"lanczos"` | 未知/不正は `lanczos` に戻し `unsupported_reason` |
+  | `max_batch` | 省略=上限なし、正の整数=全クラス、`"gpu"`/`"cpu"` のみのキーと正の整数値のオブジェクト、`{}`=上限なし | 省略（上限なし） | 明示 `null`、未知キー、非正/非整数/bool は上限なしにして `unsupported_reason` |
+
+  `max_batch` はパイプライン入口（`run_tagging`、`collect_tag_results`、
+  `iter_tag_results`）の自動・明示 batch の両方に上限として効きます。低水準
+  呼び出し（`infer_prepared`、`infer_prepared_scores`、`infer_batch`）は
+  クランプしません。ONNX の固定 batch 次元がある場合はパイプラインで宣言
+  上限より固定次元が優先されます。`output_name` の解決順は、ヒントがセッション
+  出力に存在すれば採用、無ければ出力が1件ならそれ、複数なら `"prediction"` →
+  `"logits"` の順で探し、特定できなければ `unsupported`
+  （`出力テンソルを特定できません`）です。
+- **`tags_csv`**（オブジェクト。無い/オブジェクト以外なら既定値）:
+  - `file_name`（任意文字列）: モデルディレクトリ基準の安全な単一パス要素。
+    不正名は `kind="error"`、ファイル欠落は `kind="missing"`。省略/空なら
+    モデルディレクトリを `selected_tags.csv` → `selected_tags_v3.csv` →
+    `selected_tags_v3c.csv` → 名前順の `selected_tags*.csv` の順で検索し、
+    最初に見つかった既存ファイルを使います。
+  - `format`（既定 `"pixai6col"`）: `pixai6col`、`simple3col`、`wd4col`、
+    `idx_json`、`pixai_v1_config`、`camie_metadata_json` のいずれか。設定
+    ビルダーでは検証されず、未知の名前は `load_selected_tags` で `ValueError`
+    （構築結果 `error`）になります。各形式:
+    - `pixai6col`: ヘッダー行を読み飛ばす CSV。0 始まりで列2=タグ名、列3=カテゴリ、列4=件数（空/非整数は `None`）、列5=IPS の JSON 配列。
+    - `simple3col`: ヘッダー読み飛ばし、列1=タグ名、列2=カテゴリ。
+    - `wd4col`: ヘッダー読み飛ばし、列1=タグ名、列2=カテゴリ、列3=件数。
+    - `idx_json`: v1 形式（`{"<idx>": {"tag": ..., "category": ...}}`）、v2 形式（`idx_to_tag` / `tag_to_category` / 任意の `idx_to_category`）、`{"tag"|"name": ..., "category": ...}` の配列、または `tags` 配列を持つオブジェクト。数値インデックスは 0 から連番で、重複キーは拒否。
+    - `pixai_v1_config`: 順序付き `tags` 配列と、全タグを覆う `[category_name, count]` の `tags_split` 配列を持つ JSON。
+    - `camie_metadata_json`: `dataset_info.tag_mapping.idx_to_tag` と `tag_to_category`（連番数値インデックス）を持つ JSON。
+    カテゴリ名は大小文字を無視して照合し、未知カテゴリは行を落とさず
+    `general` に割り当てます。
+- **`ui`**（オブジェクト。無いキーは既定値）:
+  - `categories`: カテゴリ名文字列の配列（既定 `["general", "character"]`）。認識名は `general`, `character`, `rating`, `copyright`, `artist`, `meta`, `model`, `quality`, `year`, `style`。列挙対象カテゴリを選び、enum キー生成では未知名を無視します。
+  - `default_threshold`: 数値。カテゴリ別値が無い場合の既定しきい値。`general` は既定 `0.40`、それ以外は `0.50`（`character` は次項優先）。
+  - `default_character_threshold`: 数値。`character` 用上書き。優先順位は `default_thresholds["character"]` → 本キー → `default_threshold` → `0.85`。
+  - `default_thresholds`: カテゴリ名 → 数値のオブジェクト。カテゴリ別の最優先しきい値（`default_threshold` 等より先に参照）。
+  - `default_limits`: カテゴリ名 → 整数のオブジェクト。カテゴリ別の最優先最大タグ数（既定値: `general` 55、`character` 1、その他 0）。
+
+手動ダウンロード用 tagger のマニフェスト例:
+
+```json
+{
+  "model_id": "my-tagger",
+  "model_name": "My Tagger",
+  "model_type": "tagger",
+  "manual_download": true,
+  "network": {
+    "files": {
+      "model.onnx": "https://example.invalid/my-tagger/model.onnx",
+      "selected_tags.csv": "https://example.invalid/my-tagger/selected_tags.csv"
+    }
+  },
+  "inference": {
+    "input_size": 448,
+    "layout": "nchw",
+    "channel_order": "rgb",
+    "rescale_to_unit": true,
+    "pad_color_rgb": [0, 0, 0],
+    "alpha_background_rgb": [255, 255, 255],
+    "normalize_mean": [0.485, 0.456, 0.406],
+    "normalize_std": [0.229, 0.224, 0.225],
+    "extra_inputs": [],
+    "output_name": null,
+    "output_activation": "sigmoid",
+    "resampling": "lanczos",
+    "max_batch": {"gpu": 2, "cpu": 1}
+  },
+  "tags_csv": {
+    "file_name": "selected_tags.csv",
+    "format": "pixai6col"
+  },
+  "ui": {
+    "categories": ["general", "character"],
+    "default_threshold": 0.40,
+    "default_character_threshold": 0.85,
+    "default_thresholds": {"general": 0.40},
+    "default_limits": {"general": 55, "character": 1}
+  }
+}
+```
+
+config で表現できない範囲（新しいマニフェストキーではなくコード拡張が
+必要なもの）: 任意の前処理・画像変換（上記の固定 Pillow デコード / EXIF /
+alpha 合成 / 縦横比維持 resize / 中央パディング列以外は不可、正規化も
+3要素 mean/std のみ）；生成済み `padding_mask` 以外の追加入力（未知の
+追加入力名は tagger を `unsupported` にします）；上記6形式以外のタグ
+ファイル構文；異なる出力契約（主入力は 4 次元 `tensor(float)`、3 チャネル、
+固定空間次元は `input_size` と一致、固定 batch は 64 以下；選択出力は
+2 次元スコアテンソルで実行時行数=バッチ、列数>=タグ数、メタデータ型は
+float/float16/double/整数/bool を許容、活性化は `sigmoid` と `none` のみ、
+タグ数超過列は無視）；および既存 ID の表示順位置の変更（エンジン内の
+`_MODEL_DISPLAY_ORDER` 更新が必要）。特殊な前処理や既存想定と違う出力形式の
+モデルは、新しい manifest 項目を推測で足すのではなく、エンジン側の拡張を
+レビュー付きで追加する必要があります。
+
+
 ## Public API contract
 
 This section is the contract. It is enforced by
