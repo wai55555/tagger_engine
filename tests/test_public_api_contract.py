@@ -463,6 +463,22 @@ def test_runtime_preparation_state_helpers_are_private():
         assert not hasattr(tagger_engine, name), name
 
 
+
+def test_japanese_readme_contract_section_covers_the_guaranteed_surface():
+    """README_ja.md の契約節が英語版と同じ保証名と正本宣言を持つこと。"""
+    english = (ROOT / "README.md").read_text(encoding="utf-8")
+    japanese = (ROOT / "README_ja.md").read_text(encoding="utf-8")
+    assert "README_ja.md" in english and "README.md" in japanese
+    assert "英語版 `README.md` を正本" in japanese
+    start = japanese.index("## 公開API契約")
+    end = japanese.find("\n## ", start + 1)
+    section = japanese[start:end if end != -1 else None]
+    missing = sorted(name for name in EXPECTED_ALL if f"`{name}`" not in section)
+    assert missing == [], f"README_ja.md contract section is missing: {missing}"
+    assert "英語版 `README.md` を正本" in japanese
+    assert (ROOT / "README.md").read_text(encoding="utf-8").count("[日本語](README_ja.md)") == 1
+    assert (ROOT / "README_ja.md").read_text(encoding="utf-8").count("[English](README.md)") == 1
+
 def test_bundled_readme_documents_lazy_onnxruntime_import():
     text = (ROOT / "tagger_engine" / "README.md").read_text(encoding="utf-8")
     assert "imports onnxruntime at import time" not in text

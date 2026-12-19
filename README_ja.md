@@ -13,25 +13,34 @@ ONNX タガーおよび Florence-2 キャプショナーエンジンです。モ
 
 ## インストール
 
+このパッケージは現在 PyPI に未公開です（`pip install tagger_engine` は解決
+しません）。この Git リポジトリから、必要な extra を付けた PEP 508 の direct
+reference でインストールします。現行リリースは `0.4.0`（タグ `v0.4.0`、コミット
+`166457f80e9aef08079c08ba5d56f3a494eb618d`）です:
+
 ```bash
-pip install "tagger_engine[cpu]"       # onnxruntime
-pip install "tagger_engine[gpu]"       # onnxruntime-gpu
-pip install "tagger_engine[directml]"  # onnxruntime-directml (Windows のみ)
-pip install "tagger_engine[cpu,captioner]"  # + captioner 用 tokenizers
+pip install "tagger_engine[cpu] @ git+https://github.com/wai55555/tagger_engine.git@v0.4.0"
+pip install "tagger_engine[gpu] @ git+https://github.com/wai55555/tagger_engine.git@v0.4.0"
+pip install "tagger_engine[directml] @ git+https://github.com/wai55555/tagger_engine.git@v0.4.0"
+pip install "tagger_engine[cpu,captioner] @ git+https://github.com/wai55555/tagger_engine.git@v0.4.0"
 ```
 
 `cpu` / `gpu` / `directml` extra は ONNX Runtime を `1.23.0` に固定します。
 別枠の `captioner` extra は `build_captioner` 用に `tokenizers==0.23.1` を
-追加し、基本インストールには含まれません。`requires-python = ">=3.10"`。
+追加し、基本インストールには含まれません。`requires-python = ">=3.10"` で
+上限は宣言されておらず、CI は Ubuntu/Windows の Python 3.10 と extra 解決
+（DirectML は Windows のみ）を検証します。`gpu` extra は対象 OS/Python に
+対応する `onnxruntime-gpu==1.23.0` wheel が必要で、モデル資産や追加ランタイム
+DLL は同梱しません。
 
 利用側はリリースタグ**と**そのタグが指すコミットの両方を固定します
 （[バージョニングと互換性ポリシー](#バージョニングと互換性ポリシー) 参照）:
 
 ```bash
-# タグ固定
-pip install "git+https://github.com/wai55555/tagger_engine.git@v0.2.1"
+# タグ固定（extra 付き）
+pip install "tagger_engine[cpu] @ git+https://github.com/wai55555/tagger_engine.git@v0.4.0"
 # コミット固定（同じリリース。タグ移動の影響を受けない）
-pip install "git+https://github.com/wai55555/tagger_engine.git@a19556f7cb0a195e93b62749a37da46b273705b8"
+pip install "tagger_engine[cpu] @ git+https://github.com/wai55555/tagger_engine.git@166457f80e9aef08079c08ba5d56f3a494eb618d"
 ```
 
 ## 使い方
@@ -43,7 +52,7 @@ import tagger_engine
 
 models = Path("models")
 built = tagger_engine.build_tagger(
-    "wd-eva02-large-tagger-v3", models, device="auto",
+    "wd_eva02_large_v3", models, device="auto",
 )
 if built.kind != "ok":
     # kind は機械可読な語彙、reason は人間可読な理由。
@@ -105,7 +114,12 @@ print(result.written, result.total)
 されません（モデル設定ヘルパー用）。モデル自身の値を使うには、例えば
 `seed_thresholds_limits(ui_cfg, as_enum=True)` が返すシード（未設定カテゴリの
 `1.1` / `0` の遮断済み既定値を含むカテゴリ別しきい値と上限）を明示的に
-渡します。
+渡します。エンジンはマニフェストの `ui` を自動では読みません。呼び出し側が
+`discover_models`/`get_model_entry` の `ModelEntry.config` から
+`ui_cfg = entry.config.get("ui", {})` を取り出す（または自前のマッピングを
+渡す）して `seed_thresholds_limits` / `thresholds_limits_for_tagger` へ渡します。
+`run_tagging`/`collect_tag_results` へ thresholds を渡さない場合は、`ui` の
+有無に関わらず上記のしきい値 `0.0` 挙動になります。
 
 `build_tagger` は `BuildResult`（`tagger`, `entry`, `reason`, `model_path`,
 `kind`）を返します。`kind` は `ok` / `missing` / `unknown_model` /
@@ -170,7 +184,7 @@ task_key = cfg.default_task
 prompt = cfg.tasks.get(task_key, "Describe with a paragraph what is shown in the image.")
 with Image.open(image_path) as opened:
     image = opened.copy()
-text, cancelled = captioner.generate(image, prompt, stop_checker=None)
+text, cancelled = captioner.generate(image, prompt, stop_checker=lambda: False)
 if not cancelled:
     ...  # 画像列の反復・書き込み・停止 UI は利用側
 ```
@@ -268,11 +282,12 @@ if not cancelled:
   manifest/`model_files` 未知キー、tokenizer/ONNX Runtime 例外文、`get_string`
   由来文字列を含む）です。型名取得や例外文字列化が失敗しても既定の有界名へ
   倒します。tokenizer の語彙サイズは 10,000,000 を上限とし、超過は有界な
-  `ImportError` にします。
+  `ImportError` にします。残りの tokenizer ファイル（`vocab.json`,
+  `merges.txt`, `tokenizer_config.json`, …）はエンジンが読みません。
 - **引数と直接構築**: `build_captioner(model_id, models_root, *, onnx_threads=0,
   resource_root=None, get_string=None, base_dir=None)` の `onnx_threads` は 4
   セッションの `intra_op_num_threads` 上限（0 は ORT 既定）、`resource_root` は
-  `models_root` の後に検索する同梱設定ルート、`get_string` はメッセージ差し替え、
+  `models_root` の後に検索する設定のみの同梱ルート、`get_string` はメッセージ差し替え、
   `base_dir` はランタイム準備へ渡す基準ディレクトリです。
   `Florence2Captioner(config, get_string=None, intra_op_num_threads=0, *,
   model_files=None, tokenizer_path=None, base_dir=None)` は `CaptionerConfig` から
@@ -280,7 +295,7 @@ if not cancelled:
   は `pathlib.Path` 必須。`build_captioner_config(model_dir, model_config)` も
   `pathlib.Path` と dict manifest 必須で、それ以外は `ValueError`）。
   `model_files` は役割ごとの ONNX パス、`tokenizer_path` は tokenizer パスの上書きで、
-  省略時は `config.model_dir` 配下の固定配置）。直接渡すモデルファイルと
+  省略時は `config.model_dir` 配下の固定配置です。直接渡すモデルファイルと
   tokenizer パスは FIFO・デバイスファイルを拒否し（既存の非通常ファイルは
   `ValueError`）、`model_files` は 4 役割名をキーとするマッピングで値はパス必須、
   `tokenizer_path` と `base_dir` はパス必須（bytes を返す PathLike は拒否）、
@@ -312,7 +327,8 @@ if not cancelled:
   要求します（余剰 KV 層は拒否）。残り 3 セッション（vision encoder は
   `pixel_values`、embedding は `input_ids`、encoder は `inputs_embeds` と
   `attention_mask`）は必須入力名と 3 出力（image features / token embeddings /
-  encoder hidden state）を構築時に照合します。可変長の sequence 次元は入力では
+  encoder hidden state）を構築時に照合します。3 出力は float テンソルで batch 1、
+  最終次元 `decoder_attention_heads * decoder_head_dim` が必要です。可変長の sequence 次元は入力では
   symbolic/動的必須（固定値・0 は拒否）、出力では symbolic または正の静的値
   （0 は拒否）とし、静的 logits は `(1, 1, vocab)`、present KV の系列次元は
   動的必須です。さらに比較可能な静的 int 次元と宣言 tensor 型を固定契約に
@@ -375,11 +391,23 @@ if not cancelled:
 resampling 検証は、未知の値を黙って受け入れていたことに依存していたマニフェスト
 には破壊的変更です。
 
+読み取るのは下記に文書化したキーだけです。tagger マニフェストの未知キー
+（トップレベル、`network`、`inference`、`tags_csv`、`ui`）は黙って無視されます
+（タイプミス検出なし。captioner ブロックは異なり未知キーを拒否します）。
+`build_inference_config` が理由を記録する場合に保持するのは**最初の1件**だけで
+（`unsupported_reason`）、`unsupported_reason` が非空なら `build_tagger` は
+`kind="unsupported"` を返します（tagger オブジェクトは存在しても推論に使用
+禁止）。`ValueError` を送出する検証エラー（`layout`、`channel_order`、
+`output_activation`、normalize ベクトルの型/要素数）は `build_tagger` が
+`kind="error"` を返します。
+
 - `inference.max_batch`（任意）はモデルの batch 上限を宣言します:
   - 正の整数は全 provider クラスに適用。
-  - オブジェクトは provider クラスを正の整数へ対応付けます: `"gpu"`（CUDA,
-    DirectML, TensorRT）と `"cpu"`（`CPUExecutionProvider`）。EP 単位のキーは
-    非対応で、1つの上限が `gpu` クラス全体を覆います。
+  - オブジェクトは provider クラスを正の整数へ対応付けます: `"gpu"`
+    （`CUDAExecutionProvider`, `DmlExecutionProvider`,
+    `TensorRTExecutionProvider`/`TensorrtExecutionProvider`）と `"cpu"`
+    （それ以外すべて。`CPUExecutionProvider` と未知/未登録 EP を含む）。
+    EP 単位のキーは非対応で、1つの上限が `gpu` クラス全体を覆います。
   - キー省略は上限なし。キーの存在自体が検証対象で、明示 `null`、未知キー、
     非正/非整数（bool を含む）は不正となり `unsupported_reason` へ報告されます。
     空オブジェクト `{}` は上限なしとして受理され、片方のクラスだけを書いた
@@ -428,21 +456,31 @@ resampling 検証は、未知の値を黙って受け入れていたことに依
     selected_tags.csv          # または tags_csv.file_name / selected_tags*.csv
 ```
 
-`discover_models(models_roots, pixai_model_dir)` の列挙規則:
+`discover_models(models_roots, pixai_model_dir, *, include_missing_pixai=True)`
+の列挙規則（`models_roots` は優先順のルートパス列で、`resource_root` という
+キーワードはありません。`build_tagger` がリソースルート指定時に
+`[models_root, resource_root]` を渡します）:
 
 - ルートは指定順（`models_root`、必要なら `resource_root`）に走査します。
   各ルート直下の**直接の子ディレクトリ**だけをディレクトリ名順に調べ、
-  通常ファイル `model_config.json` があるものだけを対象にします。同じ
-  ディレクトリ名が複数ルートにある場合は先のルートを採用し、`model_dir` は
-  常に `<models_root>/<directory>`（先頭のユーザー書き込み可能ルート）です
-  （`resource_root` から読んだ設定でも同じ）。
-- `model_config.json` は UTF-8 の JSON オブジェクトである必要があります。
-  読めない/不正 JSON、オブジェクト以外、不正な `model_id`、未知の
-  `model_type`、重複 `model_id` はデバッグログを残して列挙から除外されます。
+  通常ファイル `model_config.json` があるものだけを対象にします。ディレクトリ名は
+  先のルートで通常ファイル `model_config.json` を持つものが見つかった時点で
+  **JSON を解析する前**に seen として予約されます。そのため先のルートの
+  読めない/不正 JSON やオブジェクト以外のファイルでも、後続ルートの同名の
+  正常ディレクトリを隠します（`model_config.json` の無いディレクトリは名前を
+  予約しません）。`model_dir` は常に `<models_root>/<directory>`（先頭の
+  ユーザー書き込み可能ルート）で、設定を `resource_root`（設定のみの同梱ルート）
+  から読んだ場合も同じです。
+- `model_config.json` は BOM 無しの UTF-8 JSON オブジェクトである必要が
+  あります（BOM 付きは解析失敗）。読めない/不正 JSON、オブジェクト以外、不正な
+  `model_id`、未知の `model_type`、重複 `model_id` は除外されます。除外時の
+  デバッグログは `set_log_fn` で注入した logger にだけ出し、未注入なら無言です。
 - `model_id`（任意）: 省略時はディレクトリ名。前後空白除去後の非空文字列が
-  必要で、重複時は最初の1件だけ採用。`pixai-tagger-v0.9` はコード内で合成
-  される予約済み疑似エントリ（ディスク上の `model_config.json` 不要）で、
-  同じ ID のマニフェストは重複として除外されます。
+  必要で、重複判定は既に採用（列挙）された ID 集合に対して行います。
+  `pixai-tagger-v0.9` はコード内で合成される疑似エントリ（ディスク上の
+  `model_config.json` 不要）が予約します。未知の `model_type` でスキップされた
+  項目や `manual_download` 未完了で隠れた項目は seen ID に追加されないため、
+  後続の同じ `model_id` は採用され得ます。
 - `model_type`（任意）: 既定は `"tagger"`、`"tagger"` / `"captioner"` のみ
   有効。tagger では `"tagger"` 指定または省略にします（captioner エントリは
   `build_tagger` で `unsupported` になります）。
@@ -461,10 +499,13 @@ resampling 検証は、未知の値を黙って受け入れていたことに依
   非空オブジェクトで、その全キーが解決後のモデルディレクトリ
   （`<models_root>/<directory>/<filename>`）にファイルとして存在する必要が
   あります。1つでも欠ける・`network.files` が無い/空なら列挙から隠され
-  ます（デバッグログ）。揃えば通常モデルと同じように表示・構築されます。
+  ます（デバッグログ）。列挙時は必須ファイル名に安全な単一パス要素の検査を
+  行わないため、サブディレクトリや区切りを含むキーでもファイルが存在すれば
+  列挙を通過し得ますが、その名前が ONNX/タグファイルとして選ばれると構築時に
+  `kind="error"` になります。揃えば通常モデルと同じように表示・構築されます。
 
 tagger エンジンが実際に読むマニフェストキー（`tagger_engine` 内に読み取り
-箇所があるキーだけを記載します。`license`、`ui.supports_*`、
+箇所があるキーだけを記載します。`license`、`ui.*`、
 `tags_csv.default_category` などの利用側メタデータは本パッケージでは読み
 ません）:
 
@@ -484,14 +525,14 @@ tagger エンジンが実際に読むマニフェストキー（`tagger_engine` 
   | `layout` | `"nchw"` / `"nhwc"` | `"nchw"` | `ValueError`（構築結果 `error`） |
   | `channel_order` | `"rgb"` / `"bgr"` | `"rgb"` | `ValueError`（`error`） |
   | `rescale_to_unit` | 真偽値 | `true` | `true` に戻し `unsupported_reason` |
-  | `pad_color_rgb` | 0–255 の整数3要素の配列/タプル、`null` も可 | `[0, 0, 0]` | 既定値に戻し `unsupported_reason` |
-  | `alpha_background_rgb` | 0–255 の整数3要素の配列/タプル、または `null` | `[255, 255, 255]` | 白に戻し `unsupported_reason`。`null` は透過合成を行わず `convert("RGB")` |
+  | `pad_color_rgb` | 0–255 の整数3要素の配列/タプル、`null` も可（`null` は省略と同一） | `[0, 0, 0]` | 既定値に戻し `unsupported_reason` |
+  | `alpha_background_rgb` | 0–255 の整数3要素の配列/タプル、または `null` | `[255, 255, 255]` | 白に戻し `unsupported_reason`。`null` は透過合成を行わず `convert("RGB")`（`pad_color_rgb` と意味が異なる） |
   | `normalize_mean`, `normalize_std` | 各 `null` または非 bool 数値3要素の配列/タプル | `[0.485, 0.456, 0.406]`, `[0.229, 0.224, 0.225]` | 型/要素数不正は `ValueError`（`error`）。非有限・`std <= 0` は両方 `null` にして正規化無効＋`unsupported_reason`。どちらかが `null` なら正規化なし |
-  | `extra_inputs` | 文字列の配列/タプル | `[]` | `[]` に戻し `unsupported_reason`。エンジンが生成できる追加入力は `padding_mask`（bool、`[N, input_size, input_size]`）のみで、それ以外の名前はセッション `unsupported` |
+  | `extra_inputs` | 文字列の配列/タプル | `[]` | `[]` に戻し `unsupported_reason`。エンジンが生成できる追加入力は `padding_mask` のみで、それ以外の宣言名はセッション `unsupported`（下記の追加入力規則参照） |
   | `output_name` | 文字列または `null`（`InferenceConfig.output_name_hint` に保持） | `null` | 文字列以外は `null` に戻し `unsupported_reason` |
   | `output_activation` | `"sigmoid"` / `"none"` | `"sigmoid"` | `ValueError`（`error`） |
   | `resampling` | `nearest` / `bilinear` / `bicubic` / `lanczos` / `box` / `hamming`（検証時は大小文字・前後空白を無視、保持は元文字列） | `"lanczos"` | 未知/不正は `lanczos` に戻し `unsupported_reason` |
-  | `max_batch` | 省略=上限なし、正の整数=全クラス、`"gpu"`/`"cpu"` のみのキーと正の整数値のオブジェクト、`{}`=上限なし | 省略（上限なし） | 明示 `null`、未知キー、非正/非整数/bool は上限なしにして `unsupported_reason` |
+  | `max_batch` | 省略=上限なし、正の整数=全クラス、`"gpu"`/`"cpu"` のみのキーと正の整数値のオブジェクト（`"cpu"` は未知 EP を含む GPU 以外すべて）、`{}`=上限なし | 省略（上限なし） | 明示 `null`、未知キー、非正/非整数/bool は上限なしにして `unsupported_reason` |
 
   `max_batch` はパイプライン入口（`run_tagging`、`collect_tag_results`、
   `iter_tag_results`）の自動・明示 batch の両方に上限として効きます。低水準
@@ -501,30 +542,66 @@ tagger エンジンが実際に読むマニフェストキー（`tagger_engine` 
   出力に存在すれば採用、無ければ出力が1件ならそれ、複数なら `"prediction"` →
   `"logits"` の順で探し、特定できなければ `unsupported`
   （`出力テンソルを特定できません`）です。
+
+  追加入力・セッション形状規則（構築時と初回推論）:
+  - 主画像入力はセッション入力の**先頭**（`inputs[0]`）であり、名前が
+    `padding_mask` であってはなりません。4次元 `tensor(float)`、固定 channel
+    次元は 3（固定時）、固定空間次元は `input_size` と一致（固定時）、固定
+    batch 次元は 64 以下が必要です。違反は tagger を `unsupported` にします。
+  - `extra_inputs` に `padding_mask` を宣言した場合、セッションに同名入力が
+    必要です。メタデータが宣言されていれば `tensor(bool)`、3次元、固定空間
+    次元は `input_size` と一致、固定 batch 次元があれば主入力の固定 batch と
+    一致が必要です。欠落・不一致は構築時 `unsupported` です。エンジンは画像の
+    貼り付け領域を `False`、パディング領域を `True` とする bool マスクを生成
+    します。
+  - `extra_inputs` に `padding_mask` 以外の名前を宣言すると構築時
+    `unsupported`（`コードが生成できない追加入力が指定されています`）です。
+  - セッション側に `extra_inputs` で宣言していない追加入力（先頭以外）がある
+    場合、構築は `ok` になり得ますが、初回推論が成功する前に推論失敗すると
+    （単一項目・固定 batch の失敗、または分割再試行の最終失敗）、パイプラインは
+    tagger を `unsupported_reason = 生成対象外の必須セッション入力があり推論
+    できません` にし、`stats["final_cap"] = 0` にして停止します。未宣言入力は
+    供給されません。
 - **`tags_csv`**（オブジェクト。無い/オブジェクト以外なら既定値）:
   - `file_name`（任意文字列）: モデルディレクトリ基準の安全な単一パス要素。
-    不正名は `kind="error"`、ファイル欠落は `kind="missing"`。省略/空なら
-    モデルディレクトリを `selected_tags.csv` → `selected_tags_v3.csv` →
-    `selected_tags_v3c.csv` → 名前順の `selected_tags*.csv` の順で検索し、
-    最初に見つかった既存ファイルを使います。
+    真値の不正名は `kind="error"`、ファイル欠落は `kind="missing"`。
+    `null`・`false`・その他の偽値は省略扱いとなり下記検索へ落ちます。
+    省略/空ならモデルディレクトリを `selected_tags.csv` →
+    `selected_tags_v3.csv` → `selected_tags_v3c.csv` → 名前順の
+    `selected_tags*.csv` の順で検索し、最初に見つかった既存ファイルを使います。
   - `format`（既定 `"pixai6col"`）: `pixai6col`、`simple3col`、`wd4col`、
-    `idx_json`、`pixai_v1_config`、`camie_metadata_json` のいずれか。設定
-    ビルダーでは検証されず、未知の名前は `load_selected_tags` で `ValueError`
-    （構築結果 `error`）になります。各形式:
+    `idx_json`、`pixai_v1_config`、`camie_metadata_json` との完全一致
+    （大小文字変換・前後空白除去なし）。設定ビルダーでは検証されず、未知の
+    名前は `load_selected_tags` で `ValueError`（構築結果 `error`）になります。
+    各形式:
     - `pixai6col`: ヘッダー行を読み飛ばす CSV。0 始まりで列2=タグ名、列3=カテゴリ、列4=件数（空/非整数は `None`）、列5=IPS の JSON 配列。
     - `simple3col`: ヘッダー読み飛ばし、列1=タグ名、列2=カテゴリ。
     - `wd4col`: ヘッダー読み飛ばし、列1=タグ名、列2=カテゴリ、列3=件数。
     - `idx_json`: v1 形式（`{"<idx>": {"tag": ..., "category": ...}}`）、v2 形式（`idx_to_tag` / `tag_to_category` / 任意の `idx_to_category`）、`{"tag"|"name": ..., "category": ...}` の配列、または `tags` 配列を持つオブジェクト。数値インデックスは 0 から連番で、重複キーは拒否。
     - `pixai_v1_config`: 順序付き `tags` 配列と、全タグを覆う `[category_name, count]` の `tags_split` 配列を持つ JSON。
     - `camie_metadata_json`: `dataset_info.tag_mapping.idx_to_tag` と `tag_to_category`（連番数値インデックス）を持つ JSON。
-    カテゴリ名は大小文字を無視して照合し、未知カテゴリは行を落とさず
-    `general` に割り当てます。
-- **`ui`**（オブジェクト。無いキーは既定値）:
-  - `categories`: カテゴリ名文字列の配列（既定 `["general", "character"]`）。認識名は `general`, `character`, `rating`, `copyright`, `artist`, `meta`, `model`, `quality`, `year`, `style`。列挙対象カテゴリを選び、enum キー生成では未知名を無視します。
+    カテゴリ名は前後空白除去と小文字化の後に照合します。数値コードは
+    `0`=general, `1`=artist, `2`=rating, `3`=copyright, `4`=character,
+    `5`=meta, `6`=model, `7`=quality, `8`=year、wd-14/wd-eva02 系の `9`=rating
+    です（`9` は style ではなく、style は文字列 `"style"` のみ）。未知カテゴリは
+    行を落とさず `general` に割り当てます。
+- **利用側の `ui` seed メタデータ（`tagger_engine` は読まない）**: エンジンは
+  探索・構築時にマニフェストの `ui` キーを読みません。呼び出し側が `ModelEntry`
+  から `ui_cfg = entry.config.get("ui", {})` を取り出して
+  `seed_thresholds_limits` / `thresholds_limits_for_tagger` /
+  `model_default_threshold` / `model_default_limit` へ渡したときだけ効きます。
+  配線しない場合 `ui` のキーは無効で、しきい値は使い方の既定挙動になります。
+  - `categories`: カテゴリ名文字列の配列（既定 `["general", "character"]`）。認識名は完全一致の小文字 `general`, `character`, `rating`, `copyright`, `artist`, `meta`, `model`, `quality`, `year`, `style` のみ（ここの照合は大小文字完全一致で、タグファイル側の大小無視と異なる）。seed 対象カテゴリを選び、enum キー生成では未知名を無視します。
   - `default_threshold`: 数値。カテゴリ別値が無い場合の既定しきい値。`general` は既定 `0.40`、それ以外は `0.50`（`character` は次項優先）。
   - `default_character_threshold`: 数値。`character` 用上書き。優先順位は `default_thresholds["character"]` → 本キー → `default_threshold` → `0.85`。
   - `default_thresholds`: カテゴリ名 → 数値のオブジェクト。カテゴリ別の最優先しきい値（`default_threshold` 等より先に参照）。
   - `default_limits`: カテゴリ名 → 整数のオブジェクト。カテゴリ別の最優先最大タグ数（既定値: `general` 55、`character` 1、その他 0）。
+  - `ui.categories` と `default_thresholds` / `default_limits` のカテゴリキーは
+    上記の完全一致小文字名が必要で、大小混在や未知キーは一致しません
+    （タグファイル側カテゴリは前後空白除去・小文字化されるのと異なる）。
+- ここに文書化したブロックの**未知キー**は黙って無視されます（タイプミス検出
+  なし）。表の正確なキー名を使ってください。タイプミスは既定値に戻り、
+  `unsupported_reason` も設定しません。
 
 手動ダウンロード用 tagger のマニフェスト例:
 
@@ -587,9 +664,11 @@ float/float16/double/整数/bool を許容、活性化は `sigmoid` と `none` �
 
 ## 公開API契約
 
-この節は契約です。`tests/test_public_api_contract.py` が `__all__` の名前集合、
+この節は契約です。英語版 `README.md` を正本とし、`README_ja.md` は同期を保つ
+日本語訳です（契約節の保証名一覧が英語版と一致することはテストで固定します）。
+`tests/test_public_api_contract.py` が `__all__` の名前集合、
 下記の全名前の import 可能性、`__version__` と `pyproject.toml` の一致を固定して
-います。保証名を増やすときは本節・`__all__`・テストを同時に更新します。
+います。保証名を増やすときは本節・`__all__`・`README_ja.md`・テストを同時に更新します。
 
 ### Layer A — 保証API
 
@@ -624,8 +703,8 @@ float/float16/double/整数/bool を許容、活性化は `sigmoid` と `none` �
   float32 安全な正規化値、符号付き64bit トークン ID を含む）。
   `build_captioner(model_id, models_root, *, onnx_threads=0, resource_root=None,
   get_string=None, base_dir=None)` は CPU 専用（`CPUExecutionProvider`、`device`
-  引数なし）で、`models_root` の後に `resource_root` を探し、4つの ONNX 役割と
-  `tokenizer.json` をマニフェスト `network.files` から解決します。役割候補は
+  引数なし）で、`models_root` の後に設定のみの同梱ルート `resource_root` を探し、
+  4つの ONNX 役割と `tokenizer.json` をマニフェスト `network.files` から解決します。役割候補は
   `.onnx` 終端で役割名を1つだけ含むもの（複数役割 basename は無視）、複数候補は
   既定 `<role>_quantized.onnx` が一意なら優先し、それ以外は曖昧として拒否、同一
   ファイルの2役割割当は拒否。トークナイザ候補はルート `tokenizer.json` が一意なら
@@ -683,6 +762,7 @@ float/float16/double/整数/bool を許容、活性化は `sigmoid` と `none` �
   として返し、全 index をちょうど1回返します。`status` は `success` / `corrupt`
   （画像読込失敗）/ `error`（推論失敗または非対応）/ `cancelled`（推論前停止）。
   `error` は `"TypeName: message"` 文字列で例外オブジェクトは保持しません。
+  `cancelled` の `error` は理由文字列 `stopped` です。
   状態機械は順序保証バッチ経路と同じ（eligibility、prep pool、pixel budget、
   1バッチ1推論試行、分割再試行・失敗時 halving）で、結果を返すタイミングだけが
   異なり、書き込み・ASK・会計フックはありません。遅い消費者は新規投入を止め、
@@ -690,18 +770,23 @@ float/float16/double/整数/bool を許容、活性化は `sigmoid` と `none` �
   残りは1件ずつ生成します。バッチは実効 batch まで形成され、ウィンドウ満杯だけ
   では早期 flush せず、末尾では prepared を保持せず流します。`raw_scores=True` は
   同じ推論のスコア行を float64 コピーで返し（`infer_prepared_scores` と同じ値）、
-  提供不能な tagger は最初の結果前に `TypeError`。`raw_scores=True` は直列
-  フォールバックでは利用不可。停止は各配送前とスケジュール段階で確認され、新規
+  提供不能な tagger は最初の結果前に `TypeError`。この両方提供の保証経路は
+  `OnnxTagger.infer_prepared_with_scores` で、第三者の `infer_prepared_scores` +
+  非公開 `_postprocess_scores` fallback は best-effort で保証外です。
+  `raw_scores=True` は直列フォールバックでは利用不可。停止は各配送前とスケジュール段階で確認され、新規
   投入・推論を止め、未開始準備をキャンセルし、`stats` に `stopped_at` を記録し、
   残りを `cancelled` にします（推論済み・分類済み項目は状態維持）。`close()` /
   `break` / 消費側例外は新規投入停止・未開始キャンセル・実行中待機・プール解体・
   未配送破棄（件数記録）を行います。コンテキストマネージャは無く、`break` 時は
-  `close()`（例 `contextlib.closing`）を使ってください。`stats` は実際に返した
+  `close()`（例 `contextlib.closing`）を使ってください。`break` のみで close しないと
+  worker pool が garbage collector 実行まで残ります。`stats` は実際に返した
   項目までを反映し、`stream`, `stream_raw_scores`, `stream_yielded`,
   `stream_errors`, `stream_cancelled`, `stream_dropped` と有効値キーを追加します。
   全ストリーミングキーは `iter_tag_results` 呼び出し時にリセットされ、未開始
-  close や入力 `TypeError` でも前回値を残しません。最初の項目要求前 close は
-  入力件数を `stream_dropped` に記録し、入力 `TypeError` は総数未定義で 0 のまま。
+  close や入力 `TypeError` でも前回値を残しません。カウンタは run 完了または
+  close 時に確定し、実行中サスペンド中は 0 を示します（項目ごとの途中経過では
+  ありません）。最初の項目要求前 close は入力件数を `stream_dropped` に記録し、
+  入力 `TypeError` は総数未定義で 0 のまま。
   `onnx_threads_setting` はセッションを再構築せず自動 worker 数の入力のみで、
   tagger の構築時値との不一致は `stream_onnx_threads_mismatch` に記録します
   （`onnx_threads` 属性公開時のみ検査）。`duplicate_output_indices(image_paths,
@@ -805,8 +890,10 @@ float/float16/double/整数/bool を許容、活性化は `sigmoid` と `none` �
   致命的、停止掃引ではパイプラインの `mode="skip"` / resolver 無し `mode="ask"`
   のみ参照し例外は停止後致命的、書き込み時再検査は write 段で捕捉され通常例外は
   項目 `error`（直列はラップなしで致命的）。`resolve_ask_fn` は ASK flush と
-  `mode="ask"` の書き込み時再検査で致命的（write 段捕捉時は項目 `error`）、
-  eligibility と停止掃引では呼ばれません。`progress_cb`, `log_fn`, `localize`,
+  `mode="ask"` のパイプライン書き込み時再検査で致命的（write 段捕捉時は項目
+  `error`）。パイプラインの eligibility と停止掃引では呼ばれません。直列経路では
+  自身の eligibility 段階でも呼ばれて致命的（ラップなし）で、書き込み時再検査でも
+  ラップなしで致命的です。`progress_cb`, `log_fn`, `localize`,
   `stop_checker` は両経路で伝播し捕捉しません。`log_fn`/`localize` はパイプライン
   のみ使用し、直列はモジュール logger を使います。
 - 致命的エラー: パイプラインは `_fatal_cleanup` が先に走り、現在の head から
@@ -928,7 +1015,9 @@ float/float16/double/整数/bool を許容、活性化は `sigmoid` と `none` �
 #### モデル×provider 検証状況
 
 検証はモデル×実行プロバイダ単位です。「実測」は下記環境での記録あり、「未検証」は
-結果を主張しないことを表します。モデル別の行は既存の検証画像 1 枚
+結果を主張しないことを表します。captioner 行は別計測で、同じ画像に文書化された
+task prompt で `Florence2Captioner.generate` を2回（初回と温まった2回目、raw/post
+分割なし）実行した結果です。モデル別の行は既存の検証画像 1 枚
 （`frame_f0025.png`、520×420）について、provider ごとに同じ画像で 2 回の呼び出しを
 この順で実行した結果です — 先に raw スコア呼び出し（`infer_prepared_scores`）、
 次に後処理込み呼び出し（`infer_prepared`）。2 回目は温まった状態（初期化・カーネル
@@ -952,7 +1041,7 @@ ONNX Runtime 1.23（20 論理 CPU）での単発値であり、他ハードウ�
 | cl_tagger_1_02 | 実測・1 枚: 成功、raw 1.64 秒 / 後処理込み 1.69 秒、出力 `[1, 51213]` | 実測・1 枚: 成功、raw 0.17 秒 / 後処理込み 0.07 秒、出力 `[1, 51213]` | **未検証** |
 | oppaioracle_v1_1（`padding_mask` 入力必須の CUDA 向けモデル） | **構築エラー**: ONNX Runtime CPU 1.23 が `MemcpyToHost` ノードを実装しておらず（`NotImplemented: … Memcpy_token_68`）、推論不可 | 実測・1 枚: 成功、raw 0.13 秒 / 後処理込み 0.04 秒、出力 `[1, 19294]` | **未検証** |
 | cl_tagger_v2_01a | **未確認・資産なし**（`manual_download`。この計測環境には `model_config.json` のみ存在し、構築は `unknown_model`） | **未確認・資産なし**（同上） | **未検証** |
-| florence2_base_ft（キャプショナー。`build_captioner` では CPU のみ対応） | 実測・1 枚: 成功、CPU セッション読込 1.36 秒、生成 1.65 秒（初回）/ 1.52 秒（温）、caption 生成（`CPUExecutionProvider`） | **captioner API では非対応（CPU のみ）**; ONNX Runtime CUDA EP での実測: フォールバックなしで動作、2.57 秒（初回）/ 2.39 秒（温）で CPU より約 1.6 倍遅い、VRAM 増加 約 1.1–1.7 GB（約 1.7 GB）、caption の内容が CPU と異なる、ONNX Runtime が Memcpy 警告を多数出力（4 グラフ合計 455/90/148/135 ノード） | **未検証** |
+| florence2_base_ft（キャプショナー。`build_captioner` では CPU のみ対応） | 実測・1 枚: 成功、CPU セッション読込 1.36 秒、生成 1.65 秒（初回）/ 1.52 秒（温）、caption 生成（`CPUExecutionProvider`） | **captioner API では非対応（CPU のみ）**; ONNX Runtime CUDA EP での実測: フォールバックなしで動作、2.57 秒（初回）/ 2.39 秒（温）で CPU より約 1.6 倍遅い、VRAM 増加 約 1.1–1.7 GB（約 1.7 GB）、caption の内容が CPU と異なる、ONNX Runtime が Memcpy 警告を多数出力（4 グラフ全体で合計 455/90/148/135 ノード） | **未検証** |
 
 - DirectML は**全モデルで未検証**で、小容量 VRAM の挙動も上記 CUDA 標本の範囲だけ
   が既知です。4–8 GB のカードに収まるとは仮定しないでください（上記 fp16 版は
@@ -1032,7 +1121,10 @@ golden スコア）、自動 batch/worker 既定値を固定します。captione
 `python -m tagger_engine.bench`（モジュール `tagger_engine/bench.py`）は公開 API
 （`build_tagger` + `collect_tag_results`）経由だけを計測して JSON payload を書き
 ます。計測の定義は `tagger_engine/measure.py`（保証面外）にあり、後続スライスが
-同条件で比較できるようにしています。
+同条件で比較できるようにしています。この節も英語版 `README.md` を正本とし、
+`README_ja.md` は同期を保ちます。bench モジュール・CLI オプション・出力 JSON
+スキーマは**保証される公開 API（Layer A/B）に含まれず**、予告なく変更され得ます。
+payload は schema version を持ち、旧 schema payload は拒否され再生成が必要です。
 
 ```bash
 python -m tagger_engine.bench run \
@@ -1059,6 +1151,8 @@ stream は別の計測で相互比較しません。
   どちらかの `scores` 欠落、status 差は不一致であり一致扱いしません。比較可能
   ファイルが0件なら 1.0 ではなく *未計測*。legacy 結果生成は GUI 側が担当し、
   engine bench は `--legacy` で読み、同じ実行内で比較して不一致なら失敗します。
+  `concurrent` / `score` モードは GUI 側に残り、DirectML 条件は `concurrent` 比較
+  から除外されます。
 - **Coordinator 時間**は排他: eligibility / inference / postprocess / write / wait /
   ask / other / teardown の `coordinator_<state>_s` と全体呼び出しの
   `coordinator_total_s`。`head_blocked_s` / `budget_wait_s` は wait の内数で wait
@@ -1154,6 +1248,22 @@ stream は別の計測で相互比較しません。
   計測不一致、反復 wall と計測 wall の不一致、閾値不一致、契約指紋欠落、
   `wall_s` との区間状態合計差が `max(1%, 100µs)` 超で非ゼロ終了します（直接
   Python の `compare()` / `resume_check()` は従来の基本契約検査）。
+  `effective.batch` / `effective.workers` は代表反復から生成され、`measurement.workers`
+  は対応反復の実効 workers と一致し、実効 workers は
+  `1 <= effective <= min(applied_condition.workers, 16)`（非対応モデルは1）、
+  実効 batch は固定次元モデルならその次元（applied/64 上限を優先）または
+  動的モデルなら `1 <= effective.batch <= min(applied_condition.batch, 64)` と
+  代表反復の `effective_batch` 一致が必要です。`effective.provider` は必須の
+  `run.effective_provider` / `environment.effective_provider` と一致し、
+  `effective.cell` と `run.contract.cell` は必須一致。`provider_state`
+  （`known`/`mixed`/`unknown`）は top/run/contract に記録・検証され（欠落時は
+  provider/cell から導出、top ありなら run/contract 必須一致、mixed/unknown は
+  null cell と非空文字列 `provider_issues`、`node_assignment` は `providers` から
+  再計算照合、`unknown_classes` は未知 provider 文字列、known と mixed 証拠の
+  矛盾を拒否、誤った provider/cell 上書きや anchor 削除を拒否）。`condition_model`
+  と `applied_condition_model` は要求/適用 batch/workers と条件 provider に一致し、
+  条件 provider と実効 provider が既知クラスなら一致（完全一致の記録済み不一致
+  issue がある場合のみ例外受理）です。
   `stats_per_iteration` は存在時長さが反復数と一致し、各 entry は有限非負の
   `coordinator_total_s`（区間 wall 以上）を持ち、`coordinator_<state>_s` 合計＋
   `full_accounting.residual_s` と一致、`full_accounting` の wall/state/residual
@@ -1190,6 +1300,9 @@ stream は別の計測で相互比較しません。
   （`model_config.json` の `tags_csv.file_name` 優先、無ければ
   `selected_tags*.csv` 検索）。fixture 指紋は fixture root 相対で、同名ファイルの
   サブディレクトリ入替も検出。
+- **Fixture metadata**: 形式別件数、画素 median / p90 / max、alpha と EXIF 回転
+  件数を記録し、augmented fixture を分離して augmentation 比率が 25% を超える
+  run は未計測にします。
 - **Resume**: payload は resume key（エンジン版、commit、モデル指紋、fixture 指紋、
   条件スキーマ、環境要約、順序、grouping）と条件指紋（batch/workers/provider/
   threads/warmup/iterations/thresholds/caps/fingerprints/effective provider/budget/
@@ -1248,4 +1361,6 @@ decode 時に `DecompressionBombError`、1〜2倍は警告のみ、2倍超は例
 ## ライセンス
 
 MIT。[LICENSE](LICENSE) を参照。このプロジェクトは ImageTaggerGUI から抽出されました。
-来歴は [MIGRATION.md](MIGRATION.md) を参照してください。
+来歴は [MIGRATION.md](MIGRATION.md) を参照してください。MIT ライセンスは本エンジンの
+ソースコードのみに適用されます。モデル重み・タグ CSV・その他のモデル資産は同梱
+されておらず、それらのライセンス・利用条件を確認して遵守するのは利用側の責務です。

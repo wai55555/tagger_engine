@@ -15,25 +15,34 @@ generation.
 
 ## Install
 
+The package is not currently published on PyPI (`pip install tagger_engine`
+does not resolve); install it from this Git repository with the required
+extra in a PEP 508 direct reference. The current release is `0.4.0` (tag
+`v0.4.0`, commit `166457f80e9aef08079c08ba5d56f3a494eb618d`):
+
 ```bash
-pip install "tagger_engine[cpu]"       # onnxruntime
-pip install "tagger_engine[gpu]"       # onnxruntime-gpu
-pip install "tagger_engine[directml]"  # onnxruntime-directml (Windows only)
-pip install "tagger_engine[cpu,captioner]"  # + tokenizers for the captioner
+pip install "tagger_engine[cpu] @ git+https://github.com/wai55555/tagger_engine.git@v0.4.0"
+pip install "tagger_engine[gpu] @ git+https://github.com/wai55555/tagger_engine.git@v0.4.0"
+pip install "tagger_engine[directml] @ git+https://github.com/wai55555/tagger_engine.git@v0.4.0"
+pip install "tagger_engine[cpu,captioner] @ git+https://github.com/wai55555/tagger_engine.git@v0.4.0"
 ```
 
 The `cpu` / `gpu` / `directml` extras pin ONNX Runtime to `1.23.0`; the
 separate `captioner` extra adds `tokenizers==0.23.1` for `build_captioner` and
-is not part of the base install. `requires-python = ">=3.10"`.
+is not part of the base install. `requires-python = ">=3.10"` with no declared
+upper bound (CI verifies Python 3.10 on Ubuntu and Windows, plus extra
+resolution there; DirectML is Windows-only). The `gpu` extra requires a
+compatible `onnxruntime-gpu==1.23.0` wheel for the target OS/Python, and model
+assets/extra runtime DLLs are not bundled.
 
 Consumers pin the release tag **and** the commit it points at (see
 [Versioning and compatibility policy](#versioning-and-compatibility-policy)):
 
 ```bash
-# tag pin
-pip install "git+https://github.com/wai55555/tagger_engine.git@v0.2.1"
+# tag pin with an extra
+pip install "tagger_engine[cpu] @ git+https://github.com/wai55555/tagger_engine.git@v0.4.0"
 # commit pin (same release, immune to a moved tag)
-pip install "git+https://github.com/wai55555/tagger_engine.git@a19556f7cb0a195e93b62749a37da46b273705b8"
+pip install "tagger_engine[cpu] @ git+https://github.com/wai55555/tagger_engine.git@166457f80e9aef08079c08ba5d56f3a494eb618d"
 ```
 
 ## Usage
@@ -45,7 +54,7 @@ import tagger_engine
 
 models = Path("models")
 built = tagger_engine.build_tagger(
-    "wd-eva02-large-tagger-v3", models, device="auto",
+    "wd_eva02_large_v3", models, device="auto",
 )
 if built.kind != "ok":
     # kind is a machine-readable vocabulary, reason is human-readable.
@@ -110,6 +119,12 @@ path — they belong to the model-config helpers. To get the model's own values,
 pass them explicitly, for example the seed produced by
 `seed_thresholds_limits(ui_cfg, as_enum=True)` (per-category thresholds and
 caps, including the `1.1` / `0` blocked defaults for unconfigured categories).
+The engine does not read `ui` from a manifest automatically: the caller obtains
+`ui_cfg = entry.config.get("ui", {})` from the `ModelEntry.config` returned by
+`discover_models`/`get_model_entry` (or supplies its own mapping) and passes it
+to `seed_thresholds_limits` / `thresholds_limits_for_tagger`. If no thresholds
+are passed to `run_tagging`/`collect_tag_results`, they use the `0.0`
+threshold behavior described above regardless of `ui`.
 
 `build_tagger` returns a `BuildResult` (`tagger`, `entry`, `reason`,
 `model_path`, `kind`) whose `kind` is `ok` / `missing` / `unknown_model` /
@@ -436,12 +451,24 @@ manifests that use only documented values keep working unchanged; the
 resampling validation below is a breaking change for a manifest that relied on
 an unrecognised value being silently accepted.
 
+Only keys documented below are read. Unknown keys in the tagger manifest
+(top-level, `network`, `inference`, `tags_csv`, and `ui`) are silently ignored
+(no typo detection; the captioner block is different and rejects unknown keys).
+When `build_inference_config` records a reason, only the **first** reason is
+kept (`unsupported_reason`), and any non-empty `unsupported_reason` makes
+`build_tagger` return `kind="unsupported"` (the tagger object may still exist
+but must not be used for inference). Validation errors raised as `ValueError`
+(`layout`, `channel_order`, `output_activation`, wrong normalize vector
+type/length) make `build_tagger` return `kind="error"`.
+
 - `inference.max_batch` (optional) declares the model's batch upper bound:
   - a positive integer applies to every provider class;
   - an object maps provider classes to positive integers: `"gpu"` (the GPU
-    execution providers: CUDA, DirectML and TensorRT) and `"cpu"`
-    (`CPUExecutionProvider`). Per-EP keys are not supported: one cap covers
-    the whole `gpu` class.
+    execution providers: `CUDAExecutionProvider`, `DmlExecutionProvider`,
+    `TensorRTExecutionProvider`/`TensorrtExecutionProvider`) and `"cpu"`
+    (everything else, including `CPUExecutionProvider` and any unknown/
+    unlisted EP). Per-EP keys are not supported: one cap covers the whole
+    `gpu` class.
   - Omitting the key means no cap. The key's presence is what is validated: an
     explicit `null`, unknown keys, and non-positive or non-integer values
     (booleans included) are invalid and reported through `unsupported_reason`.
@@ -497,21 +524,33 @@ models root with `model_config.json`, the ONNX file and the tag file:
     selected_tags.csv          # or tags_csv.file_name / selected_tags*.csv fallback
 ```
 
-How `discover_models(models_roots, pixai_model_dir)` finds entries:
+How `discover_models(models_roots, pixai_model_dir, *, include_missing_pixai=True)`
+finds entries (`models_roots` is a sequence of root paths in priority order;
+there is no `resource_root` keyword—`build_tagger` passes `[models_root,
+resource_root]` when a resource root is supplied):
 
 - Roots are scanned in order (`models_root`, then optional `resource_root`).
   Only **immediate child directories** containing a regular `model_config.json`
-  are considered, in directory-name order within each root. If the same
-  directory name exists in multiple roots, the first root wins. `model_dir` is
-  always `<models_root>/<directory>` (the first/user-writable root), even when
-  the config itself was read from `resource_root`.
-- `model_config.json` must be a UTF-8 JSON object. An unreadable/invalid JSON
-  file, non-object, invalid `model_id`, unknown `model_type`, or duplicate
-  `model_id` is skipped (with a debug log).
+  are considered, in directory-name order within each root. A directory name is
+  reserved as seen as soon as the first root has a directory containing a
+  regular `model_config.json`, **before** that JSON is parsed. Therefore an
+  unreadable/invalid JSON file or non-object in the first root still hides a
+  same-named valid directory in a later root (a directory without
+  `model_config.json` does not reserve the name). `model_dir` is always
+  `<models_root>/<directory>` (the first/user-writable root), even when the
+  config itself was read from `resource_root` (a config-only bundled root).
+- `model_config.json` must be a UTF-8 JSON object without a BOM (a BOM makes
+  parsing fail). An unreadable/invalid JSON file, non-object, invalid
+  `model_id`, unknown `model_type`, or duplicate `model_id` is skipped. Skips
+  are reported only through the debug logger injected by `set_log_fn`; with no
+  logger injected they are silent.
 - `model_id` (optional): defaults to the directory name; must be a non-empty
-  string after trimming; the first duplicate wins. `pixai-tagger-v0.9` is the
-  reserved synthesized pseudo-entry (no `model_config.json` on disk); a
-  manifest using that ID is skipped as a duplicate.
+  string after trimming; duplicate checking uses the set of already accepted
+  (listed) IDs. `pixai-tagger-v0.9` is reserved by the synthesized pseudo-entry
+  (no `model_config.json` on disk); a manifest using that ID is skipped as a
+  duplicate. Entries skipped for an unknown `model_type` or hidden by an
+  incomplete `manual_download` are **not** added to the seen ID set, so a later
+  entry with the same `model_id` can still be accepted.
 - `model_type` (optional): defaults to `"tagger"` and accepts only `"tagger"` /
   `"captioner"`. Set `"tagger"` (or omit) for a tagger; a captioner entry is
   rejected by `build_tagger` as `unsupported`.
@@ -530,11 +569,14 @@ How `discover_models(models_roots, pixai_model_dir)` finds entries:
   in `network.files` are present. When truthy, `network.files` must be a
   non-empty object and every key must exist as a file under the resolved model
   directory (`<models_root>/<directory>/<filename>`); otherwise the model is
-  omitted from `discover_models` (debug log). Once complete it behaves like any
-  other model.
+  omitted from `discover_models` (debug log). Discovery itself does not apply
+  the safe-single-component check to these required names: a subdirectory or
+  separator key can satisfy discovery if the path exists, then building the
+  tagger fails with `kind="error"` when that name is selected as the ONNX or
+  tags file. Once complete it behaves like any other model.
 
 Manifest keys read by the tagger engine (only these keys have read sites in
-`tagger_engine`; consumer-only metadata such as `license`, `ui.supports_*`, or
+`tagger_engine`; consumer-only metadata such as `license`, `ui.*`, or
 `tags_csv.default_category` is not read by this package):
 
 - **`network` / `network.files`** (object mapping filename to URL string): the
@@ -554,14 +596,14 @@ Manifest keys read by the tagger engine (only these keys have read sites in
   | `layout` | `"nchw"` or `"nhwc"` | `"nchw"` | raises `ValueError` (build result `error`) |
   | `channel_order` | `"rgb"` or `"bgr"` | `"rgb"` | raises `ValueError` (build result `error`) |
   | `rescale_to_unit` | boolean | `true` | falls back to `true` and records `unsupported_reason` |
-  | `pad_color_rgb` | list/tuple of 3 integers 0–255; `null` also accepted | `[0, 0, 0]` | falls back to default and records `unsupported_reason` |
-  | `alpha_background_rgb` | list/tuple of 3 integers 0–255, or `null` | `[255, 255, 255]` | falls back to white and records `unsupported_reason`; `null` disables alpha flattening and uses `convert("RGB")` |
+  | `pad_color_rgb` | list/tuple of 3 integers 0–255; `null` is accepted and is equivalent to omitting the key | `[0, 0, 0]` | falls back to default and records `unsupported_reason` |
+  | `alpha_background_rgb` | list/tuple of 3 integers 0–255, or `null` | `[255, 255, 255]` | falls back to white and records `unsupported_reason`; `null` disables alpha flattening and uses `convert("RGB")` (different from `pad_color_rgb`) |
   | `normalize_mean`, `normalize_std` | each `null` or list/tuple of exactly 3 non-bool numbers | `[0.485, 0.456, 0.406]`, `[0.229, 0.224, 0.225]` | wrong type/length raises `ValueError` (`error`); non-finite values or `std <= 0` disable both (set `null`) and record `unsupported_reason`; if either is `null`, normalization is skipped |
-  | `extra_inputs` | list/tuple of strings | `[]` | falls back to `[]` and records `unsupported_reason`; the only generated extra input is `padding_mask` (bool, `[N, input_size, input_size]`); any other name makes the session `unsupported` |
+  | `extra_inputs` | list/tuple of strings | `[]` | falls back to `[]` and records `unsupported_reason`; the only generated extra input is `padding_mask`; any other declared name makes the session `unsupported` (see the extra-input rules below) |
   | `output_name` | string or `null` (stored as `InferenceConfig.output_name_hint`) | `null` | non-string falls back to `null` and records `unsupported_reason` |
   | `output_activation` | `"sigmoid"` or `"none"` | `"sigmoid"` | raises `ValueError` (`error`) |
   | `resampling` | `nearest`, `bilinear`, `bicubic`, `lanczos`, `box`, `hamming` (case/outer whitespace ignored for validation; original string kept) | `"lanczos"` | unknown/invalid falls back to `lanczos` and records `unsupported_reason` |
-  | `max_batch` | omitted = no cap; positive integer (all classes); or object with only `"gpu"`/`"cpu"` keys and positive integer values; `{}` = no cap | omitted (no cap) | explicit `null`, unknown keys, non-positive/non-integer/bool values disable the cap and record `unsupported_reason` |
+  | `max_batch` | omitted = no cap; positive integer (all classes); or object with only `"gpu"`/`"cpu"` keys and positive integer values; `"cpu"` means all non-GPU classes including unknown EP; `{}` = no cap | omitted (no cap) | explicit `null`, unknown keys, non-positive/non-integer/bool values disable the cap and record `unsupported_reason` |
 
   `max_batch` caps automatic and explicit batch settings in the pipeline entry
   points (`run_tagging`, `collect_tag_results`, `iter_tag_results`); direct
@@ -572,17 +614,41 @@ Manifest keys read by the tagger engine (only these keys have read sites in
   outputs; otherwise if there is exactly one output use it; otherwise try
   `"prediction"` then `"logits"`; if still ambiguous the tagger is
   `unsupported` (the output tensor cannot be identified).
+
+  Extra-input/session-shape rules (construction and first inference):
+  - The primary image input must be the **first** session input (`inputs[0]`);
+    its name must not be `padding_mask`; it must be 4D `tensor(float)` with
+    fixed channel dimension 3 (if fixed), fixed spatial dimensions equal to
+    `input_size` (if fixed), and a fixed batch dimension of at most 64. Any
+    violation makes the tagger `unsupported`.
+  - If `extra_inputs` lists `padding_mask`, the session must contain an input
+    named `padding_mask`; if its metadata is declared, it must be
+    `tensor(bool)`, rank 3, fixed spatial dimensions equal to `input_size`, and
+    any fixed batch dimension must equal the main input's fixed batch
+    dimension. Missing or mismatching `padding_mask` makes construction
+    `unsupported`. The engine generates this bool mask with `False` on the
+    pasted image region and `True` on padding.
+  - If `extra_inputs` lists any name other than `padding_mask`, construction
+    returns `unsupported` (the engine cannot generate that extra input).
+  - If the session has an extra input not listed in `extra_inputs` (after the
+    first input), construction can still return `ok`; if inference then fails
+    before any successful inference (single-item/fixed-batch failure, or the
+    final split retry), the pipeline marks the tagger `unsupported` with the
+    reason the reason "an ungenerated required session input prevents inference", sets
+    `stats["final_cap"] = 0`, and stops; the undeclared input is never fed.
 - **`tags_csv`** (object; missing/non-object means defaults):
   - `file_name` (optional string): safe single path component resolved relative
-    to the model directory. Unsafe name -> `kind="error"`; missing file ->
-    `kind="missing"`. If omitted or empty, the engine searches the model
-    directory in order: `selected_tags.csv`, `selected_tags_v3.csv`,
-    `selected_tags_v3c.csv`, then sorted `selected_tags*.csv`; the first
-    existing file is used.
-  - `format` (default `"pixai6col"`): one of `pixai6col`, `simple3col`,
-    `wd4col`, `idx_json`, `pixai_v1_config`, `camie_metadata_json`. The builder
-    does not validate this value; an unknown format fails in
-    `load_selected_tags` with `ValueError` (build result `error`). Loader shapes:
+    to the model directory. Unsafe truthy name -> `kind="error"`; missing file
+    -> `kind="missing"`. `null`, `false`, or any other falsey value is treated
+    as omitted and falls through to the search below. If omitted/empty, the
+    engine searches the model directory in order: `selected_tags.csv`,
+    `selected_tags_v3.csv`, `selected_tags_v3c.csv`, then sorted
+    `selected_tags*.csv`; the first existing file is used.
+  - `format` (default `"pixai6col"`): exact case-sensitive match against one of
+    `pixai6col`, `simple3col`, `wd4col`, `idx_json`, `pixai_v1_config`,
+    `camie_metadata_json` (no trimming or case folding). The builder does not
+    validate this value; an unknown format fails in `load_selected_tags` with
+    `ValueError` (build result `error`). Loader shapes:
     - `pixai6col`: CSV with header skipped; columns by zero-based index: name
       at 2, category at 3, count at 4 (non-integer/blank -> `None`), IPS JSON
       list at 5.
@@ -598,14 +664,25 @@ Manifest keys read by the tagger engine (only these keys have read sites in
     - `camie_metadata_json`: JSON with
       `dataset_info.tag_mapping.idx_to_tag` and `tag_to_category` (contiguous
       numeric indices).
-    Category names are matched case-insensitively; an unrecognized category is
-    mapped to `general` so tag rows are never dropped.
-- **`ui`** (object; defaults apply for missing keys):
+    Category names are trimmed and lowercased before matching; numeric codes
+    are `0`=general, `1`=artist, `2`=rating, `3`=copyright, `4`=character,
+    `5`=meta, `6`=model, `7`=quality, `8`=year, and `9`=rating for
+    wd-14/wd-eva02 manifests (`9` is **not** style; style is only the string
+    `"style"`). An unrecognized category is mapped to `general` so tag rows are
+    never dropped.
+- **Consumer-side `ui` seed metadata (not read by `tagger_engine`)**: the
+  engine does not read a manifest's `ui` key during discovery or build. These
+  keys are consumed only when the caller extracts `ui_cfg =
+  entry.config.get("ui", {})` from the `ModelEntry` and passes it to
+  `seed_thresholds_limits` / `thresholds_limits_for_tagger` /
+  `model_default_threshold` / `model_default_limit`; without that wiring the
+  keys have no effect and inference thresholds default as described in Usage.
   - `categories`: list of category name strings (default
-    `["general", "character"]`); recognized names are `general`, `character`,
-    `rating`, `copyright`, `artist`, `meta`, `model`, `quality`, `year`,
-    `style`. These select which categories are seeded; in enum-keyed seeding an
-    unknown name is skipped.
+    `["general", "character"]`); recognized names are exactly lowercase
+    `general`, `character`, `rating`, `copyright`, `artist`, `meta`, `model`,
+    `quality`, `year`, `style` (matching is exact and case-sensitive here,
+    unlike tag-file category matching). These are the seed targets; in
+    enum-keyed seeding an unknown name is skipped.
   - `default_threshold`: number; fallback threshold for categories without a
     category-specific value; default `0.40` for `general`, otherwise `0.50`
     (with the character rule below).
@@ -618,6 +695,13 @@ Manifest keys read by the tagger engine (only these keys have read sites in
   - `default_limits`: object mapping category name to integer; highest
     precedence per-category max-tag limit (fallbacks: `general` 55,
     `character` 1, others 0).
+  - Category keys in `ui.categories` and in `default_thresholds` /
+    `default_limits` require the exact lowercase names above; mixed-case or
+    unknown keys are not matched (unlike tag-file categories, which are trimmed
+    and lowercased).
+- **Unknown keys** in the manifest blocks documented here are silently ignored
+  (no typo detection). Use the exact key names in this table; a typo falls back
+  to the default and does not set `unsupported_reason`.
 
 Example manifest for a manually downloaded tagger:
 
@@ -681,11 +765,13 @@ fields.
 
 ## Public API contract
 
-This section is the contract. It is enforced by
-`tests/test_public_api_contract.py`, which pins the `__all__` name set, checks
-that every name listed below is importable, and checks that `__version__`
-matches `pyproject.toml`. Adding a guaranteed name means updating this section,
-`__all__` and that test together.
+This section is the contract. The English `README.md` is the authoritative
+text; `README_ja.md` is the Japanese translation kept in sync with it (the test
+suite pins that the Japanese contract section lists every guaranteed name).
+It is enforced by `tests/test_public_api_contract.py`, which pins the `__all__`
+name set, checks that every name listed below is importable, and checks that
+`__version__` matches `pyproject.toml`. Adding a guaranteed name means updating
+this section, `__all__`, `README_ja.md` and that test together.
 
 ### Layer A — guaranteed API
 
@@ -1373,7 +1459,12 @@ with the actual assets.
 `python -m tagger_engine.bench` (module `tagger_engine/bench.py`) measures the engine through the public API only
 (`build_tagger` + `collect_tag_results`) and writes a JSON payload. The
 measurement *definitions* live in `tagger_engine/measure.py` (not part of the
-guaranteed surface) so that later slices compare like with like.
+guaranteed surface) so that later slices compare like with like. The English
+`README.md` is authoritative for this section too (README_ja.md is kept in
+sync). The bench module, CLI options, and output JSON schema are **not part of
+the guaranteed public API** (neither Layer A nor Layer B) and may change
+without notice; payloads carry a schema version and older schema payloads are
+rejected and must be regenerated.
 
 ```bash
 python -m tagger_engine.bench run \
@@ -1789,4 +1880,7 @@ behaviour. The gated path is the batched pipeline (`run_tagging` /
 ## License
 
 MIT. See [LICENSE](LICENSE). This project was extracted from ImageTaggerGUI;
-see [MIGRATION.md](MIGRATION.md) for provenance.
+see [MIGRATION.md](MIGRATION.md) for provenance. The MIT license applies to
+this engine's source code only. Model weights, tag CSVs, and other model assets
+are not bundled; verifying and complying with their licenses/terms is the
+consumer's responsibility.
