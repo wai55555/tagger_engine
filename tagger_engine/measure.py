@@ -97,6 +97,8 @@ MIN_TOTAL_FOR_RATIO = 0.05
 MAX_SECOND_INDICATOR = 10.0
 # 実効 workers の上限（core の _AUTO_WORKER_MAX と同じ）。非対応モデルは 1 固定。
 MAX_EFFECTIVE_WORKERS = 16
+# 実効 batch の上限（core の _AUTO_BATCH_MAX と同じ）。
+MAX_EFFECTIVE_BATCH = 64
 # 未計測理由として生成側が記録しうる値（任意文字列を拒否する）。
 MEASUREMENT_UNMEASURED_REASONS = frozenset({
     "no_submission",
@@ -1893,15 +1895,26 @@ def validate_result_payload(payload: Any) -> list[str]:
     if (isinstance(applied_workers, bool) or not isinstance(applied_workers, int)
             or applied_workers <= 0):
         applied_workers = None
+    applied_batch = (applied_block.get("batch")
+                     if isinstance(applied_block, dict) else None)
+    if (isinstance(applied_batch, bool) or not isinstance(applied_batch, int)
+            or applied_batch <= 0):
+        applied_batch = None
     fixture_meta = payload.get("fixture")
     fixture_count: int | None = None
-    if isinstance(fixture_meta, dict):
+    if not isinstance(fixture_meta, dict):
+        problems.append("fixture must be an object")
+    else:
         fixture_count_raw = fixture_meta.get("count")
-        if (isinstance(fixture_count_raw, int) and not isinstance(fixture_count_raw, bool)
-                and fixture_count_raw >= 0):
+        if (isinstance(fixture_count_raw, bool)
+                or not isinstance(fixture_count_raw, int)
+                or fixture_count_raw < 0):
+            problems.append("fixture.count must be a non-negative integer")
+        else:
             fixture_count = fixture_count_raw
     effective_block = payload.get("effective")
     top_effective_workers: int | None = None
+    top_effective_batch: int | None = None
     if not isinstance(effective_block, dict):
         problems.append("effective must be an object")
     else:
@@ -1916,6 +1929,28 @@ def validate_result_payload(payload: Any) -> list[str]:
                 problems.append(
                     "effective.workers exceeds min(applied_condition.workers, "
                     f"{MAX_EFFECTIVE_WORKERS})")
+        top_effective_batch_raw = effective_block.get("batch")
+        if (isinstance(top_effective_batch_raw, bool)
+                or not isinstance(top_effective_batch_raw, int)
+                or top_effective_batch_raw <= 0):
+            problems.append("effective.batch must be a positive integer")
+        else:
+            top_effective_batch = top_effective_batch_raw
+            if (applied_batch is not None
+                    and top_effective_batch > min(applied_batch, MAX_EFFECTIVE_BATCH)):
+                problems.append(
+                    "effective.batch exceeds min(applied_condition.batch, "
+                    f"{MAX_EFFECTIVE_BATCH})")
+        eff_provider = effective_block.get("provider")
+        if not isinstance(eff_provider, str) or not eff_provider:
+            problems.append("effective.provider must be a non-empty string")
+        eff_cell = effective_block.get("cell")
+        if eff_cell is not None and eff_cell not in ("cpu", "cuda", "directml"):
+            problems.append("effective.cell must be cpu/cuda/directml or null")
+        if isinstance(eff_provider, str) and eff_provider and eff_cell is not None:
+            provider_class = classify_provider_tristate(eff_provider)
+            if provider_class is not None and provider_class != eff_cell:
+                problems.append("effective.cell does not match effective.provider")
 
     measurement = payload.get("measurement")
     problems.extend(_validate_measurement(
@@ -1939,6 +1974,26 @@ def validate_result_payload(payload: Any) -> list[str]:
             problems.append("run.contract must be an object")
             contract = None
     iterations: list[Any] = []
+    if isinstance(effective_block, dict):
+        eff_provider = effective_block.get("provider")
+        eff_cell = effective_block.get("cell")
+        if isinstance(run, dict):
+            run_eff_provider = run.get("effective_provider")
+            if (isinstance(run_eff_provider, str) and run_eff_provider
+                    and isinstance(eff_provider, str) and eff_provider
+                    and eff_provider != run_eff_provider):
+                problems.append("effective.provider does not match run.effective_provider")
+        environment = payload.get("environment")
+        if isinstance(environment, dict):
+            env_provider = environment.get("effective_provider")
+            if (isinstance(env_provider, str) and env_provider
+                    and isinstance(eff_provider, str) and eff_provider
+                    and eff_provider != env_provider):
+                problems.append("effective.provider does not match environment.effective_provider")
+        if contract is not None:
+            contract_cell = contract.get("cell")
+            if eff_cell != contract_cell:
+                problems.append("effective.cell does not match run.contract.cell")
     if contract is not None:
         cond_fp = contract.get("condition_fingerprint")
         if not isinstance(cond_fp, str) or not cond_fp:
@@ -1965,15 +2020,51 @@ def validate_result_payload(payload: Any) -> list[str]:
                 wall_num = _number_value(iteration.get("wall_s"))
                 if wall_num is None or wall_num < 0:
                     problems.append(f"{prefix}.wall_s must be a finite non-negative number")
+                iter_files = iteration.get("files")
+                iter_file_count: int | None = None
+                if not isinstance(iter_files, dict):
+                    problems.append(f"{prefix}.files must be an object")
+                else:
+                    iter_file_count = len(iter_files)
+                    if fixture_count is not None and iter_file_count != fixture_count:
+                        problems.append(f"{prefix}.files count does not match fixture.count")
+                stats_per_iteration = (contract.get("stats_per_iteration")
+                                       if contract is not None else None)
+                iter_full_wall: float | None = None
+                if isinstance(stats_per_iteration, list) and index < len(stats_per_iteration):
+                    entry_stats = stats_per_iteration[index]
+                    if isinstance(entry_stats, dict):
+                        iter_full_wall = _number_value(entry_stats.get("coordinator_total_s"))
                 raw_wall_num = _number_value(iteration.get("raw_wall_s"))
                 if raw_wall_num is None or raw_wall_num < 0:
                     problems.append(f"{prefix}.raw_wall_s must be a finite non-negative number")
                 elif wall_num is not None and raw_wall_num < wall_num - 1e-6:
                     problems.append(f"{prefix}.raw_wall_s is smaller than interval wall_s")
+                elif iter_full_wall is not None:
+                    if raw_wall_num < iter_full_wall - 1e-6:
+                        problems.append(
+                            f"{prefix}.raw_wall_s is smaller than full-run coordinator_total_s")
+                    elif raw_wall_num > iter_full_wall + max(2.0, iter_full_wall * 0.5) + 1e-6:
+                        problems.append(
+                            f"{prefix}.raw_wall_s exceeds full-run coordinator_total_s "
+                            "+ max(2s, 50%)")
                 elif (wall_num is not None
                       and raw_wall_num > wall_num + max(2.0, wall_num * 0.5) + 1e-6):
                     problems.append(
                         f"{prefix}.raw_wall_s exceeds interval wall_s + max(2s, 50%)")
+                iter_effective_batch_raw = iteration.get("effective_batch")
+                iter_effective_batch: int | None = None
+                if (isinstance(iter_effective_batch_raw, bool)
+                        or not isinstance(iter_effective_batch_raw, int)
+                        or iter_effective_batch_raw <= 0):
+                    problems.append(f"{prefix}.effective_batch must be a positive integer")
+                else:
+                    iter_effective_batch = iter_effective_batch_raw
+                    if (applied_batch is not None
+                            and iter_effective_batch > min(applied_batch, MAX_EFFECTIVE_BATCH)):
+                        problems.append(
+                            f"{prefix}.effective_batch exceeds "
+                            f"min(applied_condition.batch, {MAX_EFFECTIVE_BATCH})")
                 iter_effective_raw = iteration.get("effective_workers")
                 iter_effective: int | None = None
                 if (isinstance(iter_effective_raw, bool)
@@ -1991,9 +2082,13 @@ def validate_result_payload(payload: Any) -> list[str]:
                     problems.append(f"{prefix} missing measurement")
                     continue
                 iter_measurement = iteration.get("measurement")
+                count_bound = fixture_count
+                if iter_file_count is not None:
+                    count_bound = (iter_file_count if count_bound is None
+                                   else min(count_bound, iter_file_count))
                 problems.extend(_validate_measurement(
                     iter_measurement, prefix=f"{prefix}.measurement",
-                    fixture_count=fixture_count))
+                    fixture_count=count_bound))
                 if isinstance(iter_measurement, dict):
                     meas_wall = _number_value(iter_measurement.get("wall_s"))
                     if (wall_num is not None and meas_wall is not None
@@ -2027,6 +2122,12 @@ def validate_result_payload(payload: Any) -> list[str]:
             if (expected_wall is not None
                     and abs(rep_wall_num - expected_wall) > max(1e-6, abs(expected_wall) * 1e-6)):
                 problems.append("representative.wall_s does not match selected iteration")
+        if isinstance(rep_iteration, dict) and top_effective_batch is not None:
+            rep_eff_batch = rep_iteration.get("effective_batch")
+            if (isinstance(rep_eff_batch, int) and not isinstance(rep_eff_batch, bool)
+                    and rep_eff_batch > 0 and rep_eff_batch != top_effective_batch):
+                problems.append(
+                    "effective.batch does not match representative iteration effective_batch")
         if not isinstance(rep_index, bool) and isinstance(rep_index, int) and iterations:
             walls = [_number_value(it.get("wall_s")) if isinstance(it, dict) else None
                      for it in iterations]
@@ -2041,9 +2142,14 @@ def validate_result_payload(payload: Any) -> list[str]:
             problems.append("representative missing measurement")
         else:
             rep_measurement = representative.get("measurement")
+            rep_count_bound = fixture_count
+            if isinstance(rep_iteration, dict) and isinstance(rep_iteration.get("files"), dict):
+                rep_files_count = len(rep_iteration["files"])
+                rep_count_bound = (rep_files_count if rep_count_bound is None
+                                   else min(rep_count_bound, rep_files_count))
             problems.extend(_validate_measurement(
                 rep_measurement, prefix="representative.measurement",
-                fixture_count=fixture_count))
+                fixture_count=rep_count_bound))
             if isinstance(rep_measurement, dict):
                 if rep_measurement.get("condition_fingerprint") != top_condition_fp:
                     problems.append("representative.measurement.condition_fingerprint differs")
@@ -2196,6 +2302,28 @@ def _validate_measurement(measurement: Any, *, prefix: str,
     if (other_rule_applies and unmeasured is True and reason == "other_ratio"
             and other_value is not None and other_value <= OTHER_MAX_RATIO):
         problems.append(f"{prefix}.other_ratio <= {OTHER_MAX_RATIO} but reason is other_ratio")
+    if unmeasured is True:
+        if reason == "interval_incomplete" and interval_closed is not False:
+            problems.append(
+                f"{prefix}.unmeasured_reason interval_incomplete requires interval_closed=false")
+        elif reason == "no_submission":
+            if interval_closed is not False:
+                problems.append(
+                    f"{prefix}.unmeasured_reason no_submission requires interval_closed=false")
+            if wall_value is not None and wall_value != 0.0:
+                problems.append(
+                    f"{prefix}.unmeasured_reason no_submission requires wall_s=0")
+        elif reason == "other_ratio":
+            if (not other_rule_applies or other_value is None
+                    or other_value <= OTHER_MAX_RATIO):
+                problems.append(
+                    f"{prefix}.unmeasured_reason other_ratio requires other_ratio > 5%")
+        elif reason == "residual" and (
+                wall_value is None or not state_ok
+                or abs(wall_value - state_total) <= interval_sum_tolerance_s(wall_value)):
+            problems.append(
+                f"{prefix}.unmeasured_reason residual requires interval sum mismatch "
+                "beyond tolerance")
 
     second = measurement.get("second_indicator")
     second_value: float | None = None
@@ -2296,6 +2424,39 @@ def _validate_measurement(measurement: Any, *, prefix: str,
                                 problems.append(
                                     f"{prefix}.stage_breakdown.counts.{count_key} "
                                     "exceeds fixture count")
+                    stack_n = counts["stack_n"]
+                    session_n = counts["session_run_n"]
+                    activate_n = counts["activate_n"]
+                    select_n = counts["select_n"]
+                    if stack_n > decode_n:
+                        problems.append(
+                            f"{prefix}.stage_breakdown.counts.stack_n exceeds decode_n")
+                    if session_n != stack_n:
+                        problems.append(
+                            f"{prefix}.stage_breakdown.counts.session_run_n != stack_n")
+                    if select_n > activate_n or activate_n > stack_n:
+                        problems.append(
+                            f"{prefix}.stage_breakdown.counts select/activate exceed batch calls")
+                    batch_raw = measurement.get("batch_distribution")
+                    if isinstance(batch_raw, dict):
+                        ok_raw = batch_raw.get("ok")
+                        failed_raw = batch_raw.get("failed")
+                        if (isinstance(ok_raw, dict) and isinstance(failed_raw, dict)
+                                and all(
+                                    isinstance(v, int) and not isinstance(v, bool) and v >= 0
+                                    for bucket in (ok_raw, failed_raw) for v in bucket.values())):
+                            batch_ok = sum(ok_raw.values())
+                            batch_failed = sum(failed_raw.values())
+                            batch_total = batch_ok + batch_failed
+                            if stack_n != batch_total:
+                                problems.append(
+                                    f"{prefix}.stage_breakdown.counts.stack_n does not match "
+                                    "batch_distribution total")
+                            if batch_failed == 0 and (
+                                    activate_n != batch_ok or select_n != activate_n):
+                                problems.append(
+                                    f"{prefix}.stage_breakdown.counts activate/select "
+                                    "do not match batch_distribution ok total")
             resize_count = counts.get("resize_n", 1)
             resize_count_val = (
                 int(resize_count) if isinstance(resize_count, int)

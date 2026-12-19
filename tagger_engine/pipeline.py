@@ -1259,7 +1259,7 @@ class _TaggingPipeline:
             force_reason = (getattr(self, "_stream_incomplete_reason", None)
                             or getattr(self, "_measurement_force_unmeasured_reason", None))
             if force_reason is None and self._has_unemitted_cancelled_sweep():
-                force_reason = self._pending_sweep_reason
+                force_reason = getattr(self, "_pending_sweep_reason", None)
             if force_reason is None:
                 force_reason = "teardown_before_last_result"
             self.clock.mark_measure_end(reason=force_reason)
@@ -1557,14 +1557,18 @@ def _reset_per_run_stats(stats: dict | None) -> None:
     if not isinstance(stats, dict):
         return
     stats["preprocess_wall_s"] = 0.0
+    stats["effective_batch"] = 0
+    stats["effective_workers"] = 0
+    stats["final_cap"] = 0
+    stats["failed_items"] = 0
     removable = {
         "measurement", "full_accounting", "head_blocked_s",
-        "budget_wait_s", "queue_depth_max",
+        "budget_wait_s", "queue_depth_max", "stopped_at", "stream",
     }
     for key in list(stats):
         if not isinstance(key, str):
             continue
-        if key in removable or key.startswith(("coordinator_", "pixel_budget")):
+        if (key in removable or key.startswith(("coordinator_", "pixel_budget", "stream_"))) :
             stats.pop(key, None)
 
 
@@ -2162,6 +2166,7 @@ def _iter_serial_results(tagger, paths, *, thresholds, max_tags, stop_checker, s
             stats["stream_errors"] = errors
             stats["stream_cancelled"] = cancelled
             stats["stream_dropped"] = max(0, total - yielded)
+            stats["failed_items"] = int(errors + cancelled)
             if stopped_at is not None:
                 stats["stopped_at"] = stopped_at
 
@@ -2366,6 +2371,10 @@ def _run_serial(tagger, image_paths, *, thresholds, max_tags, hooks,
     未知kindはerror、account/on_accountedは1件1回まで。
     """
     _reset_per_run_stats(stats)
+    if isinstance(stats, dict):
+        stats["effective_batch"] = 1
+        stats["effective_workers"] = 1
+        stats["final_cap"] = 1
     paths = list(image_paths)
     total = len(paths)
     result = PipelineResult(total=total, effective_batch=1, effective_workers=1)
@@ -2535,6 +2544,11 @@ def _run_serial(tagger, image_paths, *, thresholds, max_tags, hooks,
                     _mark_failed(path)
         if progress_cb and ((idx + 1) % step == 0 or idx == total - 1):
             progress_cb(idx + 1, total)
+    if isinstance(stats, dict):
+        stats["effective_batch"] = 1
+        stats["effective_workers"] = 1
+        stats["final_cap"] = 1
+        stats["failed_items"] = int(result.errors)
     return result
 
 

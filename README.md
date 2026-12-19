@@ -1539,13 +1539,18 @@ Fixed definitions:
   `infer_prepared_with_scores`) is recorded as unmeasured with reason
   `raw_scores_fallback_uninstrumented`. Even when a run is unmeasured, observed
   fields such as `head_blocked_s`, `budget_wait_s`, `coordinator_postprocess_s`
-  and `queue_depth_max` are retained. Reusing a stats dict resets
-  `preprocess_wall_s`, coordinator/measurement keys and stale `pixel_budget*`
-  keys at every entry point (pipeline, serial fallback, streaming including
-  unstarted close and input-type errors, and the pipeline teardown). Non-string
-  stats keys are preserved safely. `preprocess_wall_s` is the span from first
-  submission to last collection, or to teardown when a submitted run never
-  collected, and is 0 only when no item was submitted.
+  and `queue_depth_max` are retained. Reusing a stats dict resets a common
+  per-run key set at every entry point (pipeline, serial fallback,
+  `collect_tag_results`, unsupported-model path, streaming including unstarted
+  close and input-type errors, and the pipeline teardown): `preprocess_wall_s`,
+  `effective_batch`, `effective_workers`, `final_cap`, `failed_items`,
+  `measurement`, coordinator/measurement keys, `stream` / `stream_*` keys and
+  `pixel_budget*` keys. Serial fallbacks write their current values
+  (`effective_batch=1`, `effective_workers=1`, `final_cap=1`, current
+  `failed_items`), and entry errors retain reset defaults (0 / absent).
+  Non-string stats keys are preserved safely. `preprocess_wall_s` is the span
+  from first submission to last collection, or to teardown when a submitted run
+  never collected, and is 0 only when no item was submitted.
   `pixel_budget_oversize_active` is always present as a boolean when a
   budget-capable run has a budget (false when not oversize) and is removed when
   the current run has no budget; `coordinator_postprocess_s` is the whole-run
@@ -1562,10 +1567,17 @@ Fixed definitions:
   `postprocess_s` and their `ratio_to_wall` map; the `_n` / `_avg_s` / `_max_s`
   timers remain in `stats` / `stats_per_iteration`, not inside
   `stage_breakdown` (the per-stage `_n` counts are stored in
-  `stage_breakdown.counts`; schema v4 requires the exact counts key set and
-  validates decode/resize/normalize count equality and each count <= fixture
-  count. Older schema payloads without counts are rejected; regenerate them or
-  backfill counts from `stats_per_iteration` before resuming/comparing).
+  `stage_breakdown.counts`; schema v4 requires the exact counts key set,
+  validates decode/resize/normalize count equality and each count <= the
+  fixture bound, and checks count identities: `stack_n` equals the total
+  `batch_distribution` (ok + failed) calls, `session_run_n == stack_n`,
+  `activate_n == select_n` and (with zero failed calls) equals the ok batch
+  count, and `stack_n <= decode_n`. The fixture object and its `count` are
+  mandatory; every iteration's `files` count must equal `fixture.count` and
+  acts together with it as the counts upper bound (so deleting or inflating
+  `fixture.count` cannot bypass the bound). Older schema payloads without
+  counts are rejected; regenerate them or backfill counts from
+  `stats_per_iteration` before resuming/comparing).
   Threshold checks compare inference >= 70 %, preprocess +
   postprocess <= 15 % (second indicator + postprocess exclusive ratio), and
   preprocess alone <= 25 % / <= 20 % (S1 after) against the second indicator.
@@ -1583,18 +1595,28 @@ Fixed definitions:
   `run` output, and on the `compare --current` input: missing/invalid keys
   (including requested/applied conditions, `condition_clamped`,
   `applied_condition_model`, `run.contract.condition` with matching provider,
-  `interval_closed`, `other_ratio_check_applies` as a non-null boolean, and
-  accepted unmeasured reasons only), non-finite numbers, inconsistent ratios
-  or stage/residual accounting, canonical representative definition/index,
-  top/representative measurement mismatch, iteration wall vs measurement wall,
-  threshold mismatches, missing contract fingerprints, or an interval state
-  sum differing from `wall_s` by more than `max(1 %, 100 µs)` exit non-zero
-  (direct Python `compare()` / `resume_check()` keep their primitive contract
-  checks). `measurement.workers` must match the effective workers recorded in
-  the corresponding iteration (`iteration.effective_workers`, and top
+  `fixture.count`, `files` counts, `interval_closed`,
+  `other_ratio_check_applies` as a non-null boolean, and accepted unmeasured
+  reasons only with their preconditions: `interval_incomplete` requires an
+  open interval, `no_submission` requires an open zero-wall interval,
+  `other_ratio` requires the other rule to apply with ratio > 5 %, and
+  `residual` requires an interval sum mismatch beyond tolerance), non-finite
+  numbers, inconsistent ratios or stage/residual accounting, canonical
+  representative definition/index, top/representative measurement mismatch,
+  iteration wall vs measurement wall, threshold mismatches, missing contract
+  fingerprints, or an interval state sum differing from `wall_s` by more than
+  `max(1 %, 100 µs)` exit non-zero (direct Python `compare()` /
+  `resume_check()` keep their primitive contract checks).
+  `measurement.workers` must match the effective workers recorded in the
+  corresponding iteration (`iteration.effective_workers`, and top
   `effective.workers` for the representative); effective workers must satisfy
   `1 <= effective <= min(applied_condition.workers, 16)` (unsupported models
-  use 1). `condition_model` and `applied_condition_model` must agree with the
+  use 1). Effective batch must satisfy
+  `1 <= effective.batch <= min(applied_condition.batch, 64)` and match the
+  representative iteration's `effective_batch`; `effective.provider` must
+  agree with `run.effective_provider` and `environment.effective_provider`,
+  and `effective.cell` must match the provider class and `run.contract.cell`.
+  `condition_model` and `applied_condition_model` must agree with the
   requested/applied batch/workers and the contract provider. A run marked
   unmeasured must have a non-empty reason from the generated reason set, and
   `interval_closed=false` requires `unmeasured=true`. Stage identities are
@@ -1606,8 +1628,12 @@ Fixed definitions:
   `wall_s` is the measurement-interval wall (used for representative selection
   and throughput), while the whole collect call wall is recorded as
   `raw_wall_s`; `raw_wall_s` must be at least the interval wall (within 1 µs
-  rounding) and at most `interval_wall + max(2 s, 50 %)` to cover pre-submit
-  and teardown overhead without accepting arbitrary values. Sweep conditions are
+  rounding), at least the full-run `coordinator_total_s` from
+  `stats_per_iteration` when available, and at most that full-run wall +
+  `max(2 s, 50 %)` (falling back to interval wall + `max(2 s, 50 %)` when full
+  stats are absent). Using the full-run wall as the upper-bound anchor allows
+  legitimate slow teardown/GC/shutdown while still rejecting arbitrary
+  values. Sweep conditions are
   clamped to the fixture: `batch <= image count` and
   `workers <= floor(image count / batch)`; requested and applied batch/workers
   are both recorded (`condition_clamped`), and `plan` deduplicates collapsed
