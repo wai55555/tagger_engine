@@ -10,10 +10,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - Stage measurement round-eight fixes: fixture must be an object with a
   mandatory non-negative integer `count`; every iteration's `files` count must
-  match it and both form the counts upper bound so deleting or inflating the
-  count cannot widen it; counts are cross-checked with `batch_distribution`
-  (`stack_n` total, `session_run_n`, activate/select vs ok batches, and
-  `stack_n <= decode_n`); per-run reset keys now include
+  match it and both form the preprocess-counts upper bound so deleting or
+  inflating the count cannot widen it; preprocess counts are fixture-bounded
+  while attempt-stage counts are cross-checked with
+  `failed_attempts.infer_calls` / failure-stage attribution and
+  `batch_distribution` (allowing split-retry counts to exceed fixture count);
+  per-run reset keys now include
   `effective_batch`/`effective_workers`/`final_cap`/`failed_items`/`stream*`
   across serial, `collect_tag_results`, unsupported and entry-error paths;
   `raw_wall_s` upper bound uses the full-run `coordinator_total_s` so slow
@@ -22,10 +24,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   consistency are validated; and mutation tests cover top/iteration/
   representative positions independently with direct cancelled/dropped asserts.
 - 段別計測の第8回レビュー修正: fixture を必須オブジェクトとし `count` を必須の
-  非負整数化。各反復の `files` 件数と一致させ、双方を counts 上限として削除・
-  水増しによる上限回避を防止。counts と `batch_distribution` の件数恒等式
-  （stack 合計、session_run、activate/select と成功バッチ、stack <= decode）を
-  照合。stats リセット対象に effective_batch/effective_workers/final_cap/
+  非負整数化。各反復の `files` 件数と一致させ、双方を前処理 counts 上限として
+  削除・水増しによる上限回避を防止。前処理件数は fixture 上限、試行段は
+  `failed_attempts.infer_calls`・失敗段帰属・`batch_distribution` との恒等式で
+  照合し、分割再試行で試行段が fixture 件数を超える正当 payload を許容。stats リセット対象に effective_batch/effective_workers/final_cap/
   failed_items/stream 系を追加し、直列・collect_tag_results・非対応モデル・
   入口エラー経路まで統一。`raw_wall_s` 上限は全体 `coordinator_total_s` 基準に
   して遅い teardown を許容。未計測理由ごとの前提と effective の batch／
@@ -38,8 +40,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   while forged 999 values still fail; pending `stream_stopped` is preserved
   when a stopped streaming run is closed before cancelled sweep items are
   generated; stage counts are required (exact key set, decode/resize/normalize
-  equality and fixture-count bound) and schema v4 documents that older payloads
-  must be regenerated or backfilled; null `other_ratio_check_applies`, provider
+  equality and preprocess-only fixture-count bound) and schema v4 documents
+  that older payloads must be regenerated (no backfill migration); null `other_ratio_check_applies`, provider
   mismatches, null/unknown unmeasured reasons and open measured intervals are
   rejected; the 5 % `other` boundary uses the rounded stored ratio; `raw_wall_s`
   bounds are explicit; mutation tests isolate top/iteration/representative
@@ -53,7 +55,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   cancelled 掃引生成前に close した停止ストリーミングでも保留中の
   `stream_stopped` を保持。段件数 counts を必須化（キー集合・
   decode/resize/normalize 一致・fixture 件数上限）し、スキーマ v4 で旧
-  payload は再生成または stats_per_iteration から補完する方針を明記。
+  payload は再生成のみで、補完移行は非対応と明記。
   `other_ratio_check_applies=null`、provider 不一致、null／未知の未計測理由、
   未閉区間の計測済み扱いを拒否。5% other 境界は丸め後記録値で統一。
   `raw_wall_s` の上下限を明示。変異テストはトップ／反復／代表を独立

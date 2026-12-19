@@ -2274,10 +2274,10 @@ def test_counts_relations_match_batch_distribution(tmp_path):
     assert measure.validate_result_payload(valid) == []
 
     cases = [
-        ("stack_n", 2, "stack_n does not match batch_distribution total"),
-        ("session_run_n", 2, "session_run_n != stack_n"),
-        ("activate_n", 2, "activate/select do not match batch_distribution ok total"),
-        ("select_n", 2, "activate/select do not match batch_distribution ok total"),
+        ("stack_n", 2, "stack_n does not match failed_attempts.infer_calls"),
+        ("session_run_n", 2, "session_run_n does not match stack_n minus stack failures"),
+        ("activate_n", 2, "activate_n does not match attempts before activate"),
+        ("select_n", 2, "select_n does not match activate_n minus activate failures"),
     ]
     for key, value, message in cases:
         payload = copy.deepcopy(valid)
@@ -2287,9 +2287,7 @@ def test_counts_relations_match_batch_distribution(tmp_path):
     low_decode = copy.deepcopy(valid)
     counts = low_decode["measurement"]["stage_breakdown"]["counts"]
     counts["decode_n"] = 2
-    counts["resize_n"] = 2
-    counts["normalize_n"] = 2
-    assert any("stack_n exceeds decode_n" in p
+    assert any("decode/resize/normalize must match" in p
                for p in measure.validate_result_payload(low_decode))
 
 
@@ -2389,3 +2387,52 @@ def test_schema_validates_counts_flags_and_reasons_at_each_measurement_position(
         sm["stage_breakdown"]["inference_s"] += 0.003
         assert any(f"{prefix}.state_s.inference does not match" in p
                    for p in measure.validate_result_payload(bad_stage))
+
+
+def test_counts_attempt_stages_allow_split_retry_above_fixture_count():
+    cases = [
+        ({"session_run": 1}, 2, 2),
+        ({"validate": 1}, 2, 2),
+        ({"activate": 1}, 3, 2),
+        ({"select": 1}, 3, 3),
+    ]
+    for failed_by_stage, activate_n, select_n in cases:
+        payload = _payload_from_measurements([1.0], 0)
+        # fixture 2 枚、batch 2 の初回失敗 + 1 枚ずつ分割再試行 2 回成功。
+        payload["fixture"]["count"] = 2
+        payload["condition_model"] = "cpu-b2-w1"
+        payload["requested_condition"] = {"batch": 2, "workers": 1}
+        payload["applied_condition"] = {"batch": 2, "workers": 1}
+        payload["applied_condition_model"] = "cpu-b2-w1"
+        payload["effective"]["batch"] = 2
+        payload["run"]["contract"]["condition"] = {
+            "provider": "cpu",
+            "requested_batch": 2, "requested_workers": 1,
+            "batch": 2, "workers": 1, "clamped": False,
+        }
+        iteration = payload["run"]["contract"]["iterations"][0]
+        iteration["effective_batch"] = 2
+        iteration["files"] = {
+            "img_0.png": {"tags": [], "scores": {}, "status": "written"},
+            "img_1.png": {"tags": [], "scores": {}, "status": "written"},
+        }
+        for m in (
+            payload["measurement"],
+            iteration["measurement"],
+            payload["representative"]["measurement"],
+        ):
+            m["stage_breakdown"]["counts"] = {
+                "decode_n": 2, "resize_n": 2, "normalize_n": 2,
+                "stack_n": 3, "session_run_n": 3,
+                "activate_n": activate_n, "select_n": select_n,
+            }
+            m["failed_attempts"] = {
+                "infer_calls": 3, "infer_failed_calls": 1,
+                "inference_errors": 0, "failed_items": 0,
+                "by_stage": dict(failed_by_stage),
+            }
+            m["batch_distribution"] = {
+                "ok": {"1": 2}, "failed": {"2": 1},
+            }
+            m["batch_hist"] = m["batch_distribution"]
+        assert measure.validate_result_payload(payload) == [], (failed_by_stage, activate_n, select_n)
