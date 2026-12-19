@@ -271,13 +271,16 @@ class _PipelineUnsupportedNow(Exception):
 
 
 def measure_stats(clock, budget, queue_depth_max: int,
-                  leaked_bytes: int | None = None) -> dict:
+                  leaked_bytes: int | None = None, *,
+                  workers: int | None = None,
+                  stage_stats: dict[str, Any] | None = None) -> dict:
     """S0 の計測 stats（コーディネータ時間・深度・バジェット）を 1 つにまとめる。
 
     ``leaked_bytes`` は「後始末の安全解放の前」に測った漏れ（完了済みなのに
     解放されていない取得分＋解放呼び出し自体が無く残量と追跡分が食い違う分）。
     実行中の future が保持している分は漏れではない。渡されない場合は残量で
-    代用する（後方互換）。
+    代用する（後方互換）。``workers`` と ``stage_stats`` を渡すと、計測区間の
+    二重判定（第二指標・段内訳・閾値照合）まで完成させて ``measurement`` に入れる。
     """
     stats = clock.as_stats()
     stats["queue_depth_max"] = int(queue_depth_max)
@@ -288,6 +291,17 @@ def measure_stats(clock, budget, queue_depth_max: int,
         stats.update(budget_stats)
         if budget_held_marker := getattr(budget, "oversize_active", False):
             stats["pixel_budget_oversize_active"] = bool(budget_held_marker)
+    stage_source = stage_stats if isinstance(stage_stats, dict) else stats
+    base_measurement = stats.get("measurement")
+    if isinstance(base_measurement, dict):
+        stats["measurement"] = _measure.complete_measurement(
+            base_measurement,
+            stage_stats=stage_source,
+            workers=workers,
+            preprocess_worker_s=float(stage_source.get("preprocess_worker_s", 0.0) or 0.0),
+            queue_depth_max=int(queue_depth_max),
+            head_blocked_s=float(stats.get("head_blocked_s", 0.0) or 0.0),
+        )
     return stats
 
 
@@ -345,6 +359,7 @@ class _TaggingPipeline:
         self.executor = None
         self.first_submit_at: float | None = None
         self.last_collect_at: float | None = None
+        self.last_result_at: float | None = None
         self.stop_logged = False
         self._any_inference_success = False
         self._accounted_written: set[int] = set()
@@ -418,6 +433,8 @@ class _TaggingPipeline:
                 self.stats['final_cap'] = self.fixed_dim
             else:
                 self.stats['final_cap'] = self.cap
+            self.stats['effective_batch'] = int(self.base_batch)
+            self.stats['effective_workers'] = int(self.workers)
         if not unsupported_reason:
             # 実効値のデバッグログ（GUI には出さない。新規言語キーは追加しない）。
             log_dbg(
@@ -465,11 +482,30 @@ class _TaggingPipeline:
         if self.progress_cb and (done % self.step == 0 or done == self.total):
             self.progress_cb(done, self.total)
 
+    def _note_result_fixed(self) -> None:
+        """最後の結果が確定した時点で計測区間を閉じる。"""
+        if self.head >= self.total and self.first_submit_at is not None:
+            now = perf_counter()
+            if self.last_result_at is None:
+                self.last_result_at = now
+            if self.clock.measurement_active():
+                self.clock.mark_measure_end(now=now)
+
     def _add_prep_stats(self, item: PreparedItem) -> None:
         if self.stats is None:
             return
         self.stats['load_s'] = float(self.stats.get('load_s', 0.0)) + item.load_s
         self.stats['preprocess_worker_s'] = float(self.stats.get('preprocess_worker_s', 0.0)) + item.preprocess_s
+        decode_s = float(getattr(item, 'decode_s', 0.0) or 0.0)
+        if decode_s <= 0.0:
+            decode_s = float(item.load_s)
+        resize_s = float(getattr(item, 'resize_s', 0.0) or 0.0)
+        normalize_s = float(getattr(item, 'normalize_s', 0.0) or 0.0)
+        if resize_s + normalize_s <= 0.0 and item.preprocess_s > 0.0:
+            normalize_s = float(item.preprocess_s)
+        _measure.record_stage_stat(self.stats, 'decode', decode_s)
+        _measure.record_stage_stat(self.stats, 'resize', resize_s)
+        _measure.record_stage_stat(self.stats, 'normalize', normalize_s)
 
     def _release_reservation(self, idx: int) -> None:
         amount = self.reservations.pop(idx, 0)
@@ -538,6 +574,7 @@ class _TaggingPipeline:
                     relative_path_name=ctx.relative_path.name), "red")
         self._release_reservation(idx)
         self.head = idx + 1
+        self._note_result_fixed()
         if emit_progress:
             self._emit_progress(self.head)
 
@@ -565,6 +602,7 @@ class _TaggingPipeline:
             self.result.errors += 1
             self._mark_failed(ctx.image_path)
         self.head = idx + 1
+        self._note_result_fixed()
         if emit_progress:
             self._emit_progress(self.head)
 
@@ -760,6 +798,7 @@ class _TaggingPipeline:
         self.reserved_bytes += self.item_bytes_estimate
         if self.first_submit_at is None:
             self.first_submit_at = perf_counter()
+            self.clock.mark_measure_start(now=self.first_submit_at)
         probe = self.probes.pop(idx, None)
         if probe is not None:
             self.futures[idx] = executor.submit(self.tagger.prepare_probed, probe)
@@ -1137,6 +1176,10 @@ class _TaggingPipeline:
         if getattr(self, "_torn_down", False):
             return
         self._torn_down = True
+        if self.clock.measurement_active():
+            # 最後の結果確定まで到達しなかった（停止・致命的失敗）。区間は閉じるが
+            # 未計測として扱う。
+            self.clock.mark_measure_end(reason="teardown_before_last_result")
         with self.clock.state("teardown"):
             if self.executor is not None:
                 # 停止・致命的例外では未実行 future を捨てる。正常終了時は全て完了済み。
@@ -1168,14 +1211,21 @@ class _TaggingPipeline:
                     self.last_collect_at - self.first_submit_at,
                 )
         if self.stats is not None:
+            # 後処理は排他状態 postprocess へ付け替える（core が測った
+            # postprocess_s のこの run の増分。stats dict の使い回しで前 run 分を
+            # 混ぜない）。合計は変えない。
+            postprocess_delta = max(
+                0.0, float(self.stats.get("postprocess_s", 0.0))
+                - float(self._stats_at_start.get("postprocess_s", 0.0)))
+            if postprocess_delta > 0.0:
+                self.clock.reclassify(from_state="inference", to_state="postprocess",
+                                      seconds=postprocess_delta)
+            self.stats["failed_items"] = int(self.result.errors)
             merged = measure_stats(self.clock, self.budget, self.queue_depth_max,
-                                   leaked_bytes=getattr(self, "_budget_leaked", None))
-            # 後処理は inference 状態の内数（core が測った postprocess_s の
-            # **この run の増分**）。呼び出し側が stats dict を使い回しても
-            # 前 run 分が混ざらない。
+                                   leaked_bytes=getattr(self, "_budget_leaked", None),
+                                   workers=self.workers, stage_stats=self.stats)
             merged["coordinator_postprocess_s"] = round(
-                max(0.0, float(self.stats.get("postprocess_s", 0.0))
-                    - float(self._stats_at_start.get("postprocess_s", 0.0))), 6)
+                float(merged.get("coordinator_postprocess_s", 0.0)), 6)
             self.stats.update(merged)
 
     def _run_loop(self) -> None:

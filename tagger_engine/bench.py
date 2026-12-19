@@ -55,6 +55,24 @@ class Condition:
         return f"{self.provider}-b{self.batch}-w{self.workers}"
 
 
+def clamp_condition_for_fixture(condition: Condition, fixture_count: int) -> Condition:
+    """掃引縮小規則（batch <= 枚数、workers <= floor(枚数 / batch)）を適用する。"""
+    batch, workers = measure.clamp_sweep_values(
+        fixture_count=fixture_count, batch=condition.batch, workers=condition.workers)
+    if batch == condition.batch and workers == condition.workers:
+        return condition
+    return Condition(
+        provider=condition.provider,
+        batch=batch,
+        workers=workers,
+        onnx_threads=condition.onnx_threads,
+        warmup=condition.warmup,
+        iterations=condition.iterations,
+        thresholds=condition.thresholds,
+        max_tags=condition.max_tags,
+    )
+
+
 def parse_pairs(text: str | None, *, cast=float) -> dict:
     """``general=0.3,character=0.5`` を dict へ。未指定は空（＝空マッピング）。"""
     if not text:
@@ -298,7 +316,11 @@ def run_condition(condition: Condition, *, model_id: str, models_root: Path,
     """
     if mode not in ("batch", "stream"):
         raise ValueError(f"unknown bench mode: {mode!r}")
+    startup_started = time.perf_counter()
+    fixture_count = len(images)
+    applied_condition = clamp_condition_for_fixture(condition, fixture_count) if fixture_count else condition
     build_started = time.perf_counter()
+    startup_s = build_started - startup_started
     built = tagger_engine.build_tagger(
         model_id, models_root,
         device=condition.provider,
@@ -348,13 +370,13 @@ def run_condition(condition: Condition, *, model_id: str, models_root: Path,
             for _item in tagger_engine.iter_tag_results(
                     tagger, images, thresholds=condition.thresholds,
                     max_tags=condition.max_tags,
-                    batch_setting=condition.batch, workers_setting=condition.workers,
+                    batch_setting=applied_condition.batch, workers_setting=applied_condition.workers,
                     onnx_threads_setting=condition.onnx_threads):
                 pass
         else:
             tagger_engine.collect_tag_results(
                 tagger, images, thresholds=condition.thresholds, max_tags=condition.max_tags,
-                batch_setting=condition.batch, workers_setting=condition.workers,
+                batch_setting=applied_condition.batch, workers_setting=applied_condition.workers,
                 onnx_threads_setting=condition.onnx_threads,
             )
     warmup_s = time.perf_counter() - warmup_start
@@ -371,7 +393,7 @@ def run_condition(condition: Condition, *, model_id: str, models_root: Path,
             for item in tagger_engine.iter_tag_results(
                     tagger, images, thresholds=condition.thresholds,
                     max_tags=condition.max_tags,
-                    batch_setting=condition.batch, workers_setting=condition.workers,
+                    batch_setting=applied_condition.batch, workers_setting=applied_condition.workers,
                     onnx_threads_setting=condition.onnx_threads, stats=stats):
                 if first_item_s is None:
                     first_item_s = time.perf_counter() - started
@@ -380,7 +402,7 @@ def run_condition(condition: Condition, *, model_id: str, models_root: Path,
         else:
             collected = tagger_engine.collect_tag_results(
                 tagger, images, thresholds=condition.thresholds, max_tags=condition.max_tags,
-                batch_setting=condition.batch, workers_setting=condition.workers,
+                batch_setting=applied_condition.batch, workers_setting=applied_condition.workers,
                 onnx_threads_setting=condition.onnx_threads,
                 stats=stats,
             )
@@ -424,10 +446,24 @@ def run_condition(condition: Condition, *, model_id: str, models_root: Path,
     # セッション生成時間は計測区間外としてここで実測値を入れる。
     environment["session_create_s"] = round(session_create_s, 6)
     environment["warmup_s"] = round(warmup_s, 6)
+    environment["startup_s"] = round(startup_s, 6)
     environment["providers"] = providers_seen
     environment["effective_provider"] = effective
     environment["peak_memory"] = peak_memory_mb()
     environment["install"] = _install_fingerprint()
+    fixture_fp = measure.fixture_fingerprint(images, root=images_root) if images else "unavailable"
+    env_summary = measure.env_summary(environment)
+    condition_fp = measure.condition_fingerprint(
+        batch=applied_condition.batch, workers=applied_condition.workers,
+        provider=condition.provider,
+        onnx_threads=condition.onnx_threads, warmup=condition.warmup,
+        iterations=condition.iterations, thresholds=condition.thresholds,
+        max_tags=condition.max_tags,
+        model_config_fingerprint=model_config_fingerprint,
+        tags_csv_fingerprint=_tags_csv_fingerprint(model_path),
+        effective_provider=effective,
+        budget_bytes=budget_mod.resolve_budget_bytes(tagger),
+    )
     contract = {
         "schema": measure.S0_SCHEMA_VERSION,
         "cell": cell,
@@ -435,8 +471,10 @@ def run_condition(condition: Condition, *, model_id: str, models_root: Path,
         "node_assignment": assignment,
         "condition": {
             "provider": condition.provider,
-            "batch": condition.batch,
-            "workers": condition.workers,
+            "batch": applied_condition.batch,
+            "workers": applied_condition.workers,
+            "requested_batch": condition.batch,
+            "requested_workers": condition.workers,
             "onnx_threads": condition.onnx_threads,
             "warmup": condition.warmup,
             "iterations": condition.iterations,
@@ -446,16 +484,10 @@ def run_condition(condition: Condition, *, model_id: str, models_root: Path,
             # 条件指紋を変えない代わりにここへ記録し、混在比較を避ける。
             "mode": mode,
         },
-        "condition_fingerprint": measure.condition_fingerprint(
-            batch=condition.batch, workers=condition.workers, provider=condition.provider,
-            onnx_threads=condition.onnx_threads, warmup=condition.warmup,
-            iterations=condition.iterations, thresholds=condition.thresholds,
-            max_tags=condition.max_tags,
-            model_config_fingerprint=model_config_fingerprint,
-            tags_csv_fingerprint=_tags_csv_fingerprint(model_path),
-            effective_provider=effective,
-            budget_bytes=budget_mod.resolve_budget_bytes(tagger),
-        ),
+        "condition_fingerprint": condition_fp,
+        "fixture_fingerprint": fixture_fp,
+        "environment_summary": env_summary,
+        "representative_definition": measure.REPRESENTATIVE_DEFINITION,
         "results": iterations[-1]["files"] if iterations else {},
         "iterations": iterations,
         "self_agreement": self_agreement,
@@ -463,6 +495,67 @@ def run_condition(condition: Condition, *, model_id: str, models_root: Path,
         "stats_per_iteration": stats_per_iteration,
         "stats_schema": measure.stats_schema(),
     }
+    # 各反復へ計測ブロック（排他比・第二指標・段内訳・閾値照合等）を付ける。
+    # パイプライン stats が無いフェイク入口でも必須キーを落とさず、未計測として
+    # 記録する（スキーマ検証は必須キーの有無と区間合計を見る）。
+    for iteration, iteration_stats in zip(iterations, stats_per_iteration):
+        base = iteration_stats.get("measurement") if isinstance(iteration_stats, dict) else None
+        if not isinstance(base, dict):
+            wall_s = max(0.0, float(iteration.get("wall_s") or 0.0))
+            state_s = {state: 0.0 for state in measure.COORDINATOR_STATES}
+            state_s["other"] = wall_s
+            base = {
+                "wall_s": round(wall_s, 6),
+                "state_s": state_s,
+                "exclusive_ratio": {
+                    state: (round(state_s[state] / wall_s, 6) if wall_s > 0 else 0.0)
+                    for state in measure.COORDINATOR_STATES
+                },
+                "other_ratio": 1.0 if wall_s > 0 else 0.0,
+                "residual_s": 0.0,
+                "interval_closed": True,
+                "unmeasured": True,
+                "unmeasured_reason": "missing_stage_stats",
+            }
+            base = measure.complete_measurement(
+                base,
+                stage_stats=iteration_stats if isinstance(iteration_stats, dict) else {},
+                workers=iteration.get("effective_workers") or condition.workers or 1,
+                preprocess_worker_s=float((iteration_stats or {}).get("preprocess_worker_s", 0.0) or 0.0),
+                queue_depth_max=int((iteration_stats or {}).get("queue_depth_max", 0) or 0),
+                head_blocked_s=float((iteration_stats or {}).get("head_blocked_s", 0.0) or 0.0),
+            )
+        else:
+            base = measure.complete_measurement(
+                base,
+                stage_stats=iteration_stats,
+                workers=iteration.get("effective_workers") or iteration_stats.get("effective_workers")
+                or applied_condition.workers or 1,
+                preprocess_worker_s=float(iteration_stats.get("preprocess_worker_s", 0.0) or 0.0),
+                queue_depth_max=int(iteration_stats.get("queue_depth_max", 0) or 0),
+                head_blocked_s=float(iteration_stats.get("head_blocked_s", 0.0) or 0.0),
+            )
+        iteration["measurement"] = measure.attach_measurement_context(
+            base,
+            condition_fingerprint=condition_fp,
+            fixture_fingerprint=fixture_fp,
+            environment_summary=env_summary,
+            representative_definition=measure.REPRESENTATIVE_DEFINITION,
+        )
+    walls = [float(item.get("wall_s") or 0.0) for item in iterations]
+    rep_index = measure.representative_index(walls) if walls else 0
+    representative = {
+        "index": rep_index,
+        "definition": measure.REPRESENTATIVE_DEFINITION,
+        "wall_s": iterations[rep_index].get("wall_s") if iterations else None,
+        "images_per_s": (
+            round(len(images) / float(iterations[rep_index]["wall_s"]), 6)
+            if iterations and float(iterations[rep_index].get("wall_s") or 0.0) > 0 else None
+        ),
+        "measurement": iterations[rep_index].get("measurement") if iterations else None,
+    }
+    contract["representative"] = representative
+    contract["failed_attempts"] = measure.failed_attempts_from_stats(stats)
     last = iterations[-1] if iterations else {}
     return {
         "ok": True,
@@ -484,12 +577,38 @@ def build_payload(condition: Condition, run: dict[str, Any], *, images: list,
                   models_root: Path, model_id: str, env_summary: dict[str, Any],
                   order: list, grouping: dict,
                   images_root: Path | None = None) -> dict[str, Any]:
+    contract = run.get("contract") or {}
+    fixture_fp = measure.fixture_fingerprint(images, root=images_root)
+    condition_fp = str(contract.get("condition_fingerprint") or "")
+    representative = contract.get("representative") or {}
+    measurement = representative.get("measurement")
+    if not isinstance(measurement, dict):
+        iterations = contract.get("iterations") or []
+        if iterations and isinstance(iterations[-1], dict):
+            measurement = iterations[-1].get("measurement")
+    if isinstance(measurement, dict):
+        measurement = measure.attach_measurement_context(
+            measurement,
+            condition_fingerprint=condition_fp,
+            fixture_fingerprint=fixture_fp,
+            environment_summary=env_summary,
+            representative_definition=measure.REPRESENTATIVE_DEFINITION,
+        )
+    else:
+        measurement = {}
     payload = {
         "schema": measure.S0_SCHEMA_VERSION,
         "generated_by": "tagger_engine/bench.py",
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "model_id": model_id,
         "condition_model": condition.key,
+        "condition_fingerprint": condition_fp or str(
+            (run.get("contract") or {}).get("condition_fingerprint") or ""),
+        "fixture_fingerprint": fixture_fp,
+        "environment_summary": dict(env_summary or {}),
+        "representative_definition": measure.REPRESENTATIVE_DEFINITION,
+        "measurement": measurement,
+        "representative": representative,
         "fixture": measure.collect_fixture_metadata(images),
         "environment": run.get("environment"),
         "effective": {
@@ -504,8 +623,7 @@ def build_payload(condition: Condition, run: dict[str, Any], *, images: list,
             commit=(run.get("environment", {}).get("install", {}) or {}).get("commit") or "unknown",
             model_fingerprint=measure.model_fingerprint(
                 Path(run["model_path"])) if run.get("model_path") else "unavailable",
-            fixture_fingerprint=measure.fixture_fingerprint(
-                images, root=images_root),
+            fixture_fingerprint=fixture_fp,
             env_summary=env_summary,
             order=order,
             grouping=grouping,
@@ -523,6 +641,14 @@ def save_payload(payload: dict[str, Any], path: Path) -> None:
 
 def load_payload(path: Path) -> dict[str, Any]:
     return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def validate_payload(payload: Any) -> list[str]:
+    """結果 JSON のスキーマ検証（必須キー・区間合計 1% 一致）。"""
+    return measure.validate_result_payload(payload)
+
+
+validate_result_payload = validate_payload
 
 
 def resume_check(stored: dict[str, Any], current: dict[str, Any]) -> tuple[bool, list[str]]:
@@ -644,7 +770,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if result["ok"] else 1
     if args.command == "plan":
         conditions = [
-            Condition(**item) for item in json.loads(Path(args.conditions).read_text(encoding="utf-8"))
+            clamp_condition_for_fixture(Condition(**item), args.fixture_count)
+            for item in json.loads(Path(args.conditions).read_text(encoding="utf-8"))
         ]
         def estimate_one(condition: Condition, *, count: int = args.fixture_count) -> float:
             # 条件 1 件あたりの周辺費用（固定費は fixed_s で 1 回だけ足す）。
@@ -661,6 +788,7 @@ def main(argv: list[str] | None = None) -> int:
     if not images:
         print("no images found", file=sys.stderr)
         return 2
+    condition = clamp_condition_for_fixture(condition, len(images))
     models_root = Path(args.models_root)
     estimated_s = measure.estimate_run_seconds([condition], fixture_count=len(images))
     budget_s = float(args.budget_min) * 60.0
@@ -687,6 +815,13 @@ def main(argv: list[str] | None = None) -> int:
                             model_id=args.model_id, env_summary=env_summary,
                             order=[condition.key], grouping={condition.key: condition.key},
                             images_root=images_root)
+    schema_problems = measure.validate_result_payload(payload)
+    if schema_problems:
+        print("result schema validation failed: " + "; ".join(schema_problems),
+              file=sys.stderr)
+        print(json.dumps({"ok": False, "schema_errors": schema_problems},
+                         ensure_ascii=False, indent=2))
+        return 4
     if args.resume:
         stored = load_payload(Path(args.resume))
         ok, reasons = resume_check(stored, payload)
@@ -754,6 +889,9 @@ def main(argv: list[str] | None = None) -> int:
         "mode": run.get("mode", "batch"),
         "stats_keys": sorted(run["contract"]["stats"]),
         "estimated_s": estimated_s,
+        "representative": run["contract"].get("representative"),
+        "measurement": payload.get("measurement"),
+        "schema_valid": True,
         "comparison": comparison,
         "saved": {},
         "environment": {key: run["environment"].get(key) for key in

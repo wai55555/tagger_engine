@@ -8,6 +8,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Stage measurement for M1 fixed: coordinator states now include postprocess as
+  an exclusive state; decode/resize/normalize, stack/session.run and
+  activation/selection substage timings are recorded; the measurement interval
+  is first submission to last result with wall-clock ratio and worker-adjusted
+  second indicator; `other > 5 %` marks a measurement unmeasured without
+  judging; result JSONs record fingerprints, environment summary, batch
+  distribution, queue depth, head-blocked time, failed-attempt attribution and
+  the representative-value definition; schema validation exits non-zero on
+  missing keys or interval-sum mismatch beyond 1 %; sweep conditions are
+  bounded by fixture count and batch size.
+- M1 の段別計測を修正: コーディネータの排他状態に後処理を追加し、
+  デコード／縮小／正規化、stack／session.run、活性化／選別の段内訳を記録。
+  計測区間を最初の投入から最後の結果確定までとし、壁時計比とワーカー数で
+  調整した第二指標を併記。`other > 5%` は判定せず未計測とし、結果 JSON に
+  条件・fixture 指紋、環境要約、バッチ分布、キュー深度、先頭ブロック時間、
+  失敗試行の帰属、代表値定義を記録。必須キー欠落・区間合計の 1% 超不一致は
+  非ゼロ終了。掃引条件は枚数とバッチで上限を制限する。
 - Florence-2 captioner edge hardening: `CaptionerConfig` exposes `tasks` as a
   read-only mapping and is hashable; diagnostics bound dynamic exception type
   names, broken exception stringification and preprocessor log messages and
