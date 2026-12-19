@@ -167,7 +167,8 @@ class CoordinatorClock:
         self.measurement_ended_at: float | None = None
         self.measurement_end_reason: str | None = None
         self._measurement_active = False
-        self.reclassify_overflow = False
+        self.reclassify_overflow_full = False
+        self.reclassify_overflow_measurement = False
 
     # -- 基本操作 ---------------------------------------------------------
     def start(self) -> None:
@@ -254,8 +255,8 @@ class CoordinatorClock:
         """排他状態間で時間を付け替える（合計は変えない）。
 
         core が計測した postprocess 時間を inference 状態から postprocess 状態へ
-        移すために使う。要求量が移動元の実測時間を超えた場合は黙って切り捨てず
-        ``reclassify_overflow`` を立て、計測を未計測として扱う。戻り値は実際に
+        移すために使う。要求量が移動元の実測時間を超えた場合は黙って切り捨てず、
+        全体会計と区間会計を別々に overflow として記録する。戻り値は実際に
         動かせた秒数（最大値）。
         """
         if from_state not in COORDINATOR_STATES or to_state not in COORDINATOR_STATES:
@@ -264,11 +265,13 @@ class CoordinatorClock:
         if amount <= 0:
             return 0.0
         moved = 0.0
-        for totals in (self.totals, self.measure_totals):
+        for scope, totals in (("full", self.totals), ("measurement", self.measure_totals)):
             available = float(totals.get(from_state, 0.0))
-            if (amount > available + 1e-9
-                    and (totals is self.totals or self.measurement_started_at is not None)):
-                self.reclassify_overflow = True
+            if amount > available + 1e-9:
+                if scope == "full":
+                    self.reclassify_overflow_full = True
+                elif self.measurement_started_at is not None:
+                    self.reclassify_overflow_measurement = True
             take = min(amount, available)
             if take <= 0:
                 continue
@@ -319,22 +322,25 @@ class CoordinatorClock:
         reason: str | None,
         closed: bool,
     ) -> dict[str, Any]:
+        rounded_wall = round(float(wall), 6)
         rounded_state = {state: round(float(state_s.get(state, 0.0)), 6)
                          for state in COORDINATOR_STATES}
+        rounded_residual = round(max(0.0, float(residual)), 6)
         ratios = {
-            state: (round(rounded_state[state] / wall, 6) if wall > 0 else 0.0)
+            state: (round(rounded_state[state] / rounded_wall, 6)
+                    if rounded_wall > 0 else 0.0)
             for state in COORDINATOR_STATES
         }
-        other_ratio = ((rounded_state["other"] + max(0.0, residual)) / wall
-                       if wall > 0 else 0.0)
+        other_ratio = ((rounded_state["other"] + rounded_residual) / rounded_wall
+                       if rounded_wall > 0 else 0.0)
         return {
-            "wall_s": round(wall, 6),
+            "wall_s": rounded_wall,
             "state_s": rounded_state,
             "exclusive_ratio": ratios,
             "other_ratio": round(other_ratio, 6),
-            "residual_s": round(max(0.0, residual), 6),
+            "residual_s": rounded_residual,
             "interval_closed": bool(closed),
-            "other_ratio_check_applies": bool(wall >= MIN_TOTAL_FOR_RATIO),
+            "other_ratio_check_applies": bool(rounded_wall >= MIN_TOTAL_FOR_RATIO),
             "unmeasured": bool(unmeasured),
             "unmeasured_reason": reason,
         }
@@ -345,7 +351,7 @@ class CoordinatorClock:
         全体会計（起動〜終了）は ``full_accounting`` に別キーで常に公開し、
         ``measurement`` の未計測判定は計測区間（最初の投入〜最後の結果確定）
         だけで決める。投入が一度も無い場合は区間を作らず ``no_submission`` と
-        して未計測にする。
+        して未計測にし、``coordinator_unmeasured`` も同じ判定に揃える。
         """
         now = float(self._clock())
         while self._stack:
@@ -361,12 +367,11 @@ class CoordinatorClock:
             elif (total >= MIN_TOTAL_FOR_RATIO
                   and (self.totals["other"] + residual) / total > OTHER_MAX_RATIO):
                 full_reason = "other_ratio"
-            elif self.reclassify_overflow:
+            elif self.reclassify_overflow_full:
                 full_reason = "reclassify_overflow"
         full_block = self._measurement_dict(
             self.totals, total, residual,
             unmeasured=full_reason is not None, reason=full_reason, closed=True)
-        full_block["threshold_checks"] = evaluate_stage_thresholds(full_block)
 
         if self.measurement_started_at is None:
             measure_wall = 0.0
@@ -387,7 +392,7 @@ class CoordinatorClock:
                 measurement_reason = "interval_incomplete"
             elif self.measurement_end_reason:
                 measurement_reason = self.measurement_end_reason
-            elif self.reclassify_overflow:
+            elif self.reclassify_overflow_measurement:
                 measurement_reason = "reclassify_overflow"
             elif measure_mismatch > interval_sum_tolerance_s(measure_wall):
                 measurement_reason = "residual"
@@ -401,31 +406,23 @@ class CoordinatorClock:
             reason=measurement_reason, closed=closed)
         base_measurement["threshold_checks"] = evaluate_stage_thresholds(base_measurement)
 
-        # 旧 coordinator_unmeasured は、区間がある実行では区間判定に従う。
-        # 区間開始前の単体利用（mark_measure_start 未呼び出し）だけは全体判定を返す。
-        top_reason = (measurement_reason if self.measurement_started_at is not None
-                      else full_reason)
+        top_reason = measurement_reason
         stats: dict[str, Any] = {
             "coordinator_total_s": round(total, 6),
             "head_blocked_s": round(self.head_blocked_s, 6),
             "budget_wait_s": round(self.budget_wait_s, 6),
             "coordinator_other_s": round(self.totals["other"], 6),
-            "coordinator_postprocess_s": round(
-                base_measurement["state_s"]["postprocess"]
-                if self.measurement_started_at is not None
-                else self.totals["postprocess"], 6),
             "coordinator_unmeasured": top_reason is not None,
+            "coordinator_unmeasured_reason": top_reason,
             "measurement": base_measurement,
             "full_accounting": full_block,
             "coordinator_full": full_block,
             "coordinator_full_unmeasured": full_reason is not None,
             "coordinator_full_unmeasured_reason": full_reason,
         }
-        if top_reason is not None:
-            stats["coordinator_unmeasured_reason"] = top_reason
-            return stats
         stats.update({stats_totals_key(state): round(self.totals[state], 6)
                       for state in COORDINATOR_STATES})
+        stats["coordinator_postprocess_s"] = stats[stats_totals_key("postprocess")]
         return stats
 
 
@@ -1451,6 +1448,10 @@ RESULT_REQUIRED_KEYS = (
     "generated_by",
     "model_id",
     "condition_model",
+    "requested_condition",
+    "applied_condition",
+    "condition_clamped",
+    "applied_condition_model",
     "condition_fingerprint",
     "fixture_fingerprint",
     "environment_summary",
@@ -1625,7 +1626,7 @@ def complete_measurement(
         "outside_interval": {},
     }
     if "other_ratio_check_applies" not in result:
-        result["other_ratio_check_applies"] = bool(wall >= MIN_TOTAL_FOR_RATIO)
+        result["other_ratio_check_applies"] = bool(round(wall, 6) >= MIN_TOTAL_FOR_RATIO)
     result["threshold_checks"] = evaluate_stage_thresholds(result)
     if result.get("unmeasured") is None:
         result["unmeasured"] = False
@@ -1729,6 +1730,59 @@ def _compare_check_value(left: Any, right: Any) -> bool:
     return left == right
 
 
+def _validate_condition_records(payload: dict[str, Any]) -> list[str]:
+    problems: list[str] = []
+    requested = payload.get("requested_condition")
+    applied = payload.get("applied_condition")
+    blocks_ok = True
+    for name, block in (("requested_condition", requested), ("applied_condition", applied)):
+        if not isinstance(block, dict):
+            problems.append(f"{name} must be an object")
+            blocks_ok = False
+            continue
+        for field_name in ("batch", "workers"):
+            value = block.get(field_name)
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                problems.append(f"{name}.{field_name} must be a positive integer")
+                blocks_ok = False
+    clamped = payload.get("condition_clamped")
+    if not isinstance(clamped, bool):
+        problems.append("condition_clamped must be a boolean")
+        clamped = None
+    if blocks_ok:
+        assert isinstance(requested, dict) and isinstance(applied, dict)
+        expected_clamped = (requested["batch"] != applied["batch"]
+                            or requested["workers"] != applied["workers"])
+        if clamped is not None and clamped != expected_clamped:
+            problems.append("condition_clamped does not match requested/applied conditions")
+        model = payload.get("condition_model")
+        if not isinstance(model, str) or not model:
+            problems.append("condition_model must be a non-empty string")
+        else:
+            provider = model.split("-b", 1)[0] if "-b" in model else model
+            expected_applied_model = f"{provider}-b{applied['batch']}-w{applied['workers']}"
+            if payload.get("applied_condition_model") != expected_applied_model:
+                problems.append("applied_condition_model does not match applied_condition")
+    contract = (payload.get("run") or {}).get("contract") if isinstance(payload.get("run"), dict) else None
+    if isinstance(contract, dict):
+        cond = contract.get("condition")
+        if isinstance(cond, dict):
+            req_b = cond.get("requested_batch")
+            req_w = cond.get("requested_workers")
+            app_b = cond.get("batch")
+            app_w = cond.get("workers")
+            cond_clamped = cond.get("clamped")
+            if blocks_ok:
+                assert isinstance(requested, dict) and isinstance(applied, dict)
+                if req_b != requested["batch"] or req_w != requested["workers"]:
+                    problems.append("run.contract.condition requested values differ")
+                if app_b != applied["batch"] or app_w != applied["workers"]:
+                    problems.append("run.contract.condition applied values differ")
+                if isinstance(cond_clamped, bool) and clamped is not None and cond_clamped != clamped:
+                    problems.append("run.contract.condition.clamped differs")
+    return problems
+
+
 def validate_result_payload(payload: Any) -> list[str]:
     """結果 JSON の必須キー・形状・数値・区間整合・閾値整合を検証する。"""
     problems: list[str] = []
@@ -1753,8 +1807,9 @@ def validate_result_payload(payload: Any) -> list[str]:
     rep_def = payload.get("representative_definition")
     if not isinstance(rep_def, dict):
         problems.append("representative_definition must be an object")
-    elif not isinstance(rep_def.get("rule"), str) or not rep_def.get("rule"):
-        problems.append("representative_definition.rule must be a non-empty string")
+    elif rep_def != REPRESENTATIVE_DEFINITION:
+        problems.append("representative_definition differs from canonical definition")
+    problems.extend(_validate_condition_records(payload))
 
     measurement = payload.get("measurement")
     problems.extend(_validate_measurement(measurement, prefix="measurement"))
@@ -1776,10 +1831,14 @@ def validate_result_payload(payload: Any) -> list[str]:
     iterations: list[Any] = []
     if contract is not None:
         cond_fp = contract.get("condition_fingerprint")
-        if cond_fp is not None and cond_fp != top_condition_fp:
+        if not isinstance(cond_fp, str) or not cond_fp:
+            problems.append("run.contract.condition_fingerprint is required")
+        elif cond_fp != top_condition_fp:
             problems.append("run.contract.condition_fingerprint differs from top-level")
         fix_fp = contract.get("fixture_fingerprint")
-        if fix_fp is not None and fix_fp != top_fixture_fp:
+        if not isinstance(fix_fp, str) or not fix_fp:
+            problems.append("run.contract.fixture_fingerprint is required")
+        elif fix_fp != top_fixture_fp:
             problems.append("run.contract.fixture_fingerprint differs from top-level")
         raw_iterations = contract.get("iterations")
         if not isinstance(raw_iterations, list):
@@ -1803,6 +1862,10 @@ def validate_result_payload(payload: Any) -> list[str]:
                 problems.extend(_validate_measurement(
                     iter_measurement, prefix=f"{prefix}.measurement"))
                 if isinstance(iter_measurement, dict):
+                    meas_wall = _number_value(iter_measurement.get("wall_s"))
+                    if (wall_num is not None and meas_wall is not None
+                            and abs(wall_num - meas_wall) > max(1e-6, abs(wall_num) * 1e-6)):
+                        problems.append(f"{prefix}.wall_s does not match measurement.wall_s")
                     if iter_measurement.get("condition_fingerprint") != top_condition_fp:
                         problems.append(f"{prefix}.measurement.condition_fingerprint differs")
                     if iter_measurement.get("fixture_fingerprint") != top_fixture_fp:
@@ -1827,8 +1890,16 @@ def validate_result_payload(payload: Any) -> list[str]:
             if (expected_wall is not None
                     and abs(rep_wall_num - expected_wall) > max(1e-6, abs(expected_wall) * 1e-6)):
                 problems.append("representative.wall_s does not match selected iteration")
-        if not isinstance(representative.get("definition"), dict):
-            problems.append("representative.definition must be an object")
+        if not isinstance(rep_index, bool) and isinstance(rep_index, int) and iterations:
+            walls = [_number_value(it.get("wall_s")) if isinstance(it, dict) else None
+                     for it in iterations]
+            if all(value is not None for value in walls):
+                expected_index = representative_index(
+                    [float(value) for value in walls if value is not None])
+                if rep_index != expected_index:
+                    problems.append("representative.index does not match representative rule")
+        if representative.get("definition") != REPRESENTATIVE_DEFINITION:
+            problems.append("representative.definition differs from canonical definition")
         if "measurement" not in representative:
             problems.append("representative missing measurement")
         else:
@@ -1844,6 +1915,8 @@ def validate_result_payload(payload: Any) -> list[str]:
                         and isinstance(rep_iteration.get("measurement"), dict)
                         and rep_measurement != rep_iteration.get("measurement")):
                     problems.append("representative.measurement differs from selected iteration")
+                if isinstance(measurement, dict) and measurement != rep_measurement:
+                    problems.append("measurement differs from representative.measurement")
     return problems
 
 
@@ -1911,6 +1984,12 @@ def _validate_measurement(measurement: Any, *, prefix: str) -> list[str]:
     residual_value = _number_value(residual) if _finite_number(residual) else None
     if residual_value is None or residual_value < 0:
         problems.append(f"{prefix}.residual_s must be a finite non-negative number")
+    elif wall_value is not None and state_ok:
+        expected_residual = round(max(0.0, wall_value - state_total), 6)
+        residual_tol = max(1e-4, abs(wall_value) * 1e-4)
+        if abs(residual_value - expected_residual) > residual_tol:
+            problems.append(
+                f"{prefix}.residual_s does not match wall_s - state_s total")
     other_ratio = measurement.get("other_ratio")
     other_value = _number_value(other_ratio) if _finite_number(other_ratio) else None
     if other_value is None or other_value < 0:
@@ -1930,9 +2009,17 @@ def _validate_measurement(measurement: Any, *, prefix: str) -> list[str]:
         problems.append(f"{prefix}.unmeasured_reason must be a string or null")
     if unmeasured is False and reason is not None:
         problems.append(f"{prefix}.unmeasured_reason must be null when unmeasured is false")
-    other_rule_applies = measurement.get("other_ratio_check_applies", True) is not False
-    if not isinstance(measurement.get("other_ratio_check_applies", True), bool):
+    flag = measurement.get("other_ratio_check_applies")
+    if flag is not None and not isinstance(flag, bool):
         problems.append(f"{prefix}.other_ratio_check_applies must be a boolean")
+    if wall_value is not None:
+        expected_applies = wall_value >= MIN_TOTAL_FOR_RATIO
+        if isinstance(flag, bool) and flag != expected_applies:
+            problems.append(
+                f"{prefix}.other_ratio_check_applies does not match wall_s boundary")
+        other_rule_applies = expected_applies
+    else:
+        other_rule_applies = True
     if (other_rule_applies and other_value is not None and other_value > OTHER_MAX_RATIO
             and unmeasured is False):
         problems.append(
@@ -1987,12 +2074,76 @@ def _validate_measurement(measurement: Any, *, prefix: str) -> list[str]:
                 stage_ok = False
         decode_value = _number_value(stage.get("decode_s"))
         worker_value = _number_value(stage.get("preprocess_worker_s"))
+        resize_value = _number_value(stage.get("resize_s"))
+        normalize_value = _number_value(stage.get("normalize_s"))
+        stack_value = _number_value(stage.get("stack_s"))
+        session_value = _number_value(stage.get("session_run_s"))
+        activate_value = _number_value(stage.get("activate_s"))
+        select_value = _number_value(stage.get("select_s"))
+        inference_stage = _number_value(stage.get("inference_s"))
+        postprocess_stage = _number_value(stage.get("postprocess_s"))
         if (stage_ok and pre_total_value is not None
                 and decode_value is not None and worker_value is not None):
             expected_total = decode_value + worker_value
             if abs(pre_total_value - expected_total) > 1e-4:
                 problems.append(
                     f"{prefix}.preprocess_total_s does not equal decode_s + preprocess_worker_s")
+        if stage_ok:
+            assert (worker_value is not None and resize_value is not None
+                    and normalize_value is not None and stack_value is not None
+                    and session_value is not None and activate_value is not None
+                    and select_value is not None and inference_stage is not None
+                    and postprocess_stage is not None)
+            if abs(worker_value - (resize_value + normalize_value)) > max(
+                    0.005, abs(worker_value) * 0.05):
+                problems.append(
+                    f"{prefix}.stage_breakdown.preprocess_worker_s != resize_s + normalize_s")
+            if abs(inference_stage - (stack_value + session_value)) > max(
+                    1e-4, abs(inference_stage) * 1e-4):
+                problems.append(
+                    f"{prefix}.stage_breakdown.inference_s != stack_s + session_run_s")
+            if abs(postprocess_stage - (activate_value + select_value)) > max(
+                    1e-4, abs(postprocess_stage) * 1e-4):
+                problems.append(
+                    f"{prefix}.stage_breakdown.postprocess_s != activate_s + select_s")
+            ratio_map = stage.get("ratio_to_wall")
+            if not isinstance(ratio_map, dict):
+                problems.append(f"{prefix}.stage_breakdown.ratio_to_wall must be an object")
+            else:
+                ratio_keys = [f"{name}_s" for name in STAGE_NAMES] + [
+                    "preprocess_worker_s", "preprocess_total_s",
+                    "inference_s", "postprocess_s"]
+                for ratio_key in ratio_keys:
+                    ratio_val = _number_value(ratio_map.get(ratio_key))
+                    if ratio_val is None or ratio_val < 0:
+                        problems.append(
+                            f"{prefix}.stage_breakdown.ratio_to_wall.{ratio_key} invalid")
+                        continue
+                    source_val = _number_value(stage.get(ratio_key))
+                    if wall_value is not None and wall_value > 0 and source_val is not None:
+                        expected_ratio = source_val / wall_value
+                        if abs(ratio_val - expected_ratio) > max(
+                                1e-4, abs(expected_ratio) * 1e-4):
+                            problems.append(
+                                f"{prefix}.stage_breakdown.ratio_to_wall.{ratio_key} "
+                                "does not match stage seconds / wall_s")
+                    elif ratio_val != 0.0:
+                        problems.append(
+                            f"{prefix}.stage_breakdown.ratio_to_wall.{ratio_key} must be 0")
+            if unmeasured is False and isinstance(state_s, dict):
+                state_inference = _number_value(state_s.get("inference"))
+                state_post = _number_value(state_s.get("postprocess"))
+                if (state_inference is not None
+                        and abs(state_inference - inference_stage) > max(
+                            0.01, abs(inference_stage) * 0.05)):
+                    problems.append(
+                        f"{prefix}.state_s.inference does not match stage_breakdown.inference_s")
+                if (state_post is not None
+                        and abs(state_post - postprocess_stage) > max(
+                            0.001, abs(postprocess_stage) * 0.05)):
+                    problems.append(
+                        f"{prefix}.state_s.postprocess does not match "
+                        "stage_breakdown.postprocess_s")
     if not isinstance(measurement.get("batch_distribution"), dict):
         problems.append(f"{prefix}.batch_distribution must be an object")
     else:
@@ -2066,8 +2217,9 @@ def _validate_measurement(measurement: Any, *, prefix: str) -> list[str]:
             problems.append(f"{prefix}.{key} must be a non-empty string")
     if not isinstance(measurement.get("environment_summary"), dict):
         problems.append(f"{prefix}.environment_summary must be an object")
-    if not isinstance(measurement.get("representative_definition"), dict):
-        problems.append(f"{prefix}.representative_definition must be an object")
+    if measurement.get("representative_definition") != REPRESENTATIVE_DEFINITION:
+        problems.append(
+            f"{prefix}.representative_definition differs from canonical definition")
     return problems
 
 

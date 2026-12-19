@@ -60,13 +60,16 @@ def test_coordinator_states_are_exclusive_and_sum_to_wall():
     clock = measure.CoordinatorClock()
     clock.start()
     with clock.state("other"):
+        clock.mark_measure_start()
         with clock.state("eligibility"):
             time.sleep(0.002)
         with clock.state("wait"):
             time.sleep(0.002)
             clock.record_subset("head_blocked", 0.001)
+        clock.mark_measure_end()
     stats = clock.as_stats()
     assert stats["coordinator_unmeasured"] is False
+    assert stats["coordinator_unmeasured_reason"] is None
     assert stats["coordinator_eligibility_s"] > 0
     assert stats["coordinator_wait_s"] > 0
     assert stats["head_blocked_s"] == approx(0.001)
@@ -78,14 +81,17 @@ def test_coordinator_marks_other_ratio_as_unmeasured():
     clock = measure.CoordinatorClock()
     clock.start()
     with clock.state("other"):
+        clock.mark_measure_start()
         time.sleep(0.06)
+        clock.mark_measure_end()
     with clock.state("wait"):
         time.sleep(0.001)
     stats = clock.as_stats()
     assert stats["coordinator_unmeasured"] is True
     assert stats["coordinator_unmeasured_reason"] == "other_ratio"
-    # 未計測のときは部分値（状態別秒）を公開しない。
-    assert "coordinator_wait_s" not in stats
+    # 未計測でも今回 run の状態値は明示的に上書きして公開する。
+    assert stats["coordinator_wait_s"] >= 0
+    assert stats["coordinator_other_s"] > 0
 
 
 def test_coordinator_event_table_and_schema_are_fixed():

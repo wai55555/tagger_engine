@@ -303,9 +303,6 @@ def measure_stats(clock, budget, queue_depth_max: int,
             head_blocked_s=float(stats.get("head_blocked_s", 0.0) or 0.0),
         )
         stats["measurement"] = completed
-        if completed.get("unmeasured_reason") == "no_submission":
-            stats["coordinator_unmeasured"] = True
-            stats["coordinator_unmeasured_reason"] = "no_submission"
     return stats
 
 
@@ -1255,7 +1252,10 @@ class _TaggingPipeline:
         if self.clock.measurement_active():
             # 最後の結果確定まで到達しなかった（停止・致命的失敗）。区間は閉じるが
             # 未計測として扱う。
-            self.clock.mark_measure_end(reason="teardown_before_last_result")
+            force_reason = (getattr(self, "_stream_incomplete_reason", None)
+                            or getattr(self, "_measurement_force_unmeasured_reason", None)
+                            or "teardown_before_last_result")
+            self.clock.mark_measure_end(reason=force_reason)
         with self.clock.state("teardown"):
             if self.executor is not None:
                 # 停止・致命的例外では未実行 future を捨てる。正常終了時は全て完了済み。
@@ -1662,6 +1662,8 @@ class _StreamingPipeline(_TaggingPipeline):
         self._sweep_error = ""
         self._sweep_cursor = 0
         self._sweep_skip: set[int] = set()
+        self._stream_incomplete_reason: str | None = None
+        self._measurement_force_unmeasured_reason: str | None = None
         # 配送済みの先頭からの連続区間（掃引 cursor の開始位置。走査をやり直さない）。
         self._prefix = 0
         self.report_head_blocked = False
@@ -1722,6 +1724,8 @@ class _StreamingPipeline(_TaggingPipeline):
     def _run_inference(self, items):
         if not self.raw_scores:
             return super()._run_inference(items)
+        if not callable(getattr(self.tagger, "infer_prepared_with_scores", None)):
+            self._measurement_force_unmeasured_reason = "raw_scores_fallback_uninstrumented"
         return _infer_with_scores(self.tagger, items, self.thresholds, self.max_tags, self.stats)
 
     def _deliver_failure(self, idx: int, cause, prep) -> None:
@@ -1815,6 +1819,7 @@ class _StreamingPipeline(_TaggingPipeline):
         取り消し、実行中だけを完了まで待つ。残りは ``_ready`` に積まず、
         ``stream()`` が 1 件ずつ生成する（走査・保持を有界に保つ）。
         """
+        self._stream_incomplete_reason = "stream_stopped"
         self.result.stopped_at = self.elig_ptr
         if self.stats is not None:
             # 直列経路と同じく、停止したことを stats にも残す（インデックス）。
@@ -1853,6 +1858,7 @@ class _StreamingPipeline(_TaggingPipeline):
 
     def _errorize_remaining(self, batch_indices, cause, reason: str) -> None:
         """後発の推論不能（固定バッチ失敗・非対応化）で残りを error にする。"""
+        self._stream_incomplete_reason = "stream_errorized"
         self.inference_disabled = True
         self.inference_disabled_reason = reason or "inference failed"
         dropped: dict[int, Any] = {}
@@ -1982,6 +1988,7 @@ class _StreamingPipeline(_TaggingPipeline):
                         if self._sweep_status is None and self._stopped():
                             raise _PipelineStop()
                         yield self._emit(self._ready.popleft())
+                        self._note_stream_delivery_consumed()
                         continue
                     if self._sweep_status is not None:
                         item = self._next_sweep_item()
@@ -1989,6 +1996,7 @@ class _StreamingPipeline(_TaggingPipeline):
                             self._sweep_status = None
                             continue
                         yield self._emit(item)
+                        self._note_stream_delivery_consumed()
                         continue
                     if self._complete():
                         break
@@ -2031,13 +2039,25 @@ class _StreamingPipeline(_TaggingPipeline):
             self._error_items += 1
         elif item.status == "cancelled":
             self._cancelled_items += 1
-        if (self._delivered_count >= self.total and self.first_submit_at is not None
-                and self.last_result_at is None):
-            now = perf_counter()
-            self.last_result_at = now
-            if self.clock.measurement_active():
-                self.clock.mark_measure_end(now=now)
         return item
+
+    def _note_stream_delivery_consumed(self) -> None:
+        """最後の配送が消費者へ渡り切った時点で計測区間を閉じる。
+
+        ストリーミングは yield で消費者へ制御を移すため、消費者が最後の 1 件を
+        処理して次の next() を呼んだ時点で区間を閉じる（最後の 1 件だけ消費者
+        時間が区間外になる非対称を防ぐ）。停止・errorize 掃引で閉じた場合は
+        それぞれの理由で未計測にする。
+        """
+        if (self._delivered_count < self.total or self.first_submit_at is None
+                or self.last_result_at is not None):
+            return
+        now = perf_counter()
+        self.last_result_at = now
+        if self.clock.measurement_active():
+            reason = (self._stream_incomplete_reason
+                      or self._measurement_force_unmeasured_reason)
+            self.clock.mark_measure_end(now=now, reason=reason)
 
 
 def _iter_serial_results(tagger, paths, *, thresholds, max_tags, stop_checker, stats):
