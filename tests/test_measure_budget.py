@@ -696,7 +696,9 @@ def test_coordinator_subset_timers_stay_within_the_wait_and_inference_states(tmp
     assert stats["budget_wait_s"] <= stats["coordinator_wait_s"] + 1e-6
     # 後処理は inference から分離した独立の排他状態として出る。
     assert "coordinator_postprocess_s" in stats
-    assert stats["coordinator_postprocess_s"] >= 0
+    assert stats["coordinator_postprocess_s"] == approx(
+        float(stats.get("postprocess_s", 0.0)), abs=0.005)
+    assert stats["coordinator_postprocess_s"] <= stats["coordinator_total_s"]
 
 
 def test_two_stage_budget_is_used_and_fully_released(tmp_path):

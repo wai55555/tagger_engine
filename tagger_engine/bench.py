@@ -50,9 +50,28 @@ class Condition:
     thresholds: dict | None = None
     max_tags: dict | None = None
 
+    def __post_init__(self) -> None:
+        for name in ("batch", "workers"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValueError(f"{name} must be a positive integer, got {value!r}")
+
     @property
     def key(self) -> str:
         return f"{self.provider}-b{self.batch}-w{self.workers}"
+
+
+def _condition_spec(condition: Condition) -> dict[str, Any]:
+    return {
+        "provider": condition.provider,
+        "batch": condition.batch,
+        "workers": condition.workers,
+        "onnx_threads": condition.onnx_threads,
+        "warmup": condition.warmup,
+        "iterations": condition.iterations,
+        "thresholds": measure.threshables(condition.thresholds),
+        "max_tags": measure.threshables(condition.max_tags),
+    }
 
 
 def clamp_condition_for_fixture(condition: Condition, fixture_count: int) -> Condition:
@@ -475,6 +494,9 @@ def run_condition(condition: Condition, *, model_id: str, models_root: Path,
             "workers": applied_condition.workers,
             "requested_batch": condition.batch,
             "requested_workers": condition.workers,
+            "clamped": (
+                applied_condition.batch != condition.batch
+                or applied_condition.workers != condition.workers),
             "onnx_threads": condition.onnx_threads,
             "warmup": condition.warmup,
             "iterations": condition.iterations,
@@ -567,6 +589,12 @@ def run_condition(condition: Condition, *, model_id: str, models_root: Path,
         "effective_provider": effective,
         "effective_batch": last.get("effective_batch"),
         "effective_workers": last.get("effective_workers"),
+        "requested_batch": condition.batch,
+        "requested_workers": condition.workers,
+        "applied_batch": applied_condition.batch,
+        "applied_workers": applied_condition.workers,
+        "clamped": (applied_condition.batch != condition.batch
+                    or applied_condition.workers != condition.workers),
         "environment": environment,
         "contract": contract,
     }
@@ -596,6 +624,17 @@ def build_payload(condition: Condition, run: dict[str, Any], *, images: list,
         )
     else:
         measurement = {}
+    condition_info = contract.get("condition") or {}
+    requested_batch = int(condition_info.get("requested_batch", condition.batch))
+    requested_workers = int(condition_info.get("requested_workers", condition.workers))
+    applied_batch = int(condition_info.get("batch", run.get("applied_batch", condition.batch)))
+    applied_workers = int(condition_info.get("workers", run.get("applied_workers", condition.workers)))
+    requested_condition_block = {"batch": requested_batch, "workers": requested_workers}
+    applied_condition_block = {"batch": applied_batch, "workers": applied_workers}
+    clamped_flag = bool(condition_info.get(
+        "clamped",
+        run.get("clamped", requested_batch != applied_batch or requested_workers != applied_workers)))
+    applied_condition_model = f"{condition.provider}-b{applied_batch}-w{applied_workers}"
     payload = {
         "schema": measure.S0_SCHEMA_VERSION,
         "generated_by": "tagger_engine/bench.py",
@@ -604,6 +643,10 @@ def build_payload(condition: Condition, run: dict[str, Any], *, images: list,
         "condition_model": condition.key,
         "condition_fingerprint": condition_fp or str(
             (run.get("contract") or {}).get("condition_fingerprint") or ""),
+        "requested_condition": requested_condition_block,
+        "applied_condition": applied_condition_block,
+        "condition_clamped": clamped_flag,
+        "applied_condition_model": applied_condition_model,
         "fixture_fingerprint": fixture_fp,
         "environment_summary": dict(env_summary or {}),
         "representative_definition": measure.REPRESENTATIVE_DEFINITION,
@@ -765,32 +808,81 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     if args.command == "compare":
-        result = compare(load_payload(Path(args.legacy)), load_payload(Path(args.current)))
+        legacy_payload = load_payload(Path(args.legacy))
+        current_payload = load_payload(Path(args.current))
+        schema_problems = measure.validate_result_payload(current_payload)
+        if schema_problems:
+            print("result schema validation failed: " + "; ".join(schema_problems),
+                  file=sys.stderr)
+            print(json.dumps({"ok": False, "schema_errors": schema_problems},
+                             ensure_ascii=False, indent=2))
+            return 4
+        result = compare(legacy_payload, current_payload)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0 if result["ok"] else 1
     if args.command == "plan":
-        conditions = [
-            clamp_condition_for_fixture(Condition(**item), args.fixture_count)
-            for item in json.loads(Path(args.conditions).read_text(encoding="utf-8"))
-        ]
+        if args.fixture_count <= 0:
+            print("fixture-count must be a positive integer", file=sys.stderr)
+            return 2
+        try:
+            raw_items = json.loads(Path(args.conditions).read_text(encoding="utf-8"))
+            if not isinstance(raw_items, list):
+                raise TypeError("conditions must be a JSON list")
+            requested = [Condition(**item) for item in raw_items]
+        except (OSError, ValueError, TypeError) as exc:
+            print(f"invalid conditions: {exc}", file=sys.stderr)
+            return 2
+        mapping: list[dict[str, Any]] = []
+        applied_unique: list[Condition] = []
+        seen_specs: dict[str, int] = {}
+        for index, requested_condition in enumerate(requested):
+            applied = clamp_condition_for_fixture(requested_condition, args.fixture_count)
+            req_spec = _condition_spec(requested_condition)
+            app_spec = _condition_spec(applied)
+            identity = json.dumps(app_spec, sort_keys=True, ensure_ascii=False)
+            duplicate_of = seen_specs.get(identity)
+            excluded = duplicate_of is not None
+            if not excluded:
+                seen_specs[identity] = index
+                applied_unique.append(applied)
+            mapping.append({
+                "index": index,
+                "requested": req_spec,
+                "applied": app_spec,
+                "clamped": (applied.batch != requested_condition.batch
+                            or applied.workers != requested_condition.workers),
+                "excluded_duplicate": excluded,
+                "duplicate_of": duplicate_of,
+            })
+
         def estimate_one(condition: Condition, *, count: int = args.fixture_count) -> float:
             # 条件 1 件あたりの周辺費用（固定費は fixed_s で 1 回だけ足す）。
             return measure.estimate_condition_seconds(condition, fixture_count=count)
 
         fixed_s = measure.estimate_fixed_seconds(fixture_count=args.fixture_count)
-        plan = measure.plan_conditions(conditions, budget_s=args.budget_min * 60.0,
+        plan = measure.plan_conditions(applied_unique, budget_s=args.budget_min * 60.0,
                                        estimate=estimate_one, fixed_s=fixed_s)
-        print(json.dumps(plan.as_dict(), ensure_ascii=False, indent=2))
+        out = plan.as_dict()
+        out["requested_conditions"] = [entry["requested"] for entry in mapping]
+        out["applied_conditions"] = [entry["applied"] for entry in mapping]
+        out["condition_mapping"] = mapping
+        out["duplicates"] = [entry for entry in mapping if entry["excluded_duplicate"]]
+        out["duplicate_count"] = len(out["duplicates"])
+        print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0 if plan.within_budget else 1
 
-    condition = _condition_from(args)
+    try:
+        condition = _condition_from(args)
+    except ValueError as exc:
+        print(f"invalid condition: {exc}", file=sys.stderr)
+        return 2
     images = collect_images(args.images, limit=args.limit)
     if not images:
         print("no images found", file=sys.stderr)
         return 2
-    condition = clamp_condition_for_fixture(condition, len(images))
+    effective_condition = clamp_condition_for_fixture(condition, len(images))
     models_root = Path(args.models_root)
-    estimated_s = measure.estimate_run_seconds([condition], fixture_count=len(images))
+    estimated_s = measure.estimate_run_seconds([effective_condition], fixture_count=len(images))
     budget_s = float(args.budget_min) * 60.0
     if estimated_s > budget_s:
         print(f"estimated {estimated_s:.1f}s exceeds the {budget_s:.0f}s budget; "
@@ -824,6 +916,13 @@ def main(argv: list[str] | None = None) -> int:
         return 4
     if args.resume:
         stored = load_payload(Path(args.resume))
+        stored_problems = measure.validate_result_payload(stored)
+        if stored_problems:
+            print("resume payload schema validation failed: " + "; ".join(stored_problems),
+                  file=sys.stderr)
+            print(json.dumps({"ok": False, "schema_errors": stored_problems},
+                             ensure_ascii=False, indent=2))
+            return 4
         ok, reasons = resume_check(stored, payload)
         if not ok:
             print("refusing to resume: " + "; ".join(reasons), file=sys.stderr)
@@ -880,6 +979,13 @@ def main(argv: list[str] | None = None) -> int:
         "provider": run["effective_provider"],
         "provider_issues": run["contract"]["provider_issues"],
         "effective": payload.get("effective"),
+        "requested_condition": payload.get("requested_condition"),
+        "applied_condition": payload.get("applied_condition"),
+        "condition_clamped": payload.get("condition_clamped"),
+        "requested_batch": (payload.get("requested_condition") or {}).get("batch"),
+        "requested_workers": (payload.get("requested_condition") or {}).get("workers"),
+        "applied_batch": (payload.get("applied_condition") or {}).get("batch"),
+        "applied_workers": (payload.get("applied_condition") or {}).get("workers"),
         "files": len(images),
         "iterations": len(iterations),
         "wall_s": last.get("wall_s"),

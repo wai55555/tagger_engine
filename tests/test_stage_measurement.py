@@ -1,8 +1,10 @@
 """M1 段別判定（排他状態・二重判定・区間会計・スキーマ検証）の性質テスト。"""
 import copy
+import json
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 
@@ -58,6 +60,11 @@ class _SyntheticTagger:
             measure.record_stage_stat(stats, "session_run", 0.0)
             measure.record_stage_stat(stats, "activate", self.postprocess_delay)
             measure.record_stage_stat(stats, "select", 0.0)
+            hist = stats.get("batch_hist")
+            if not isinstance(hist, dict):
+                hist = measure.empty_hist(measure.BATCH_HIST_BUCKETS)
+            measure.bump_hist(hist, "ok", str(len(items)))
+            stats["batch_hist"] = hist
         return [tagger_engine.TagResult(tags=[]) for _ in items]
 
     def infer_prepared_scores(self, items):
@@ -140,11 +147,13 @@ def test_other_ratio_above_five_percent_is_unmeasured_and_not_judged():
     clock = measure.CoordinatorClock(clock=lambda: now[0])
     clock.start()
     clock.push("other")
+    clock.mark_measure_start(now=0.0)
     now[0] = 0.06
     clock.pop()
     clock.push("wait")
     now[0] = 0.061
     clock.pop()
+    clock.mark_measure_end(now=0.061)
     stats = clock.as_stats()
     assert measure.OTHER_MAX_RATIO == 0.05
     assert stats["coordinator_unmeasured"] is True
@@ -184,6 +193,7 @@ def test_schema_validation_requires_keys_and_interval_sum_consistency(tmp_path):
         environment_summary={"python": "3.12"},
         representative_definition=measure.REPRESENTATIVE_DEFINITION,
     )
+    iteration = {"wall_s": measurement["wall_s"], "measurement": measurement}
     payload = {
         "schema": measure.S0_SCHEMA_VERSION,
         "generated_by": "test",
@@ -193,11 +203,17 @@ def test_schema_validation_requires_keys_and_interval_sum_consistency(tmp_path):
         "fixture_fingerprint": "fixture",
         "environment_summary": {"python": "3.12"},
         "representative_definition": measure.REPRESENTATIVE_DEFINITION,
+        "representative": {
+            "index": 0,
+            "wall_s": measurement["wall_s"],
+            "definition": measure.REPRESENTATIVE_DEFINITION,
+            "measurement": measurement,
+        },
         "measurement": measurement,
         "fixture": {},
         "environment": {},
         "effective": {},
-        "run": {"contract": {"iterations": [{"measurement": measurement}]}},
+        "run": {"contract": {"iterations": [iteration]}},
         "resume_key": {},
     }
     assert measure.validate_result_payload(payload) == []
@@ -257,13 +273,13 @@ def test_failed_attempts_are_attributed_to_the_failing_stage():
             raise RuntimeError("session exploded")
 
     tagger = object.__new__(OnnxTagger)
-    tagger.tags = [TagMeta(name="t0", category=TagCategory.GENERAL)]
+    tagger.__dict__["tags"] = [TagMeta(name="t0", category=TagCategory.GENERAL)]
     tagger._build_tag_arrays()
-    tagger.session = _FailSession()
-    tagger.input_name = "input"
-    tagger.output_name = "output"
-    tagger.inference_config = InferenceConfig(output_activation="none")
-    tagger.input_batch_dim = None
+    tagger.__dict__["session"] = _FailSession()
+    tagger.__dict__["input_name"] = "input"
+    tagger.__dict__["output_name"] = "output"
+    tagger.__dict__["inference_config"] = InferenceConfig(output_activation="none")
+    tagger.__dict__["input_batch_dim"] = None
     stats: dict = {}
     try:
         tagger.infer_prepared(
@@ -277,3 +293,692 @@ def test_failed_attempts_are_attributed_to_the_failing_stage():
     assert failed["infer_failed_calls"] == 1
     assert failed["by_stage"] == {"session_run": 1}
     assert stats["batch_hist"]["failed"] == {"1": 1}
+
+
+# --- review regression tests -------------------------------------------------
+def _valid_result_payload(stats: dict) -> dict:
+    measurement = measure.attach_measurement_context(
+        stats["measurement"],
+        condition_fingerprint="cond",
+        fixture_fingerprint="fixture",
+        environment_summary={"python": "3.12"},
+        representative_definition=measure.REPRESENTATIVE_DEFINITION,
+    )
+    iteration = {"wall_s": measurement["wall_s"], "measurement": measurement}
+    return {
+        "schema": measure.S0_SCHEMA_VERSION,
+        "generated_by": "test",
+        "model_id": "m",
+        "condition_model": "cpu-b1-w1",
+        "condition_fingerprint": "cond",
+        "fixture_fingerprint": "fixture",
+        "environment_summary": {"python": "3.12"},
+        "representative_definition": measure.REPRESENTATIVE_DEFINITION,
+        "representative": {
+            "index": 0,
+            "wall_s": measurement["wall_s"],
+            "definition": measure.REPRESENTATIVE_DEFINITION,
+            "measurement": measurement,
+        },
+        "measurement": measurement,
+        "fixture": {},
+        "environment": {},
+        "effective": {},
+        "run": {"contract": {
+            "condition_fingerprint": "cond",
+            "fixture_fingerprint": "fixture",
+            "iterations": [iteration],
+        }},
+        "resume_key": {},
+    }
+
+
+def _write_pngs(directory: Path, count: int) -> list[Path]:
+    from tagger_engine.core import Image
+
+    directory.mkdir(parents=True, exist_ok=True)
+    paths = []
+    for index in range(count):
+        path = directory / f"img_{index}.png"
+        Image.new("RGB", (8, 6)).save(path)
+        paths.append(path)
+    return paths
+
+
+def _clock_with_interval_gap(*, wall: float, active: float) -> measure.CoordinatorClock:
+    now = [0.0]
+    clock = measure.CoordinatorClock(clock=lambda: now[0])
+    clock.start()
+    clock.mark_measure_start(now=0.0)
+    now[0] = max(0.0, wall - active)
+    clock.push("wait")
+    now[0] = wall
+    clock.pop()
+    clock.mark_measure_end(now=wall)
+    return clock
+
+
+def _bare_real_tagger(delay: float = 0.001):
+    class _StubSession:
+        def run(self, output_names, input_feed):
+            time.sleep(delay)
+            rows = int(input_feed["input"].shape[0])
+            return [np.full((rows, 2), 0.5, dtype=np.float64)]
+
+    tagger = object.__new__(OnnxTagger)
+    tagger.__dict__["tags"] = [TagMeta(name=f"t{i}", category=TagCategory.GENERAL)
+                               for i in range(2)]
+    tagger._build_tag_arrays()
+    tagger.__dict__["session"] = _StubSession()
+    tagger.__dict__["input_name"] = "input"
+    tagger.__dict__["output_name"] = "output"
+    tagger.__dict__["inference_config"] = InferenceConfig(
+        input_size=16, output_activation="none")
+    tagger.__dict__["input_batch_dim"] = None
+    tagger.__dict__["effective_provider"] = "CPUExecutionProvider"
+    tagger.__dict__["session_providers"] = ["CPUExecutionProvider"]
+    tagger.__dict__["unsupported_reason"] = None
+    tagger.__dict__["tag_meta_lookup"] = {}
+    return tagger
+
+
+def test_streaming_normal_completion_closes_measurement_interval(tmp_path):
+    from tagger_engine.pipeline import iter_tag_results
+
+    paths = _paths(tmp_path, 3)
+    stats: dict = {}
+    items = list(iter_tag_results(
+        _SyntheticTagger(preprocess_delay=0.01, inference_delay=0.01),
+        paths, batch_setting=1, workers_setting=1, stats=stats))
+    assert [item.status for item in items] == ["success", "success", "success"]
+    measurement = stats["measurement"]
+    assert measurement["interval_closed"] is True
+    assert measurement["unmeasured"] is False
+    assert measurement["unmeasured_reason"] is None
+    assert measurement["threshold_checks"]["judged"] is True
+    total = sum(measurement["state_s"].values())
+    assert abs(total - measurement["wall_s"]) <= measure.interval_sum_tolerance_s(
+        measurement["wall_s"])
+    assert stats["coordinator_unmeasured"] is False
+
+
+def test_measurement_unmeasured_uses_interval_only_and_separates_full_accounting(tmp_path):
+    # (a) 区間内 other <= 5%、区間外の other で全体比 > 5%。
+    now = [0.0]
+    clock = measure.CoordinatorClock(clock=lambda: now[0])
+    clock.start()
+    clock.push("other")
+    now[0] = 0.1
+    clock.mark_measure_start(now=0.1)
+    now[0] = 0.101
+    clock.pop()
+    clock.push("wait")
+    now[0] = 0.2
+    clock.pop()
+    clock.mark_measure_end(now=0.2)
+    stats = clock.as_stats()
+    assert stats["measurement"]["unmeasured"] is False
+    assert stats["measurement"]["unmeasured_reason"] is None
+    assert stats["full_accounting"]["unmeasured"] is True
+    assert stats["full_accounting"]["unmeasured_reason"] == "other_ratio"
+    assert stats["coordinator_unmeasured"] is False
+    completed = measure.complete_measurement(
+        stats["measurement"],
+        stage_stats={"decode_s": 0.002, "preprocess_worker_s": 0.008,
+                     "stack_s": 0.03, "session_run_s": 0.0,
+                     "activate_s": 0.0, "select_s": 0.0,
+                     "inference_s": 0.03, "postprocess_s": 0.0},
+        workers=1, preprocess_worker_s=0.008,
+    )
+    assert completed["unmeasured"] is False
+    assert completed["threshold_checks"]["judged"] is True
+
+    # (b) 区間内 other > 5%、区間外を含む全体 other <= 5%。
+    now = [0.0]
+    clock = measure.CoordinatorClock(clock=lambda: now[0])
+    clock.start()
+    clock.push("eligibility")
+    now[0] = 2.0
+    clock.pop()
+    clock.push("other")
+    clock.mark_measure_start(now=2.0)
+    now[0] = 2.06
+    clock.pop()
+    clock.push("wait")
+    now[0] = 2.1
+    clock.pop()
+    clock.mark_measure_end(now=2.1)
+    stats = clock.as_stats()
+    assert stats["full_accounting"]["unmeasured"] is False
+    assert stats["measurement"]["unmeasured"] is True
+    assert stats["measurement"]["unmeasured_reason"] == "other_ratio"
+    assert stats["coordinator_unmeasured"] is True
+    assert stats["coordinator_unmeasured_reason"] == "other_ratio"
+
+    # (c) 一度も投入が無い実行（全件 skip）は区間を作らず no_submission。
+    paths = _paths(tmp_path / "skips", 2)
+    skip_hooks = PipelineHooks(
+        output_path_for=lambda p: Path(str(p) + ".txt"),
+        relative_path_for=lambda p: Path(p.name),
+        exists_fn=lambda p: True,
+        write_fn=lambda ctx, tag_result, account: ("written", None),
+        mode="skip",
+    )
+    skip_stats: dict = {}
+    result = run_tagging(
+        _SyntheticTagger(preprocess_delay=0.001, inference_delay=0.001),
+        paths, thresholds={}, max_tags={}, batch_setting=1, workers_setting=1,
+        hooks=skip_hooks, stats=skip_stats)
+    assert result.skipped == 2
+    assert skip_stats["measurement"]["wall_s"] == 0.0
+    assert skip_stats["measurement"]["interval_closed"] is False
+    assert skip_stats["measurement"]["unmeasured"] is True
+    assert skip_stats["measurement"]["unmeasured_reason"] == "no_submission"
+    assert skip_stats["measurement"]["threshold_checks"]["judged"] is False
+    assert all(value == 0.0 for value in skip_stats["measurement"]["state_s"].values())
+    assert skip_stats["coordinator_unmeasured"] is True
+    assert skip_stats["coordinator_unmeasured_reason"] == "no_submission"
+    assert skip_stats["full_accounting"]["wall_s"] > 0.0
+
+
+def test_schema_validation_rejects_inconsistency_nan_and_broken_shapes(tmp_path):
+    stats = _run_synthetic(tmp_path, preprocess_delay=0.02, inference_delay=0.02)
+    valid = _valid_result_payload(stats)
+    assert measure.validate_result_payload(valid) == []
+
+    mismatch_ratio = copy.deepcopy(valid)
+    mismatch_ratio["measurement"]["exclusive_ratio"]["inference"] += 0.1
+    assert any("does not match state_s/wall_s" in problem
+               for problem in measure.validate_result_payload(mismatch_ratio))
+
+    bad_other = copy.deepcopy(valid)
+    bad_other["measurement"]["other_ratio"] = 0.2
+    bad_other["measurement"]["unmeasured"] = False
+    bad_other["measurement"]["unmeasured_reason"] = None
+    assert any("requires unmeasured=true" in problem
+               for problem in measure.validate_result_payload(bad_other))
+
+    bad_threshold = copy.deepcopy(valid)
+    check = bad_threshold["measurement"]["threshold_checks"]["checks"]["inference_min_70"]
+    check["pass"] = not bool(check["pass"])
+    assert any("threshold_checks" in problem
+               for problem in measure.validate_result_payload(bad_threshold))
+
+    for bad_second in (-0.1, 1e9):
+        payload = copy.deepcopy(valid)
+        payload["measurement"]["second_indicator"] = bad_second
+        assert any("second_indicator" in problem
+                   for problem in measure.validate_result_payload(payload))
+
+    for mutate in (
+        lambda p: p["measurement"].__setitem__("wall_s", float("nan")),
+        lambda p: p["measurement"]["state_s"].__setitem__("other", float("inf")),
+        lambda p: p["measurement"]["exclusive_ratio"].__setitem__("inference", float("nan")),
+    ):
+        payload = copy.deepcopy(valid)
+        mutate(payload)
+        assert any("non-finite" in problem
+                   for problem in measure.validate_result_payload(payload))
+
+    bad_run_string = copy.deepcopy(valid)
+    bad_run_string["run"] = "broken"
+    assert any("run must be an object" in problem
+               for problem in measure.validate_result_payload(bad_run_string))
+
+    missing_contract = copy.deepcopy(valid)
+    missing_contract["run"] = {}
+    assert any("run.contract" in problem
+               for problem in measure.validate_result_payload(missing_contract))
+
+    for broken_iterations in ({"a": 1}, []):
+        payload = copy.deepcopy(valid)
+        payload["run"]["contract"]["iterations"] = broken_iterations
+        assert any("iterations" in problem
+                   for problem in measure.validate_result_payload(payload))
+
+    missing_rep = copy.deepcopy(valid)
+    del missing_rep["representative"]
+    assert any("representative" in problem
+               for problem in measure.validate_result_payload(missing_rep))
+
+    bad_rep_index = copy.deepcopy(valid)
+    bad_rep_index["representative"]["index"] = 5
+    assert any("representative.index" in problem
+               for problem in measure.validate_result_payload(bad_rep_index))
+
+    bad_rep_wall = copy.deepcopy(valid)
+    bad_rep_wall["representative"]["wall_s"] = 999.0
+    assert any("representative.wall_s" in problem
+               for problem in measure.validate_result_payload(bad_rep_wall))
+
+    bad_rep_measurement = copy.deepcopy(valid)
+    bad_rep_measurement["representative"]["measurement"] = copy.deepcopy(
+        bad_rep_measurement["measurement"])
+    bad_rep_measurement["representative"]["measurement"]["unmeasured"] = True
+    assert any("representative.measurement" in problem
+               for problem in measure.validate_result_payload(bad_rep_measurement))
+
+    bad_fp = copy.deepcopy(valid)
+    bad_fp["run"]["contract"]["iterations"][0]["measurement"]["condition_fingerprint"] = "other"
+    assert any("condition_fingerprint differs" in problem
+               for problem in measure.validate_result_payload(bad_fp))
+
+
+def test_cli_compare_and_resume_reject_invalid_payloads(tmp_path, monkeypatch, capsys):
+    bad = tmp_path / "bad.json"
+    bad.write_text(json.dumps({"schema": measure.S0_SCHEMA_VERSION}), encoding="utf-8")
+    legacy = tmp_path / "legacy.json"
+    legacy.write_text("{}", encoding="utf-8")
+    assert bench.main(["compare", "--legacy", str(legacy), "--current", str(bad)]) != 0
+    captured = capsys.readouterr()
+    assert "schema validation failed" in captured.err
+
+    _write_pngs(tmp_path / "imgs", 2)
+    tagger = SimpleNamespace(
+        session=SimpleNamespace(get_providers=lambda: ["CPUExecutionProvider"]),
+        effective_provider="CPUExecutionProvider", model_path=Path("model.onnx"))
+
+    def fake_build(*args, **kwargs):
+        return SimpleNamespace(kind="ok", tagger=tagger, model_path=Path("model.onnx"))
+
+    def fake_collect(tagger_obj, imgs, **kwargs):
+        results = [tagger_engine.TagResult(tags=[]) for _ in imgs]
+        statuses = [tagger_engine.ItemStatus(index=i, path=Path(p), status="written")
+                    for i, p in enumerate(imgs)]
+        return SimpleNamespace(
+            results=results, statuses=statuses, written=len(imgs), errors=0,
+            effective_batch=kwargs.get("batch_setting") or 1,
+            effective_workers=kwargs.get("workers_setting") or 1)
+
+    monkeypatch.setattr(bench.tagger_engine, "build_tagger", fake_build)
+    monkeypatch.setattr(bench.tagger_engine, "collect_tag_results", fake_collect)
+    code = bench.main([
+        "run", "--models-root", str(tmp_path), "--model-id", "m",
+        "--images", str(tmp_path / "imgs"), "--limit", "2",
+        "--provider", "cpu", "--batch", "1", "--workers", "1",
+        "--warmup", "0", "--iterations", "1", "--resume", str(bad),
+    ])
+    captured = capsys.readouterr()
+    assert code != 0
+    assert "resume payload schema validation failed" in captured.err
+
+
+def test_cli_records_requested_and_applied_conditions_and_plan_dedupes(tmp_path, monkeypatch, capsys):
+    _write_pngs(tmp_path / "imgs", 10)
+    tagger = SimpleNamespace(
+        session=SimpleNamespace(get_providers=lambda: ["CPUExecutionProvider"]),
+        effective_provider="CPUExecutionProvider", model_path=Path("model.onnx"))
+
+    def fake_build(*args, **kwargs):
+        return SimpleNamespace(kind="ok", tagger=tagger, model_path=Path("model.onnx"))
+
+    def fake_collect(tagger_obj, imgs, **kwargs):
+        results = [tagger_engine.TagResult(tags=[]) for _ in imgs]
+        statuses = [tagger_engine.ItemStatus(index=i, path=Path(p), status="written")
+                    for i, p in enumerate(imgs)]
+        return SimpleNamespace(
+            results=results, statuses=statuses, written=len(imgs), errors=0,
+            effective_batch=kwargs.get("batch_setting") or 1,
+            effective_workers=kwargs.get("workers_setting") or 1)
+
+    monkeypatch.setattr(bench.tagger_engine, "build_tagger", fake_build)
+    monkeypatch.setattr(bench.tagger_engine, "collect_tag_results", fake_collect)
+    output = tmp_path / "payload.json"
+    code = bench.main([
+        "run", "--models-root", str(tmp_path), "--model-id", "m",
+        "--images", str(tmp_path / "imgs"), "--limit", "10",
+        "--provider", "cpu", "--batch", "32", "--workers", "8",
+        "--warmup", "0", "--iterations", "1", "--budget-min", "10",
+        "--output", str(output),
+    ])
+    captured = capsys.readouterr()
+    summary = json.loads(captured.out)
+    assert code == 0 and summary["ok"] is True
+    assert summary["requested_batch"] == 32
+    assert summary["requested_workers"] == 8
+    assert summary["applied_batch"] == 10
+    assert summary["applied_workers"] == 1
+    assert summary["condition_clamped"] is True
+    payload = json.loads(output.read_text(encoding="utf-8"))
+    assert payload["requested_condition"] == {"batch": 32, "workers": 8}
+    assert payload["applied_condition"] == {"batch": 10, "workers": 1}
+    assert payload["condition_clamped"] is True
+    assert payload["applied_condition_model"] == "cpu-b10-w1"
+
+    conditions = tmp_path / "conditions.json"
+    conditions.write_text(json.dumps([
+        {"provider": "cpu", "batch": 32, "workers": 8, "warmup": 1, "iterations": 1},
+        {"provider": "cpu", "batch": 16, "workers": 4, "warmup": 1, "iterations": 1},
+    ]), encoding="utf-8")
+    code = bench.main([
+        "plan", "--conditions", str(conditions), "--fixture-count", "10",
+        "--budget-min", "30",
+    ])
+    out = json.loads(capsys.readouterr().out)
+    assert code == 0
+    assert out["duplicate_count"] == 1
+    assert len(out["scheduled"]) == 1
+    assert out["requested_conditions"][0]["batch"] == 32
+    assert out["requested_conditions"][1]["batch"] == 16
+    assert out["applied_conditions"][0] == out["applied_conditions"][1]
+    assert out["condition_mapping"][1]["excluded_duplicate"] is True
+    assert out["duplicates"][0]["duplicate_of"] == 0
+
+
+def test_stats_dict_reuse_measurement_matches_single_run(tmp_path):
+    polluted = {
+        "load_s": 100.0, "preprocess_worker_s": 100.0, "preprocess_s": 100.0,
+        "decode_s": 100.0, "resize_s": 100.0, "normalize_s": 100.0,
+        "decode_n": 50, "resize_n": 50, "normalize_n": 50,
+        "stack_s": 100.0, "session_run_s": 100.0, "activate_s": 100.0,
+        "select_s": 100.0, "inference_s": 100.0, "postprocess_s": 100.0,
+        "infer_calls": 50, "infer_failed_calls": 7, "inference_errors": 3,
+        "batch_hist": {"ok": {"64": 99}, "failed": {"32": 4}},
+        "infer_failed_by_stage": {"session_run": 7},
+    }
+    reused_paths = _paths(tmp_path / "reused", 3)
+    run_tagging(
+        _SyntheticTagger(preprocess_delay=0.01, inference_delay=0.01),
+        reused_paths, thresholds={}, max_tags={}, batch_setting=1,
+        workers_setting=1, hooks=_hooks(), stats=polluted)
+    reused = polluted["measurement"]
+
+    fresh_stats: dict = {}
+    fresh_paths = _paths(tmp_path / "fresh", 3)
+    run_tagging(
+        _SyntheticTagger(preprocess_delay=0.01, inference_delay=0.01),
+        fresh_paths, thresholds={}, max_tags={}, batch_setting=1,
+        workers_setting=1, hooks=_hooks(), stats=fresh_stats)
+    fresh = fresh_stats["measurement"]
+    for key in ("decode_s", "resize_s", "normalize_s", "stack_s", "session_run_s",
+                "activate_s", "select_s", "preprocess_worker_s", "preprocess_total_s",
+                "inference_s", "postprocess_s"):
+        assert reused["stage_breakdown"][key] == fresh["stage_breakdown"][key]
+    assert reused["batch_distribution"] == fresh["batch_distribution"] == {
+        "ok": {"1": 3}, "failed": {}}
+    assert reused["failed_attempts"]["infer_calls"] == 3
+    assert reused["failed_attempts"]["infer_failed_calls"] == 0
+    assert reused["failed_attempts"]["inference_errors"] == 0
+    assert reused["failed_attempts"]["by_stage"] == {}
+    assert reused["preprocess_total_s"] == fresh["preprocess_total_s"]
+    assert reused["second_indicator"] is not None
+    assert reused["second_indicator"] > 0
+    assert reused["second_indicator"] < 2.0
+    assert abs(reused["second_indicator"] - fresh["second_indicator"]) < 0.2
+
+
+def test_second_indicator_includes_decode_and_decode_dominant_fails_thresholds(tmp_path):
+    class _DecodeHeavyTagger(_SyntheticTagger):
+        def prepare_one(self, image_path):
+            time.sleep(0.08)
+            return PreparedItem(
+                tensor=np.zeros((3, 2, 2), dtype=np.float32),
+                nbytes=48,
+                load_s=0.08,
+                preprocess_s=0.005,
+                decode_s=0.08,
+                resize_s=0.003,
+                normalize_s=0.002,
+            )
+
+    paths = _paths(tmp_path, 2)
+    stats: dict = {}
+    run_tagging(
+        _DecodeHeavyTagger(preprocess_delay=0.08, inference_delay=0.002),
+        paths, thresholds={}, max_tags={}, batch_setting=1, workers_setting=1,
+        hooks=_hooks(), stats=stats)
+    measurement = stats["measurement"]
+    assert measurement["preprocess_total_s"] > measurement["preprocess_worker_s"]
+    expected = (measurement["preprocess_total_s"] / measurement["workers"]) / measurement["wall_s"]
+    assert abs(measurement["second_indicator"] - expected) <= 1e-4
+    assert measurement["second_indicator"] > 0.5
+    checks = measurement["threshold_checks"]["checks"]
+    assert checks["preprocess_plus_postprocess_max_15"]["pass"] is False
+    assert checks["preprocess_alone_max_25_s1_before"]["pass"] is False
+    assert checks["preprocess_alone_max_20_s1_after"]["pass"] is False
+
+
+def test_slow_progress_is_not_counted_as_inference_state(tmp_path):
+    def slow_progress(done, total):
+        time.sleep(0.04)
+
+    paths = _paths(tmp_path, 2)
+    stats: dict = {}
+    run_tagging(
+        _SyntheticTagger(preprocess_delay=0.002, inference_delay=0.01),
+        paths, thresholds={}, max_tags={}, batch_setting=1, workers_setting=1,
+        hooks=_hooks(), progress_cb=slow_progress, stats=stats)
+    measurement = stats["measurement"]
+    assert measurement["exclusive_ratio"]["inference"] < 0.5
+    assert measurement["unmeasured"] is True
+    assert measurement["unmeasured_reason"] == "other_ratio"
+    assert measurement["threshold_checks"]["judged"] is False
+
+
+def test_fifty_ms_boundary_and_even_representative_definition(tmp_path):
+    # ちょうど 50ms は比率判定を適用し、50ms 未満は免除する。
+    now = [0.0]
+    clock = measure.CoordinatorClock(clock=lambda: now[0])
+    clock.start()
+    clock.push("other")
+    clock.mark_measure_start(now=0.0)
+    now[0] = 0.045
+    clock.pop()
+    clock.push("wait")
+    now[0] = 0.05
+    clock.pop()
+    clock.mark_measure_end(now=0.05)
+    stats = clock.as_stats()
+    assert stats["measurement"]["wall_s"] == 0.05
+    assert stats["measurement"]["unmeasured"] is True
+    assert stats["measurement"]["unmeasured_reason"] == "other_ratio"
+
+    now = [0.0]
+    clock = measure.CoordinatorClock(clock=lambda: now[0])
+    clock.start()
+    clock.push("other")
+    clock.mark_measure_start(now=0.0)
+    now[0] = 0.0441
+    clock.pop()
+    clock.push("wait")
+    now[0] = 0.049
+    clock.pop()
+    clock.mark_measure_end(now=0.049)
+    stats = clock.as_stats()
+    assert stats["measurement"]["other_ratio"] > measure.OTHER_MAX_RATIO
+    assert stats["measurement"]["unmeasured"] is False
+
+    assert measure.representative_index([1.0, 2.0, 3.0, 100.0]) == 1
+    assert measure.representative_index([1.0, 2.0, 3.0, 4.0]) == 1
+    definition = measure.REPRESENTATIVE_DEFINITION
+    assert definition["iterations_ge_3"] == "closest_to_median_wall_s"
+    assert "two_middle" in definition["even_median"]
+
+
+def test_interval_tolerance_unifies_clock_and_schema_boundaries(tmp_path):
+    assert measure.interval_sum_tolerance_s(0.2) == 0.002
+    assert measure.interval_sum_tolerance_s(0.0002) == measure.ROUNDING_ALLOWANCE_S
+    # 0.2s で残差 4ms（2%）は未計測。
+    clock = _clock_with_interval_gap(wall=0.2, active=0.196)
+    stats = clock.as_stats()
+    assert stats["measurement"]["unmeasured"] is True
+    assert stats["measurement"]["unmeasured_reason"] == "residual"
+    # 10s で残差 50ms（0.5%）は許容される。
+    clock = _clock_with_interval_gap(wall=10.0, active=9.95)
+    stats = clock.as_stats()
+    assert stats["measurement"]["unmeasured"] is False
+    assert stats["measurement"]["unmeasured_reason"] is None
+    # 1% と丸め余裕の境界をスキーマ検証も同じ関数で判定する。
+    stats = _run_synthetic(tmp_path, preprocess_delay=0.01, inference_delay=0.01)
+    valid = _valid_result_payload(stats)
+    wall = valid["measurement"]["wall_s"]
+    tolerance = measure.interval_sum_tolerance_s(wall)
+    assert tolerance >= wall * measure.INTERVAL_SUM_TOLERANCE_RATIO
+    tiny = copy.deepcopy(valid)
+    tiny["measurement"]["state_s"]["other"] += tolerance * 0.9
+    assert not any("interval sum mismatch" in problem
+                   for problem in measure.validate_result_payload(tiny))
+
+
+def test_real_core_stage_timings_and_postprocess_reclassification(tmp_path):
+    from tagger_engine.core import Image
+
+    image_path = tmp_path / "real.png"
+    Image.new("RGB", (32, 24), (10, 20, 30)).save(image_path)
+    tagger = _bare_real_tagger(delay=0.002)
+    item = tagger.prepare_one(image_path)
+    assert item.error_kind is None
+    assert item.decode_s > 0 and item.resize_s > 0 and item.normalize_s > 0
+    assert item.decode_s == item.load_s
+    assert abs((item.decode_s + item.resize_s + item.normalize_s)
+               - (item.load_s + item.preprocess_s)) < 0.005
+
+    core_stats: dict = {}
+    results = tagger.infer_prepared([item], stats=core_stats)
+    assert len(results) == 1
+    for key in ("stack_s", "session_run_s", "activate_s", "select_s"):
+        assert key in core_stats
+    assert core_stats["session_run_s"] > 0
+    assert abs(core_stats["inference_s"] - (
+        core_stats["stack_s"] + core_stats["session_run_s"])) <= 1e-5
+    assert abs(core_stats["postprocess_s"] - (
+        core_stats["activate_s"] + core_stats["select_s"])) <= 1e-5
+
+    pipeline_stats: dict = {}
+    collected = tagger_engine.collect_tag_results(tagger, [image_path], stats=pipeline_stats)
+    assert collected.written == 1
+    measurement = pipeline_stats["measurement"]
+    postprocess_s = measurement["stage_breakdown"]["postprocess_s"]
+    assert postprocess_s > 0
+    assert abs(measurement["state_s"]["postprocess"] - postprocess_s) < 1e-4
+    assert abs(pipeline_stats["coordinator_postprocess_s"] - postprocess_s) < 1e-4
+    inference_s = measurement["stage_breakdown"]["inference_s"]
+    assert abs(measurement["state_s"]["inference"] - inference_s) < 0.002
+    state_total = sum(measurement["state_s"].values())
+    assert abs(state_total - measurement["wall_s"]) <= measure.interval_sum_tolerance_s(
+        measurement["wall_s"])
+
+
+def test_legacy_prepared_item_does_not_fabricate_substage_breakdown(tmp_path):
+    class _LegacyPrepItemTagger(_SyntheticTagger):
+        def prepare_one(self, image_path):
+            return PreparedItem(
+                tensor=np.zeros((3, 2, 2), dtype=np.float32),
+                nbytes=48,
+                load_s=0.002,
+                preprocess_s=0.01,
+            )
+
+    paths = _paths(tmp_path, 1)
+    stats: dict = {}
+    run_tagging(
+        _LegacyPrepItemTagger(preprocess_delay=0.0, inference_delay=0.001),
+        paths, thresholds={}, max_tags={}, batch_setting=1, workers_setting=1,
+        hooks=_hooks(), stats=stats)
+    assert stats["decode_s"] > 0
+    assert stats["resize_s"] == 0.0
+    assert stats["normalize_s"] == 0.0
+
+
+def test_reclassify_overflow_marks_measurement_unmeasured() -> None:
+    now = [0.0]
+    clock = measure.CoordinatorClock(clock=lambda: now[0])
+    clock.start()
+    clock.push("inference")
+    clock.mark_measure_start(now=0.0)
+    now[0] = 0.1
+    clock.pop()
+    clock.mark_measure_end(now=0.1)
+    moved = clock.reclassify(from_state="inference", to_state="postprocess", seconds=0.5)
+    assert moved <= 0.1 + 1e-9
+    stats = clock.as_stats()
+    assert stats["measurement"]["unmeasured"] is True
+    assert stats["measurement"]["unmeasured_reason"] == "reclassify_overflow"
+    assert stats["measurement"]["threshold_checks"]["judged"] is False
+    assert stats["full_accounting"]["unmeasured"] is True
+    assert stats["full_accounting"]["unmeasured_reason"] == "reclassify_overflow"
+
+
+def test_unmeasured_stats_keep_head_blocked_postprocess_and_queue_depth() -> None:
+    from tagger_engine.pipeline import measure_stats
+
+    now = [0.0]
+    clock = measure.CoordinatorClock(clock=lambda: now[0])
+    clock.start()
+    clock.push("other")
+    clock.mark_measure_start(now=0.0)
+    now[0] = 0.06
+    clock.pop()
+    clock.push("wait")
+    clock.record_subset("head_blocked", 0.001)
+    now[0] = 0.0605
+    clock.pop()
+    clock.push("postprocess")
+    now[0] = 0.0607
+    clock.pop()
+    clock.mark_measure_end(now=0.0607)
+    stats = measure_stats(clock, None, 5)
+    assert stats["coordinator_unmeasured"] is True
+    assert stats["head_blocked_s"] == approx_value(0.001)
+    assert stats["coordinator_postprocess_s"] == approx_value(0.0002)
+    assert stats["measurement"]["state_s"]["postprocess"] == approx_value(0.0002)
+    assert stats["queue_depth_max"] == 5
+
+
+def approx_value(expected: float, tolerance: float = 1e-6) -> float:
+    class _Approx(float):
+        def __eq__(self, other: object) -> bool:
+            return isinstance(other, (int, float)) and abs(float(other) - expected) <= tolerance
+    return _Approx(expected)
+
+
+def test_invalid_batch_workers_and_fixture_count_are_rejected(tmp_path, capsys):
+    invalid_cases: list[dict[str, Any]] = [
+        {"batch": 0}, {"batch": 4.9}, {"batch": True}, {"workers": -3}, {"workers": 0},
+    ]
+    for kwargs in invalid_cases:
+        try:
+            bench.Condition(**kwargs)
+        except ValueError:
+            pass
+        else:  # pragma: no cover
+            raise AssertionError(f"expected ValueError for {kwargs}")
+    for call in (
+        lambda: measure.sweep_shape_limits(fixture_count=0, batch=1),
+        lambda: measure.sweep_shape_limits(fixture_count=10, batch=0),
+        lambda: measure.clamp_sweep_values(fixture_count=10, batch=4, workers=-1),
+    ):
+        try:
+            call()
+        except ValueError:
+            pass
+        else:  # pragma: no cover
+            raise AssertionError("expected ValueError")
+    conditions = tmp_path / "conditions.json"
+    conditions.write_text(json.dumps([
+        {"provider": "cpu", "batch": 4.9, "workers": 1},
+    ]), encoding="utf-8")
+    assert bench.main(["plan", "--conditions", str(conditions), "--fixture-count", "10"]) != 0
+    capsys.readouterr()
+    conditions.write_text(json.dumps([
+        {"provider": "cpu", "batch": 1, "workers": 1},
+    ]), encoding="utf-8")
+    assert bench.main(["plan", "--conditions", str(conditions), "--fixture-count", "0"]) != 0
+    capsys.readouterr()
+    images = _write_pngs(tmp_path / "imgs", 2)
+    assert bench.main([
+        "run", "--models-root", str(tmp_path), "--model-id", "m",
+        "--images", str(tmp_path / "imgs"), "--limit", "2", "--batch", "0",
+    ]) != 0
+    captured = capsys.readouterr()
+    assert "invalid condition" in captured.err
+    assert len(images) == 2
+
+
+def test_schema_accepts_tiny_interval_rounding_within_allowance(tmp_path):
+    stats = _run_synthetic(tmp_path, preprocess_delay=0.0001, inference_delay=0.0001)
+    payload = _valid_result_payload(stats)
+    measurement = payload["measurement"]
+    assert measurement["wall_s"] > 0
+    assert measure.interval_sum_tolerance_s(measurement["wall_s"]) >= measure.ROUNDING_ALLOWANCE_S
+    assert measure.validate_result_payload(payload) == []
