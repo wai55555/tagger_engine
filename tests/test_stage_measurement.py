@@ -2436,3 +2436,127 @@ def test_counts_attempt_stages_allow_split_retry_above_fixture_count():
             }
             m["batch_hist"] = m["batch_distribution"]
         assert measure.validate_result_payload(payload) == [], (failed_by_stage, activate_n, select_n)
+
+
+# --- R8 supplementary follow-up regression tests ----------------------------
+def test_iteration_effective_values_may_differ_and_top_uses_representative(
+        tmp_path, monkeypatch):
+    images = _write_pngs(tmp_path / "imgs", 4)
+    tagger = SimpleNamespace(
+        session=SimpleNamespace(get_providers=lambda: ["CPUExecutionProvider"]),
+        effective_provider="CPUExecutionProvider", model_path=Path("model.onnx"))
+
+    def fake_build(*args, **kwargs):
+        return SimpleNamespace(kind="ok", tagger=tagger, model_path=Path("model.onnx"))
+
+    calls = {"count": 0}
+
+    def fake_collect(tagger_obj, imgs, **kwargs):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            time.sleep(0.02)
+            effective_batch, effective_workers = 1, 4
+        else:
+            effective_batch, effective_workers = 1, 1
+        results = [tagger_engine.TagResult(tags=[]) for _ in imgs]
+        statuses = [tagger_engine.ItemStatus(index=i, path=Path(p), status="written")
+                    for i, p in enumerate(imgs)]
+        return SimpleNamespace(
+            results=results, statuses=statuses, written=len(imgs), errors=0,
+            effective_batch=effective_batch, effective_workers=effective_workers)
+
+    monkeypatch.setattr(bench.tagger_engine, "build_tagger", fake_build)
+    monkeypatch.setattr(bench.tagger_engine, "collect_tag_results", fake_collect)
+    condition = bench.Condition(batch=1, workers=4, warmup=0, iterations=2)
+    run = bench.run_condition(condition, model_id="m", models_root=tmp_path,
+                              images=images)
+    assert run["ok"] is True
+    contract = run["contract"]
+    assert contract["representative"]["index"] == 0
+    assert contract["iterations"][0]["effective_workers"] == 4
+    assert contract["iterations"][1]["effective_workers"] == 1
+    assert run["effective_workers"] == 4
+    payload = bench.build_payload(
+        condition, run, images=images, models_root=tmp_path, model_id="m",
+        env_summary=measure.env_summary(run["environment"]),
+        order=[condition.key], grouping={condition.key: condition.key},
+        images_root=tmp_path / "imgs")
+    assert payload["effective"]["workers"] == 4
+    assert measure.validate_result_payload(payload) == []
+
+    # top effective が最終反復の 1 だと代表反復の 4 と不一致で拒否される。
+    wrong = copy.deepcopy(payload)
+    wrong["effective"]["workers"] = 1
+    problems = measure.validate_result_payload(wrong)
+    assert any("effective.workers does not match representative iteration" in p
+               for p in problems)
+    assert any("measurement.workers does not match effective.workers" in p
+               for p in problems)
+
+
+def test_collect_tag_results_resets_stats_before_input_list_error():
+    stale = {
+        "preprocess_wall_s": 5.0,
+        "pixel_budget_bytes": 10,
+        "measurement": {"wall_s": 99.0},
+        "coordinator_unmeasured_reason": "old",
+        "effective_batch": 9,
+        "effective_workers": 9,
+        "final_cap": 9,
+        "stream": True,
+        "stream_yielded": 7,
+        "stream_custom": 1,
+        "failed_items": 5,
+        123: "keep",
+    }
+    try:
+        tagger_engine.collect_tag_results(
+            _SyntheticTagger(preprocess_delay=0.001, inference_delay=0.001),
+            123, stats=stale)
+    except TypeError:
+        pass
+    else:  # pragma: no cover
+        raise AssertionError("expected TypeError")
+    assert stale["preprocess_wall_s"] == 0.0
+    assert stale["effective_batch"] == 0
+    assert stale["effective_workers"] == 0
+    assert stale["final_cap"] == 0
+    assert stale["failed_items"] == 0
+    assert "measurement" not in stale
+    assert not any(
+        isinstance(k, str) and (k == "stream" or k.startswith((
+            "stream_", "pixel_budget", "coordinator_")))
+        for k in stale)
+    assert stale[123] == "keep"
+
+
+def test_stream_close_with_stop_observed_before_sweep_matches_next_reason(tmp_path):
+    from tagger_engine.pipeline import iter_tag_results
+
+    paths = _paths(tmp_path, 2)
+    stats: dict = {}
+    stopped = [False]
+    iterator = iter_tag_results(
+        _SyntheticTagger(preprocess_delay=0.01, inference_delay=0.01),
+        paths, batch_setting=1, workers_setting=1,
+        stop_checker=lambda: stopped[0], stats=stats)
+    first = next(iterator)
+    assert first.status == "success"
+    stopped[0] = True
+    iterator.close()
+    assert stats["measurement"]["unmeasured"] is True
+    assert stats["measurement"]["unmeasured_reason"] == "stream_stopped"
+
+    stats2: dict = {}
+    stopped2 = [False]
+    iterator2 = iter_tag_results(
+        _SyntheticTagger(preprocess_delay=0.01, inference_delay=0.01),
+        paths, batch_setting=1, workers_setting=1,
+        stop_checker=lambda: stopped2[0], stats=stats2)
+    first2 = next(iterator2)
+    assert first2.status == "success"
+    stopped2[0] = True
+    rest = list(iterator2)
+    assert rest and all(item.status == "cancelled" for item in rest)
+    iterator2.close()
+    assert stats2["measurement"]["unmeasured_reason"] == "stream_stopped"

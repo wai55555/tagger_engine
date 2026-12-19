@@ -8,6 +8,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Stage measurement round-eight supplementary follow-up: top `effective.batch`
+  and `effective.workers` are taken from the representative iteration (not the
+  last iteration), so runs whose effective values change between iterations
+  validate consistently; `collect_tag_results` resets reused stats before
+  `list(image_paths)` input validation; and streaming close with the stop
+  checker already true uses `stream_stopped` even when sweep setup has not run,
+  matching the next()-observed stop reason.
+- 段別計測の第8回補足2修正: トップの `effective.batch`／`effective.workers` を
+  最終反復ではなく代表反復の値から生成し、反復間で実効値が変わる run も整合
+  検証。`collect_tag_results` は入力 `list()` 検証より前に再利用 stats を
+  リセット。停止チェッカーが真のまま掃引セットアップ前に close しても
+  `stream_stopped` として next() 観測時と同じ理由に統一。
 - Stage measurement round-eight fixes: fixture must be an object with a
   mandatory non-negative integer `count`; every iteration's `files` count must
   match it and both form the preprocess-counts upper bound so deleting or
