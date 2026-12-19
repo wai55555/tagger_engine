@@ -88,9 +88,8 @@ OTHER_MAX_RATIO = 0.05
 # 区間合計の許容差は「区間壁時計の 1%」と「6 桁丸めの余裕」の大きい方に統一する。
 INTERVAL_SUM_TOLERANCE_RATIO = 0.01
 ROUNDING_ALLOWANCE_S = 0.00001
-# 全体会計の旧来の残差許容（後方互換の表示用。区間計測とスキーマは
-# interval_sum_tolerance_s を使う）。
-RESIDUAL_TOLERANCE_S = 0.005
+# 後方互換の別名。全体・区間・スキーマの許容は interval_sum_tolerance_s に統一。
+RESIDUAL_TOLERANCE_S = ROUNDING_ALLOWANCE_S
 # 比率判定を始める最小の合計時間。境界（ちょうど 50ms）から判定する。
 MIN_TOTAL_FOR_RATIO = 0.05
 # 第二指標の異常値（負値・巨大値）を弾く上限。
@@ -192,6 +191,12 @@ class CoordinatorClock:
             raise ValueError(f"unknown coordinator state: {state!r}")
         self.start()
         now = float(self._clock())
+        # まだ何も計上していない最初の状態開始では、start() から push() までの
+        # 微小な無状態ギャップを残差にしない（start を最初の状態開始へ揃える）。
+        if (not self._stack
+                and all(value == 0.0 for value in self.totals.values())
+                and self.measurement_started_at is None):
+            self.started_at = now
         self._settle(now)
         self._stack.append((state, now))
 
@@ -350,7 +355,7 @@ class CoordinatorClock:
         full_mismatch = abs(total - measured)
         full_reason = self.unmeasured_reason
         if full_reason is None:
-            if full_mismatch > max(interval_sum_tolerance_s(total), RESIDUAL_TOLERANCE_S):
+            if full_mismatch > interval_sum_tolerance_s(total):
                 full_reason = "residual"
             elif (total >= MIN_TOTAL_FOR_RATIO
                   and (self.totals["other"] + residual) / total > OTHER_MAX_RATIO):
