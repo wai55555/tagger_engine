@@ -33,27 +33,33 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-S0_SCHEMA_VERSION = 1
+S0_SCHEMA_VERSION = 2
 
 # --- コーディネータの排他的状態 ---------------------------------------------
-# 時間はこの 7 状態のどれか 1 つに必ず属する（後処理は inference の内数）。合計が壁時計と一致しない場合は
-# 「未計測」として扱い、部分値を公開しない。
+# 時間はこの 8 状態のどれか 1 つに必ず属する（後処理も独立した排他状態）。
+# 計測区間は「最初のアイテム投入」から「最後の結果確定」までで、区間合計が
+# 区間壁時計と一致しない場合・other が OTHER_MAX_RATIO を超える場合は
+# 「未計測」として判定に使わない。
 COORDINATOR_STATES = (
     "eligibility",  # 適格判定（重複・既存・ASK 対象・ヘッダ確認）
-    "inference",    # 推論（前処理待ちを含むコーディネータ側の推論局面）
+    "inference",    # 推論（stack + session.run）
+    "postprocess",  # 後処理（活性化 + 選別）
     "write",        # 書込
     "wait",         # future 完了待ち（ポーリング間隔を含む）
     "ask",          # ASK の解決待ち（resolver 呼び出し）
     "other",        # 上記以外（明示的に計上した区間のみ。残差では定義しない）
     "teardown",     # 終了処理（executor の shutdown 等）
 )
-# inference 状態の内訳（合計には足さない内数）。後処理はコーディネータ側で
-# 推論呼び出しの内側で起きるため、独立状態ではなく内数として記録する。
+# 排他状態の内数（合計には足さない）。
 COORDINATOR_SUBSET_STATES = (
     "head_blocked",   # wait の内数
     "budget_wait",    # wait の内数
-    "postprocess",    # inference の内数（core の postprocess_s）
 )
+
+PREPROCESS_STAGES = ("decode", "resize", "normalize")
+INFERENCE_STAGES = ("stack", "session_run")
+POSTPROCESS_STAGES = ("activate", "select")
+STAGE_NAMES = PREPROCESS_STAGES + INFERENCE_STAGES + POSTPROCESS_STAGES
 
 # イベント → 状態の対応表。ここに無いイベントは other に落とすのではなく
 # 「未計測」にする（残差定義を避けるため）。
@@ -62,6 +68,8 @@ EVENT_STATES: dict[str, str] = {
     "eligibility_end": "eligibility",
     "infer_start": "inference",
     "infer_end": "inference",
+    "postprocess_start": "postprocess",
+    "postprocess_end": "postprocess",
     "write_start": "write",
     "write_end": "write",
     "wait_start": "wait",
@@ -75,12 +83,31 @@ EVENT_STATES: dict[str, str] = {
 }
 
 # other の上限比率。超えたら合計を「未計測」にする（内訳が信用できない）。
-OTHER_MAX_RATIO = 0.10
+OTHER_MAX_RATIO = 0.05
 # 排他会計の許容残差（秒）。丸め誤差だけを許す。
 RESIDUAL_TOLERANCE_S = 0.005
+# 結果 JSON の区間合計不一致の許容誤差（壁時計に対する比率）。
+INTERVAL_SUM_TOLERANCE_RATIO = 0.01
 # 比率判定を始める最小の合計時間。秒未満の練習・単体テストでは other が支配的に
 # 見えてしまうため、計測として意味を持つ長さ（既定 50ms）以上でだけ比率を見る。
 MIN_TOTAL_FOR_RATIO = 0.05
+
+# 支配段判定の閾値（前処理は第二指標、推論・後処理は排他比で判定する）。
+STAGE_THRESHOLDS = {
+    "inference_min": 0.70,
+    "preprocess_plus_postprocess_max": 0.15,
+    "preprocess_alone_max_s1_before": 0.25,
+    "preprocess_alone_max_s1_after": 0.20,
+}
+
+REPRESENTATIVE_DEFINITION = {
+    "rule": "median_if_ge_3_else_larger",
+    "iterations_1": "only",
+    "iterations_2": "larger_wall_s",
+    "iterations_ge_3": "median_wall_s",
+    "tie_break": "earliest_index",
+    "stage_source": "selected_representative_iteration",
+}
 
 
 def stats_totals_key(state: str) -> str:
@@ -92,13 +119,28 @@ def stats_totals_key(state: str) -> str:
     return f"coordinator_{state}_s"
 
 
+def record_stage_stat(stats: dict[str, Any] | None, stage: str, seconds: float) -> None:
+    """段別時間を既存の ``<stage>_s/_n/_avg_s/_max_s`` 形式で加算する。"""
+    if stats is None:
+        return
+    value = max(0.0, float(seconds))
+    total_key = f"{stage}_s"
+    count_key = f"{stage}_n"
+    stats[total_key] = float(stats.get(total_key, 0.0)) + value
+    stats[count_key] = int(stats.get(count_key, 0)) + 1
+    stats[f"{stage}_max_s"] = max(float(stats.get(f"{stage}_max_s", 0.0)), value)
+    stats[f"{stage}_avg_s"] = round(float(stats[total_key]) / int(stats[count_key]), 6)
+
+
 class CoordinatorClock:
     """コーディネータの排他的状態を積み上げる時計（スタック方式）。
 
     ループ骨格を ``other`` で包み、その内側で実作業の状態を push/pop する。
     時間は常にスタック先頭の状態へ計上されるため、合計は壁時計と一致する。
-    ``as_stats()`` は状態別秒・合計・内数（head_blocked / budget_wait）を返し、
-    残差・``other`` 比率が許容を超えたら ``unmeasured`` を立てる。
+    ``mark_measure_start`` / ``mark_measure_end`` で計測区間（最初の投入から
+    最後の結果確定まで）を切ると、区間内の排他状態別秒数と区間壁時計を
+    別建てで保持する。``as_stats()`` は従来の全区間会計に加えて
+    ``measurement``（区間別秒数・全体秒数・排他比・other 比率・未計測理由）を返す。
     """
 
     def __init__(self, *, clock: Callable[[], float] = time.perf_counter) -> None:
@@ -109,36 +151,109 @@ class CoordinatorClock:
         self.head_blocked_s = 0.0
         self.budget_wait_s = 0.0
         self.unmeasured_reason: str | None = None
+        # 計測区間（最初のアイテム投入〜最後の結果確定）の会計。
+        self.measure_totals: dict[str, float] = {state: 0.0 for state in COORDINATOR_STATES}
+        self.measurement_started_at: float | None = None
+        self.measurement_ended_at: float | None = None
+        self.measurement_end_reason: str | None = None
+        self._measurement_active = False
 
     # -- 基本操作 ---------------------------------------------------------
     def start(self) -> None:
         if self.started_at is None:
             self.started_at = float(self._clock())
 
-    def _pause_top(self) -> None:
+    def _settle(self, now: float) -> None:
         if not self._stack:
             return
         state, since = self._stack[-1]
-        now = float(self._clock())
-        self.totals[state] += now - since
+        elapsed = max(0.0, now - since)
+        self.totals[state] += elapsed
+        if self._measurement_active:
+            self.measure_totals[state] += elapsed
         self._stack[-1] = (state, now)
+
+    def _pause_top(self) -> None:
+        self._settle(float(self._clock()))
 
     def push(self, state: str) -> None:
         if state not in COORDINATOR_STATES:
             raise ValueError(f"unknown coordinator state: {state!r}")
         self.start()
-        self._pause_top()
-        self._stack.append((state, float(self._clock())))
+        now = float(self._clock())
+        self._settle(now)
+        self._stack.append((state, now))
 
-    def pop(self) -> None:
+    def _pop_at(self, now: float) -> None:
         if not self._stack:
             self.unmeasured_reason = self.unmeasured_reason or "unbalanced_pop"
             return
         state, since = self._stack.pop()
-        now = float(self._clock())
-        self.totals[state] += now - since
+        elapsed = max(0.0, now - since)
+        self.totals[state] += elapsed
+        if self._measurement_active:
+            self.measure_totals[state] += elapsed
         if self._stack:
             self._stack[-1] = (self._stack[-1][0], now)
+
+    def pop(self) -> None:
+        self._pop_at(float(self._clock()))
+
+    def mark_measure_start(self, now: float | None = None) -> None:
+        """計測区間の開始（最初のアイテム投入時点）を記録する。"""
+        if self._measurement_active or self.measurement_started_at is not None:
+            return
+        self.start()
+        moment = float(self._clock()) if now is None else float(now)
+        self._settle(moment)
+        self.measure_totals = {state: 0.0 for state in COORDINATOR_STATES}
+        self.measurement_started_at = moment
+        self.measurement_ended_at = None
+        self.measurement_end_reason = None
+        self._measurement_active = True
+
+    def mark_measure_end(self, now: float | None = None, *, reason: str | None = None) -> None:
+        """計測区間の終了（最後の結果確定時点）を記録する。"""
+        if not self._measurement_active:
+            return
+        moment = float(self._clock()) if now is None else float(now)
+        self._settle(moment)
+        self.measurement_ended_at = moment
+        self.measurement_end_reason = reason
+        self._measurement_active = False
+
+    def measurement_active(self) -> bool:
+        return self._measurement_active
+
+    def measurement_wall_s(self) -> float:
+        if self.measurement_started_at is None:
+            return self.wall_s()
+        end = self.measurement_ended_at
+        if end is None:
+            end = float(self._clock())
+        return max(0.0, end - self.measurement_started_at)
+
+    def reclassify(self, *, from_state: str, to_state: str, seconds: float) -> float:
+        """排他状態間で時間を付け替える（合計は変えない）。
+
+        core が計測した postprocess 時間を inference 状態から postprocess 状態へ
+        移すために使う。戻り値は実際に動かせた秒数。
+        """
+        if from_state not in COORDINATOR_STATES or to_state not in COORDINATOR_STATES:
+            raise ValueError("unknown coordinator state")
+        amount = max(0.0, float(seconds))
+        if amount <= 0:
+            return 0.0
+        moved = 0.0
+        for totals in (self.totals, self.measure_totals):
+            available = float(totals.get(from_state, 0.0))
+            take = min(amount, available)
+            if take <= 0:
+                continue
+            totals[from_state] = available - take
+            totals[to_state] = float(totals.get(to_state, 0.0)) + take
+            moved = max(moved, take)
+        return moved
 
     def state(self, name: str):
         """``with clock.state("wait"):`` の形で使う文脈管理器。"""
@@ -172,23 +287,83 @@ class CoordinatorClock:
             return 0.0
         return max(0.0, float(self._clock()) - self.started_at)
 
+    @staticmethod
+    def _measurement_dict(
+        state_s: dict[str, float],
+        wall: float,
+        residual: float,
+        *,
+        unmeasured: bool,
+        reason: str | None,
+        closed: bool,
+    ) -> dict[str, Any]:
+        rounded_state = {state: round(float(state_s.get(state, 0.0)), 6)
+                         for state in COORDINATOR_STATES}
+        ratios = {
+            state: (round(rounded_state[state] / wall, 6) if wall > 0 else 0.0)
+            for state in COORDINATOR_STATES
+        }
+        other_ratio = ((rounded_state["other"] + max(0.0, residual)) / wall
+                       if wall > 0 else 0.0)
+        return {
+            "wall_s": round(wall, 6),
+            "state_s": rounded_state,
+            "exclusive_ratio": ratios,
+            "other_ratio": round(other_ratio, 6),
+            "residual_s": round(max(0.0, residual), 6),
+            "interval_closed": bool(closed),
+            "unmeasured": bool(unmeasured),
+            "unmeasured_reason": reason,
+        }
+
     def as_stats(self) -> dict[str, Any]:
         """stats へ足し込める形（未計測なら数値を出さず理由だけ残す）。"""
+        now = float(self._clock())
         while self._stack:
-            self.pop()
-        if self.unmeasured_reason is not None:
-            return {"coordinator_unmeasured": True,
-                    "coordinator_unmeasured_reason": self.unmeasured_reason}
-        total = self.wall_s()
+            self._pop_at(now)
+        total = max(0.0, now - self.started_at) if self.started_at is not None else 0.0
         measured = sum(self.totals.values())
         residual = max(0.0, total - measured)
-        if residual > RESIDUAL_TOLERANCE_S:
-            # 未計測: 状態別の部分値は公開しない（合計が閉じない内訳を使わせない）。
+        if self.measurement_started_at is None:
+            measure_wall = total
+            measure_state = dict(self.totals)
+            measure_residual = residual
+            closed = True
+        else:
+            end = self.measurement_ended_at if self.measurement_ended_at is not None else now
+            measure_wall = max(0.0, end - self.measurement_started_at)
+            measure_state = dict(self.measure_totals)
+            measure_residual = max(0.0, measure_wall - sum(measure_state.values()))
+            closed = self.measurement_ended_at is not None
+        reason = self.unmeasured_reason
+        if reason is None:
+            if residual > RESIDUAL_TOLERANCE_S:
+                reason = "residual"
+            elif total > MIN_TOTAL_FOR_RATIO and (self.totals["other"] + residual) / total > OTHER_MAX_RATIO:
+                reason = "other_ratio"
+        measurement_reason: str | None = None
+        if self.measurement_started_at is not None:
+            if not closed:
+                measurement_reason = "interval_incomplete"
+            elif self.measurement_end_reason:
+                measurement_reason = self.measurement_end_reason
+            elif measure_residual > RESIDUAL_TOLERANCE_S:
+                measurement_reason = "residual"
+            elif (measure_wall > MIN_TOTAL_FOR_RATIO
+                  and (measure_state["other"] + measure_residual) / measure_wall > OTHER_MAX_RATIO):
+                measurement_reason = "other_ratio"
+        if reason is not None and measurement_reason is None:
+            measurement_reason = reason
+        base_measurement = self._measurement_dict(
+            measure_state, measure_wall, measure_residual,
+            unmeasured=measurement_reason is not None,
+            reason=measurement_reason, closed=closed,
+        )
+        base_measurement["threshold_checks"] = evaluate_stage_thresholds(base_measurement)
+        if reason is not None:
             return {"coordinator_unmeasured": True,
-                    "coordinator_unmeasured_reason": "residual"}
-        if total > MIN_TOTAL_FOR_RATIO and (self.totals["other"] + residual) / total > OTHER_MAX_RATIO:
-            return {"coordinator_unmeasured": True,
-                    "coordinator_unmeasured_reason": "other_ratio"}
+                    "coordinator_unmeasured_reason": reason,
+                    "measurement": base_measurement}
         stats: dict[str, Any] = {stats_totals_key(state): round(self.totals[state], 6)
                                  for state in COORDINATOR_STATES}
         stats["coordinator_total_s"] = round(total, 6)
@@ -196,6 +371,7 @@ class CoordinatorClock:
         stats["budget_wait_s"] = round(self.budget_wait_s, 6)
         stats["coordinator_other_s"] = round(self.totals["other"], 6)
         stats["coordinator_unmeasured"] = False
+        stats["measurement"] = base_measurement
         return stats
 
 
@@ -399,6 +575,7 @@ def collect_environment(*, ort_module: Any = None) -> dict[str, Any]:
         "gpu": _gpu_identification(),
         "session_create_s": None,  # 計測区間外。ベンチが埋める。
         "warmup_s": None,          # 計測区間外。ベンチが埋める。
+        "startup_s": None,         # 計測区間外。起動〜条件実行前。ベンチが埋める。
         "measured_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
 
@@ -526,6 +703,7 @@ ENV_MATCH_RULE = "exact"
 ENV_TOLERANCE = {
     "session_create_s": 0.25,  # 相対差
     "warmup_s": 0.25,
+    "startup_s": 0.25,
 }
 
 
@@ -679,6 +857,7 @@ def env_summary(environment: dict[str, Any]) -> dict[str, Any]:
     summary = {key: environment.get(key) for key in ENV_SUMMARY_KEYS}
     summary["session_create_s"] = environment.get("session_create_s")
     summary["warmup_s"] = environment.get("warmup_s")
+    summary["startup_s"] = environment.get("startup_s")
     return _stable(summary)
 
 
@@ -1190,6 +1369,381 @@ def warmup_symmetry(*, legacy_warmup: int, pipeline_warmup: int,
     return problems
 
 
+# --- 計測区間の二重判定・閾値・代表値 -------------------------------------
+MEASUREMENT_REQUIRED_KEYS = (
+    "wall_s",
+    "state_s",
+    "exclusive_ratio",
+    "second_indicator",
+    "preprocess_worker_s",
+    "workers",
+    "stage_breakdown",
+    "condition_fingerprint",
+    "fixture_fingerprint",
+    "environment_summary",
+    "batch_distribution",
+    "queue_depth_max",
+    "head_blocked_s",
+    "failed_attempts",
+    "representative_definition",
+    "threshold_checks",
+    "unmeasured",
+    "unmeasured_reason",
+)
+
+RESULT_REQUIRED_KEYS = (
+    "schema",
+    "generated_by",
+    "model_id",
+    "condition_model",
+    "condition_fingerprint",
+    "fixture_fingerprint",
+    "environment_summary",
+    "representative_definition",
+    "measurement",
+    "fixture",
+    "environment",
+    "effective",
+    "run",
+    "resume_key",
+)
+
+
+def failed_attempts_from_stats(stats: dict[str, Any] | None) -> dict[str, Any]:
+    """失敗試行の帰属（試行回数・失敗回数・段別内訳）。"""
+    source = stats if isinstance(stats, dict) else {}
+    by_stage_raw = source.get("infer_failed_by_stage")
+    by_stage: dict[str, int] = {}
+    if isinstance(by_stage_raw, dict):
+        for key, value in by_stage_raw.items():
+            try:
+                by_stage[str(key)] = int(value)
+            except (TypeError, ValueError):
+                continue
+    return {
+        "infer_calls": int(source.get("infer_calls", 0) or 0),
+        "infer_failed_calls": int(source.get("infer_failed_calls", 0) or 0),
+        "inference_errors": int(source.get("inference_errors", 0) or 0),
+        "failed_items": int(source.get("failed_items", 0) or 0),
+        "by_stage": by_stage,
+    }
+
+
+def evaluate_stage_thresholds(measurement: dict[str, Any]) -> dict[str, Any]:
+    """排他比と第二指標から支配段の閾値照合を返す（未計測なら判定しない）。"""
+    ratios = measurement.get("exclusive_ratio") if isinstance(measurement, dict) else None
+    ratios = ratios if isinstance(ratios, dict) else {}
+    inference_num = _number_value(ratios.get("inference"))
+    postprocess_num = _number_value(ratios.get("postprocess"))
+    second_num = _number_value(
+        measurement.get("second_indicator") if isinstance(measurement, dict) else None)
+    pre_plus_post: float | None = None
+    if second_num is not None and postprocess_num is not None:
+        pre_plus_post = round(second_num + postprocess_num, 6)
+    unmeasured = bool(measurement.get("unmeasured")) if isinstance(measurement, dict) else True
+    judged = bool(not unmeasured and second_num is not None and inference_num is not None)
+    reason = measurement.get("unmeasured_reason") if isinstance(measurement, dict) else "missing"
+
+    def _check(value: float | None, threshold: float, operator: str) -> dict[str, Any]:
+        passed: bool | None = None
+        if judged and value is not None:
+            passed = (value >= threshold) if operator == ">=" else (value <= threshold)
+        return {
+            "value": (round(value, 6) if value is not None else None),
+            "threshold": threshold,
+            "operator": operator,
+            "pass": passed,
+        }
+
+    checks = {
+        "inference_min_70": {
+            "metric": "exclusive_ratio.inference",
+            **_check(inference_num, STAGE_THRESHOLDS["inference_min"], ">="),
+        },
+        "preprocess_plus_postprocess_max_15": {
+            "metric": "second_indicator + exclusive_ratio.postprocess",
+            **_check(pre_plus_post, STAGE_THRESHOLDS["preprocess_plus_postprocess_max"], "<="),
+        },
+        "preprocess_alone_max_25_s1_before": {
+            "metric": "second_indicator",
+            **_check(second_num, STAGE_THRESHOLDS["preprocess_alone_max_s1_before"], "<="),
+        },
+        "preprocess_alone_max_20_s1_after": {
+            "metric": "second_indicator",
+            **_check(second_num, STAGE_THRESHOLDS["preprocess_alone_max_s1_after"], "<="),
+        },
+    }
+    return {
+        "judged": judged,
+        "unmeasured_reason": (reason if unmeasured else None),
+        "checks": checks,
+    }
+
+
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _number_value(value: Any) -> float | None:
+    return float(value) if _is_number(value) else None
+
+
+def complete_measurement(
+    measurement: dict[str, Any] | None,
+    *,
+    stage_stats: dict[str, Any] | None = None,
+    workers: int | None = None,
+    preprocess_worker_s: float | None = None,
+    queue_depth_max: int = 0,
+    head_blocked_s: float | None = None,
+    failed_attempts: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """区間会計に段内訳・第二指標・分布・失敗帰属・閾値照合を足す。"""
+    base = dict(measurement or {})
+    stages = stage_stats if isinstance(stage_stats, dict) else {}
+    wall = float(base.get("wall_s", 0.0) or 0.0)
+    raw_state_s = base.get("state_s")
+    state_s: dict[str, Any] = raw_state_s if isinstance(raw_state_s, dict) else {}
+    raw_ratios = base.get("exclusive_ratio")
+    ratios: dict[str, Any] = raw_ratios if isinstance(raw_ratios, dict) else {}
+    pre_worker = float(
+        preprocess_worker_s if preprocess_worker_s is not None
+        else stages.get("preprocess_worker_s", 0.0) or 0.0
+    )
+    worker_count = int(workers if workers is not None else stages.get("effective_workers", 0) or 0)
+    second_indicator: float | None = None
+    if wall > 0 and worker_count > 0:
+        second_indicator = round((pre_worker / worker_count) / wall, 6)
+    stage_seconds: dict[str, float] = {}
+    for name in STAGE_NAMES:
+        key = f"{name}_s"
+        value = stages.get(key, 0.0)
+        stage_seconds[key] = round(float(value), 6) if _is_number(value) else 0.0
+    stage_ratios = {
+        key: (round(value / wall, 6) if wall > 0 else 0.0)
+        for key, value in stage_seconds.items()
+    }
+    stage_breakdown = {
+        **stage_seconds,
+        "preprocess_worker_s": round(pre_worker, 6),
+        "inference_s": round(float(stages.get("inference_s", 0.0) or 0.0), 6),
+        "postprocess_s": round(float(stages.get("postprocess_s", 0.0) or 0.0), 6),
+        "ratio_to_wall": {
+            **stage_ratios,
+            "preprocess_worker_s": (round(pre_worker / wall, 6) if wall > 0 else 0.0),
+            "inference_s": (round(float(stages.get("inference_s", 0.0) or 0.0) / wall, 6) if wall > 0 else 0.0),
+            "postprocess_s": (round(float(stages.get("postprocess_s", 0.0) or 0.0) / wall, 6) if wall > 0 else 0.0),
+        },
+    }
+    batch_raw = stages.get("batch_hist")
+    if isinstance(batch_raw, dict):
+        batch_distribution = {
+            bucket: {str(k): int(v) for k, v in (batch_raw.get(bucket) or {}).items()}
+            for bucket in BATCH_HIST_BUCKETS
+        }
+    else:
+        batch_distribution = empty_hist(BATCH_HIST_BUCKETS)
+    failed = failed_attempts if isinstance(failed_attempts, dict) else failed_attempts_from_stats(stages)
+    result = {
+        **base,
+        "state_s": {state: float(state_s.get(state, 0.0) or 0.0) for state in COORDINATOR_STATES},
+        "exclusive_ratio": {state: float(ratios.get(state, 0.0) or 0.0) for state in COORDINATOR_STATES},
+        "second_indicator": second_indicator,
+        "second_metric": second_indicator,
+        "preprocess_worker_s": round(pre_worker, 6),
+        "workers": worker_count,
+        "stage_breakdown": stage_breakdown,
+        "batch_distribution": batch_distribution,
+        "batch_hist": batch_distribution,
+        "queue_depth_max": int(queue_depth_max),
+        "queue_depth": int(queue_depth_max),
+        "head_blocked_s": round(
+            float(head_blocked_s if head_blocked_s is not None
+                  else stages.get("head_blocked_s", 0.0) or 0.0), 6),
+        "failed_attempts": failed,
+        "outside_interval": {},
+    }
+    result["threshold_checks"] = evaluate_stage_thresholds(result)
+    if result.get("unmeasured") is None:
+        result["unmeasured"] = False
+    if "unmeasured_reason" not in result:
+        result["unmeasured_reason"] = None
+    return result
+
+
+def attach_measurement_context(
+    measurement: dict[str, Any],
+    *,
+    condition_fingerprint: str,
+    fixture_fingerprint: str,
+    environment_summary: dict[str, Any],
+    representative_definition: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """結果 JSON 用に指紋・環境要約・代表値定義を計測ブロックへ付ける。"""
+    out = dict(measurement or {})
+    out["condition_fingerprint"] = str(condition_fingerprint)
+    out["fixture_fingerprint"] = str(fixture_fingerprint)
+    out["environment_summary"] = dict(environment_summary or {})
+    out["representative_definition"] = dict(
+        representative_definition or REPRESENTATIVE_DEFINITION)
+    outside = out.get("outside_interval")
+    outside = dict(outside) if isinstance(outside, dict) else {}
+    for key in ("session_create_s", "warmup_s", "startup_s"):
+        if key in out["environment_summary"]:
+            outside.setdefault(key, out["environment_summary"].get(key))
+    out["outside_interval"] = outside
+    out["unmeasured"] = bool(out.get("unmeasured", False))
+    out.setdefault("unmeasured_reason", None)
+    out.setdefault("threshold_checks", evaluate_stage_thresholds(out))
+    return out
+
+
+def representative_index(walls: list[float]) -> int:
+    """代表反復の添字（1回=その回、2回=大きい方、3回以上=中央値に最も近い回）。"""
+    values = [float(v) for v in walls]
+    if not values:
+        raise ValueError("no iterations")
+    if len(values) == 1:
+        return 0
+    if len(values) == 2:
+        return 0 if values[0] >= values[1] else 1
+    ordered = sorted(values)
+    middle = len(ordered) // 2
+    if len(ordered) % 2:
+        median = ordered[middle]
+    else:
+        median = (ordered[middle - 1] + ordered[middle]) / 2.0
+    return min(range(len(values)), key=lambda index: (abs(values[index] - median), index))
+
+
+def sweep_shape_limits(*, fixture_count: int, batch: int) -> tuple[int, int]:
+    """掃引縮小規則: batch <= 枚数、worker上限 <= floor(枚数 / batch)。"""
+    count = int(fixture_count)
+    if count <= 0:
+        return 0, 0
+    requested = max(1, int(batch))
+    batch_value = min(requested, count)
+    worker_limit = max(1, count // batch_value)
+    return batch_value, worker_limit
+
+
+def clamp_sweep_values(*, fixture_count: int, batch: int, workers: int) -> tuple[int, int]:
+    """要求 batch/workers を枚数に基づく掃引上限へ収める。"""
+    batch_value, worker_limit = sweep_shape_limits(fixture_count=fixture_count, batch=batch)
+    if batch_value <= 0:
+        return 0, 0
+    worker_value = max(1, min(max(1, int(workers)), worker_limit))
+    return batch_value, worker_value
+
+
+def validate_result_payload(payload: Any) -> list[str]:
+    """結果 JSON の必須キー・区間合計（許容誤差 1%）を検証する。"""
+    problems: list[str] = []
+    if not isinstance(payload, dict):
+        return ["payload is not an object"]
+    for key in RESULT_REQUIRED_KEYS:
+        if key not in payload:
+            problems.append(f"missing top-level key: {key}")
+    if payload.get("schema") != S0_SCHEMA_VERSION:
+        problems.append(f"schema {payload.get('schema')!r} != {S0_SCHEMA_VERSION}")
+    for key in ("condition_fingerprint", "fixture_fingerprint"):
+        value = payload.get(key)
+        if not isinstance(value, str) or not value:
+            problems.append(f"{key} must be a non-empty string")
+    if not isinstance(payload.get("environment_summary"), dict):
+        problems.append("environment_summary must be an object")
+    if not isinstance(payload.get("representative_definition"), dict):
+        problems.append("representative_definition must be an object")
+    measurement = payload.get("measurement")
+    problems.extend(_validate_measurement(measurement, prefix="measurement"))
+    # 各反復の計測ブロックも同じスキーマで検証する。
+    run = payload.get("run")
+    if isinstance(run, dict):
+        contract = run.get("contract")
+        if isinstance(contract, dict):
+            iterations = contract.get("iterations")
+            if isinstance(iterations, list):
+                for index, iteration in enumerate(iterations):
+                    if not isinstance(iteration, dict) or "measurement" not in iteration:
+                        problems.append(f"iterations[{index}] missing measurement")
+                        continue
+                    problems.extend(_validate_measurement(
+                        iteration.get("measurement"), prefix=f"iterations[{index}].measurement"))
+    return problems
+
+
+def _validate_measurement(measurement: Any, *, prefix: str) -> list[str]:
+    problems: list[str] = []
+    if not isinstance(measurement, dict):
+        return [f"{prefix} must be an object"]
+    for key in MEASUREMENT_REQUIRED_KEYS:
+        if key not in measurement:
+            problems.append(f"{prefix} missing required key: {key}")
+    wall = measurement.get("wall_s")
+    state_s = measurement.get("state_s")
+    wall_value = _number_value(wall)
+    if wall_value is None or wall_value < 0:
+        problems.append(f"{prefix}.wall_s must be a non-negative number")
+        wall_value = None
+    if not isinstance(state_s, dict):
+        problems.append(f"{prefix}.state_s must be an object")
+    else:
+        total = 0.0
+        for state in COORDINATOR_STATES:
+            value_num = _number_value(state_s.get(state))
+            if value_num is None or value_num < 0:
+                problems.append(f"{prefix}.state_s.{state} must be a non-negative number")
+            else:
+                total += value_num
+        if wall_value is not None:
+            tolerance = max(wall_value * INTERVAL_SUM_TOLERANCE_RATIO, 1e-9)
+            if abs(total - wall_value) > tolerance:
+                problems.append(
+                    f"{prefix} interval sum mismatch: state_s total {total:.6f} "
+                    f"!= wall_s {wall_value:.6f} (tolerance {tolerance:.6f})")
+    ratios = measurement.get("exclusive_ratio")
+    if not isinstance(ratios, dict):
+        problems.append(f"{prefix}.exclusive_ratio must be an object")
+    else:
+        for state in COORDINATOR_STATES:
+            if not _is_number(ratios.get(state)):
+                problems.append(f"{prefix}.exclusive_ratio.{state} must be a number")
+    if "second_indicator" not in measurement:
+        pass
+    elif measurement.get("second_indicator") is not None and not _is_number(measurement.get("second_indicator")):
+        problems.append(f"{prefix}.second_indicator must be a number or null")
+    stage = measurement.get("stage_breakdown")
+    if not isinstance(stage, dict):
+        problems.append(f"{prefix}.stage_breakdown must be an object")
+    else:
+        for name in STAGE_NAMES:
+            key = f"{name}_s"
+            if key not in stage or not _is_number(stage.get(key)):
+                problems.append(f"{prefix}.stage_breakdown.{key} must be a number")
+    if not isinstance(measurement.get("batch_distribution"), dict):
+        problems.append(f"{prefix}.batch_distribution must be an object")
+    if not _is_number(measurement.get("queue_depth_max")):
+        problems.append(f"{prefix}.queue_depth_max must be a number")
+    if not _is_number(measurement.get("head_blocked_s")):
+        problems.append(f"{prefix}.head_blocked_s must be a number")
+    if not isinstance(measurement.get("failed_attempts"), dict):
+        problems.append(f"{prefix}.failed_attempts must be an object")
+    checks = measurement.get("threshold_checks")
+    if not isinstance(checks, dict):
+        problems.append(f"{prefix}.threshold_checks must be an object")
+    if not isinstance(measurement.get("condition_fingerprint"), str) or not measurement.get("condition_fingerprint"):
+        problems.append(f"{prefix}.condition_fingerprint must be a non-empty string")
+    if not isinstance(measurement.get("fixture_fingerprint"), str) or not measurement.get("fixture_fingerprint"):
+        problems.append(f"{prefix}.fixture_fingerprint must be a non-empty string")
+    if not isinstance(measurement.get("environment_summary"), dict):
+        problems.append(f"{prefix}.environment_summary must be an object")
+    if not isinstance(measurement.get("representative_definition"), dict):
+        problems.append(f"{prefix}.representative_definition must be an object")
+    if not isinstance(measurement.get("unmeasured"), bool):
+        problems.append(f"{prefix}.unmeasured must be a boolean")
+    return problems
+
+
 # --- stats の形状（JSON 表現の固定） ---------------------------------------
 def stats_schema() -> dict[str, Any]:
     """ベンチ結果 JSON の stats 形状（テストとベンチで共有する定義）。"""
@@ -1199,17 +1753,29 @@ def stats_schema() -> dict[str, Any]:
             "keys": [stats_totals_key(state) for state in COORDINATOR_STATES]
                     + ["coordinator_total_s", "coordinator_other_s",
                        "head_blocked_s", "budget_wait_s",
-                       "coordinator_postprocess_s", "coordinator_unmeasured"],
+                       "coordinator_unmeasured"],
             "nested": {"head_blocked_s": "coordinator_wait_s の内数",
-                       "budget_wait_s": "coordinator_wait_s の内数",
-                       "coordinator_postprocess_s": "coordinator_inference_s の内数"},
+                       "budget_wait_s": "coordinator_wait_s の内数"},
+            "states": COORDINATOR_STATES,
             "other_max_ratio": OTHER_MAX_RATIO,
             "residual_tolerance_s": RESIDUAL_TOLERANCE_S,
         },
-        "stage_prefixes": ("stack_", "session_run_", "activate_", "select_"),
+        "stage_prefixes": tuple(f"{name}_" for name in STAGE_NAMES),
+        "preprocess_stages": PREPROCESS_STAGES,
+        "inference_stages": INFERENCE_STAGES,
+        "postprocess_stages": POSTPROCESS_STAGES,
+        "measurement": {
+            "required_keys": MEASUREMENT_REQUIRED_KEYS,
+            "states": COORDINATOR_STATES,
+            "other_max_ratio": OTHER_MAX_RATIO,
+            "interval_sum_tolerance_ratio": INTERVAL_SUM_TOLERANCE_RATIO,
+            "thresholds": STAGE_THRESHOLDS,
+            "representative_definition": REPRESENTATIVE_DEFINITION,
+        },
         "batch_hist": {"buckets": BATCH_HIST_BUCKETS, "key": "バッチサイズ（10進文字列）"},
         "shape_hist": {"buckets": SHAPE_HIST_BUCKETS, "key": "BxHxW（実在行とダミー詰めを分ける）"},
         "infer_calls": "試行回数（失敗を含む）",
         "infer_failed_calls": "うち失敗した試行",
+        "failed_attempts": "試行回数・失敗回数・失敗段別内訳・失敗 item 数",
         "queue_depth_max": "準備済み＋実行中 future の最大深度（投入/完了時にサンプル）",
     }

@@ -1485,16 +1485,40 @@ Fixed definitions:
   the comparison does not hold. `concurrent` / `score` modes stay on the GUI
   side, and DirectML conditions are excluded from `concurrent` comparisons.
 - **Coordinator time** is exclusive: `coordinator_<state>_s` for eligibility /
-  inference / write / wait / ask / other / teardown, plus `coordinator_total_s`.
-  Post-processing happens inside the inference call on the coordinator, so it is
-  not a separate state: `coordinator_postprocess_s` is recorded as a **subset of
-  `coordinator_inference_s`** (from the core's `postprocess_s`).
-  `head_blocked_s` and `budget_wait_s` are subsets of the wait time, measured
-  over the wait window itself (never before it, never including inference or
-  writes), and they are never added to the total. If a run is dominated by
-  `other` (> 10 %) or the states do not close to the wall clock, the run is
-  reported as unmeasured (`coordinator_unmeasured`) instead of publishing
-  partial values.
+  inference / postprocess / write / wait / ask / other / teardown, plus
+  `coordinator_total_s` for the whole call. `head_blocked_s` and `budget_wait_s`
+  are subsets of the wait time, measured over the wait window itself (never
+  before it, never including inference or writes), and they are never added to
+  the total. The **measurement interval** is from the first item submission to
+  the last result being fixed; its wall clock (`measurement.wall_s`) is the
+  denominator. Session creation, warm-up and startup are recorded separately
+  (`session_create_s`, `warmup_s`, `startup_s`) and stay outside the interval.
+  Post-processing activation + selection is reclassified from the coordinator
+  inference state into the independent `postprocess` state (from the core's
+  `postprocess_s` increment), so state time still closes to the interval wall.
+  If `other` exceeds 5 % of the interval or the interval states do not close to
+  the interval wall, the measurement is marked unmeasured with a reason and the
+  stage thresholds are not judged (`threshold_checks.judged = false`) instead
+  of publishing a verdict.
+- **Stage judgement (double numerator)**: each interval measurement records
+  both `exclusive_ratio` (each exclusive state's seconds / interval wall) and
+  `second_indicator` = `(sum of worker preprocess seconds / workers) / interval
+  wall`. `stage_breakdown` records `decode_s` / `resize_s` / `normalize_s`,
+  `stack_s` / `session_run_s`, and `activate_s` / `select_s` (plus `_n`,
+  `_avg_s`, `_max_s`, and ratios to the interval wall). Threshold checks compare
+  inference >= 70 %, preprocess + postprocess <= 15 % (second indicator +
+  postprocess exclusive ratio), and preprocess alone <= 25 % / <= 20 % (S1
+  after) against the second indicator. Measurements also carry the condition
+  and fixture fingerprints, environment summary, `batch_distribution` (same
+  shape as `batch_hist`), `queue_depth_max`, `head_blocked_s`, and
+  `failed_attempts` (calls, failed calls, item failures and failed-stage
+  attribution). The representative iteration rule is recorded as
+  `representative_definition` (1 iteration: only; 2: larger wall; 3 or more:
+  median wall value, earliest index on ties). Result payloads are schema
+  validated when `run` finishes: missing required keys or an interval state sum
+  differing from `wall_s` by more than 1 % exit non-zero. Sweep conditions are
+  clamped to the fixture: `batch <= image count` and
+  `workers <= floor(image count / batch)`.
 - **Histograms**: `batch_hist` = `{"ok": {"4": n}, "failed": {...}}` and
   `shape_hist` = `{"real": {"Bx3xHxW": n}, "padded": {...}}` (padded rows are
   counted separately from real rows). `infer_calls` counts attempts including
@@ -1505,14 +1529,20 @@ Fixed definitions:
   `postprocess_s` = activate + select; the coordinator does not add them again
   (no double counting). Each stage is timed with `try/finally`, so the time a
   stage spent before failing is kept too (a slow `session.run` that raises still
-  shows up in `session_run_s`).
+  shows up in `session_run_s`). Preprocessing records `decode_*`, `resize_*`
+  and `normalize_*` in the worker (`decode` = open/EXIF/load, `resize` = RGB /
+  alpha conversion, resize and canvas paste, `normalize` = channel order,
+  scaling, mean/std, layout and batch stack). Failed inference attempts are
+  attributed to the failing stage in `infer_failed_by_stage` and summarised in
+  `failed_attempts`.
 - **Environment metadata** records OS / Python / NumPy / Pillow / ORT / logical
   CPUs / affinity / RAM / GPU identification, plus `physical_cpu` with the
   method that produced it. Physical cores are never derived from half the
   logical CPUs: when the OS API is unavailable the value is `null` and the
   source says `unavailable`. Session creation and warm-up are separate,
   out-of-interval keys and are **measured** by the bench (`session_create_s`
-  around tagger construction, `warmup_s` around the warm-up loop);
+  around tagger construction, `warmup_s` around the warm-up loop,
+  `startup_s` before construction);
   `environment.providers` holds the session's provider list, and the payload
   records the model-config **content** fingerprint plus the fingerprint of the
   tag CSV that `build_tagger` actually uses (the file named by
