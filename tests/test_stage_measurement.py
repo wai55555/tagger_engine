@@ -352,6 +352,7 @@ def _valid_result_payload(stats: dict) -> dict:
             "provider_state": "known",
             "contract": {
                 "cell": "cpu",
+                "provider_state": "known",
                 "condition": {
                     "provider": "cpu",
                     "requested_batch": 1, "requested_workers": 1,
@@ -1096,6 +1097,7 @@ def _payload_from_measurements(walls: list[float], rep_index: int) -> dict:
             "provider_state": "known",
             "contract": {
                 "cell": "cpu",
+                "provider_state": "known",
                 "condition": {
                     "provider": "cpu",
                     "requested_batch": 1, "requested_workers": 1,
@@ -2001,6 +2003,14 @@ def test_stats_reuse_resets_serial_and_unstarted_paths(tmp_path):
         def infer_batch(self, images, thresholds=None, max_tags=None):
             return [tagger_engine.TagResult(tags=[]) for _ in images]
 
+    stale_keys = (
+        "write_s", "eligibility_s", "budget_wait_s", "stopped_at",
+        "decode_avg_s", "decode_max_s", "resize_avg_s", "normalize_max_s",
+        "stack_avg_s", "session_run_max_s", "activate_avg_s", "select_max_s",
+        "preprocess_s", "preprocess_worker_s", "preprocess_total_s",
+        "infer_failed_calls", "inference_errors", "infer_failed_by_stage",
+    )
+
     def stale_stats() -> dict:
         return {
             "preprocess_wall_s": 5.0,
@@ -2024,8 +2034,30 @@ def test_stats_reuse_resets_serial_and_unstarted_paths(tmp_path):
             "batch_hist": {"ok": {"64": 3}, "failed": {}},
             "shape_hist": {"real": {"64x3x8x8": 3}, "padded": {}},
             "stack_n": 4,
+            "write_s": 99.0,
+            "eligibility_s": 99.0,
+            "budget_wait_s": 99.0,
+            "stopped_at": 1,
+            "decode_avg_s": 99.0,
+            "decode_max_s": 99.0,
+            "resize_avg_s": 99.0,
+            "normalize_max_s": 99.0,
+            "stack_avg_s": 99.0,
+            "session_run_max_s": 99.0,
+            "activate_avg_s": 99.0,
+            "select_max_s": 99.0,
+            "preprocess_s": 99.0,
+            "preprocess_worker_s": 99.0,
+            "preprocess_total_s": 99.0,
+            "infer_failed_calls": 9,
+            "inference_errors": 9,
+            "infer_failed_by_stage": {"session_run": 9},
             123: "non-string-key",
         }
+
+    def assert_stale_removed(target: dict) -> None:
+        for stale_key in stale_keys:
+            assert stale_key not in target, stale_key
 
     paths = _write_pngs(tmp_path / "serial", 2)
     stats = stale_stats()
@@ -2046,6 +2078,7 @@ def test_stats_reuse_resets_serial_and_unstarted_paths(tmp_path):
                         "decode_n", "infer_calls", "batch_hist", "shape_hist", "stack_n"):
         assert removed_key not in stats, removed_key
     assert stats["fixed_batch_dim"] is None
+    assert_stale_removed(stats)
     assert stats[123] == "non-string-key"
 
     stream_stats = stale_stats()
@@ -2060,6 +2093,7 @@ def test_stats_reuse_resets_serial_and_unstarted_paths(tmp_path):
     assert stream_stats["final_cap"] == 1
     assert stream_stats["failed_items"] == 0
     assert "stream_custom" not in stream_stats
+    assert_stale_removed(stream_stats)
     assert stream_stats[123] == "non-string-key"
 
     collect_stats = stale_stats()
@@ -2073,6 +2107,7 @@ def test_stats_reuse_resets_serial_and_unstarted_paths(tmp_path):
     assert not any(isinstance(k, str) and (k == "stream" or k.startswith("stream_"))
                    for k in collect_stats)
     assert "measurement" not in collect_stats
+    assert_stale_removed(collect_stats)
 
     unstarted = stale_stats()
     iterator = iter_tag_results(
@@ -2083,6 +2118,7 @@ def test_stats_reuse_resets_serial_and_unstarted_paths(tmp_path):
     assert "measurement" not in unstarted
     assert not any(isinstance(k, str) and k.startswith("pixel_budget")
                    for k in unstarted)
+    assert_stale_removed(unstarted)
     assert unstarted[123] == "non-string-key"
 
     bad_input = stale_stats()
@@ -2098,6 +2134,7 @@ def test_stats_reuse_resets_serial_and_unstarted_paths(tmp_path):
     assert "measurement" not in bad_input
     assert not any(isinstance(k, str) and k.startswith("pixel_budget")
                    for k in bad_input)
+    assert_stale_removed(bad_input)
     assert bad_input[123] == "non-string-key"
 
 
@@ -2221,7 +2258,18 @@ def test_fixture_count_is_required_and_cannot_inflate_counts(tmp_path):
 def test_stats_reuse_resets_unsupported_and_entry_error_paths(tmp_path):
     from types import SimpleNamespace
 
+    stale_extra_keys = (
+        "write_s", "eligibility_s", "budget_wait_s", "stopped_at",
+        "decode_avg_s", "decode_max_s", "resize_avg_s", "normalize_max_s",
+        "stack_avg_s", "session_run_max_s", "activate_avg_s", "select_max_s",
+        "preprocess_s", "preprocess_worker_s", "preprocess_total_s",
+        "infer_failed_calls", "inference_errors", "infer_failed_by_stage",
+    )
+
     def stale_stats() -> dict:
+        extra: dict[str, object] = {key: 99.0 for key in stale_extra_keys}
+        extra["stopped_at"] = 1
+        extra["infer_failed_by_stage"] = {"session_run": 9}
         return {
             "preprocess_wall_s": 5.0,
             "pixel_budget_bytes": 10,
@@ -2233,6 +2281,7 @@ def test_stats_reuse_resets_unsupported_and_entry_error_paths(tmp_path):
             "stream_yielded": 7,
             "stream_custom": 1,
             "failed_items": 5,
+            **extra,
             123: "keep",
         }
 
@@ -2281,6 +2330,8 @@ def test_stats_reuse_resets_unsupported_and_entry_error_paths(tmp_path):
                        for k in error_stats)
         assert not any(isinstance(k, str) and k.startswith("pixel_budget")
                        for k in error_stats)
+        for stale_key in stale_extra_keys:
+            assert stale_key not in error_stats, stale_key
         assert error_stats[123] == "keep"
 
 
@@ -2528,6 +2579,13 @@ def test_iteration_effective_values_may_differ_and_top_uses_representative(
 
 
 def test_collect_tag_results_resets_stats_before_input_list_error():
+    stale_extra_keys = (
+        "write_s", "eligibility_s", "budget_wait_s", "stopped_at",
+        "decode_avg_s", "decode_max_s", "resize_avg_s", "normalize_max_s",
+        "stack_avg_s", "session_run_max_s", "activate_avg_s", "select_max_s",
+        "preprocess_s", "preprocess_worker_s", "preprocess_total_s",
+        "infer_failed_calls", "inference_errors", "infer_failed_by_stage",
+    )
     stale = {
         "preprocess_wall_s": 5.0,
         "pixel_budget_bytes": 10,
@@ -2540,8 +2598,11 @@ def test_collect_tag_results_resets_stats_before_input_list_error():
         "stream_yielded": 7,
         "stream_custom": 1,
         "failed_items": 5,
+        **{key: 99.0 for key in stale_extra_keys},
         123: "keep",
     }
+    stale["stopped_at"] = 1
+    stale["infer_failed_by_stage"] = {"session_run": 9}
     try:
         tagger_engine.collect_tag_results(
             _SyntheticTagger(preprocess_delay=0.001, inference_delay=0.001),
@@ -2560,6 +2621,8 @@ def test_collect_tag_results_resets_stats_before_input_list_error():
         isinstance(k, str) and (k == "stream" or k.startswith((
             "stream_", "pixel_budget", "coordinator_")))
         for k in stale)
+    for stale_key in stale_extra_keys:
+        assert stale_key not in stale, stale_key
     assert stale[123] == "keep"
 
 
@@ -2663,6 +2726,8 @@ def test_effective_provider_and_cell_anchors_cannot_be_bypassed(tmp_path):
 
     unknown = copy.deepcopy(valid)
     unknown["provider_state"] = "unknown"
+    unknown["run"]["provider_state"] = "unknown"
+    unknown["run"]["contract"]["provider_state"] = "unknown"
     unknown["effective"]["provider"] = "WeirdEP"
     unknown["effective"]["cell"] = None
     unknown["run"]["effective_provider"] = "WeirdEP"
@@ -2673,6 +2738,8 @@ def test_effective_provider_and_cell_anchors_cannot_be_bypassed(tmp_path):
 
     mixed = copy.deepcopy(valid)
     mixed["provider_state"] = "mixed"
+    mixed["run"]["provider_state"] = "mixed"
+    mixed["run"]["contract"]["provider_state"] = "mixed"
     mixed["effective"]["provider"] = "CPUExecutionProvider"
     mixed["effective"]["cell"] = None
     mixed["run"]["contract"]["cell"] = None
@@ -2681,6 +2748,8 @@ def test_effective_provider_and_cell_anchors_cannot_be_bypassed(tmp_path):
 
     bypass_state = copy.deepcopy(valid)
     bypass_state["provider_state"] = "mixed"
+    bypass_state["run"]["provider_state"] = "mixed"
+    bypass_state["run"]["contract"]["provider_state"] = "mixed"
     bypass_state["effective"]["cell"] = None
     bypass_state["run"]["contract"]["cell"] = None
     bypass_state["run"]["contract"]["provider_issues"] = []
@@ -3102,6 +3171,20 @@ def test_stats_reuse_clears_halved_onnx_threads_and_core_public_keys(tmp_path):
     assert collect_stats["decode_n"] == 2
     assert collect_stats["infer_calls"] == 2
     assert collect_stats["batch_hist"] == {"ok": {"1": 2}, "failed": {}}
+    assert collect_stats["write_s"] < 1.0
+    assert collect_stats["eligibility_s"] < 1.0
+    assert collect_stats["budget_wait_s"] == 0.0
+    assert "stopped_at" not in collect_stats
+    assert "preprocess_s" not in collect_stats
+    assert "preprocess_total_s" not in collect_stats
+    assert collect_stats["preprocess_worker_s"] < 1.0
+    assert collect_stats.get("infer_failed_calls", 0) == 0
+    assert collect_stats.get("inference_errors", 0) == 0
+    assert collect_stats.get("infer_failed_by_stage", {}) == {}
+    for stale_stat_key in (
+            "decode_avg_s", "decode_max_s", "resize_avg_s", "normalize_max_s",
+            "stack_avg_s", "session_run_max_s", "activate_avg_s", "select_max_s"):
+        assert collect_stats[stale_stat_key] < 1.0, stale_stat_key
 
 
 # --- R11 review regression tests --------------------------------------------
@@ -3190,6 +3273,8 @@ def test_condition_provider_class_mismatch_is_rejected(tmp_path):
     # 混成で条件と実効クラスが異なる場合、生成側が記録した不一致 issue があれば受理。
     mixed_mismatch = _valid_result_payload(stats)
     mixed_mismatch["provider_state"] = "mixed"
+    mixed_mismatch["run"]["provider_state"] = "mixed"
+    mixed_mismatch["run"]["contract"]["provider_state"] = "mixed"
     mixed_mismatch["effective"]["provider"] = "CPUExecutionProvider"
     mixed_mismatch["effective"]["cell"] = None
     mixed_mismatch["run"]["contract"]["cell"] = None
@@ -3324,3 +3409,206 @@ def test_validation_subbranch_mutations_are_separated(tmp_path):
     bad_bucket["measurement"]["batch_hist"] = copy.deepcopy(dist_bucket)
     assert any("batch_distribution.ok must be an object" in p
                for p in measure.validate_result_payload(bad_bucket))
+
+
+# --- R12 review regression tests --------------------------------------------
+def test_huge_integers_are_reported_as_problems(tmp_path):
+    stats = _run_synthetic(tmp_path, preprocess_delay=0.02, inference_delay=0.02)
+    valid = _valid_result_payload(stats)
+
+    huge_total = copy.deepcopy(valid)
+    huge_total["run"]["contract"]["stats_per_iteration"][0]["coordinator_total_s"] = 10 ** 400
+    problems = measure.validate_result_payload(huge_total)
+    assert problems
+    assert any("coordinator_total_s" in p for p in problems)
+
+    huge_model = copy.deepcopy(valid)
+    huge_model["condition_model"] = "cpu-b" + "9" * 5000 + "-w1"
+    problems = measure.validate_result_payload(huge_model)
+    assert problems
+    assert any("out-of-range integer" in p for p in problems)
+
+    huge_batch = copy.deepcopy(valid)
+    huge_batch["effective"]["batch"] = 10 ** 5000
+    problems = measure.validate_result_payload(huge_batch)
+    assert problems
+    assert any("effective.batch must be a positive integer" in p for p in problems)
+
+    huge_requested = copy.deepcopy(valid)
+    huge_requested["requested_condition"]["batch"] = 10 ** 5000
+    problems = measure.validate_result_payload(huge_requested)
+    assert any("requested_condition.batch must be a positive integer" in p for p in problems)
+
+
+def test_provider_state_duplicates_and_node_evidence_are_validated(tmp_path):
+    stats = _run_synthetic(tmp_path, preprocess_delay=0.02, inference_delay=0.02)
+    base = _valid_result_payload(stats)
+    base["run"]["contract"]["node_assignment"] = {
+        "providers": ["CPUExecutionProvider"],
+        "classes": ["cpu"],
+        "effective_class": "cpu",
+        "has_cpu_fallback": True,
+        "gpu_classes": [],
+        "unknown_classes": [],
+        "mixed": False,
+    }
+    assert measure.validate_result_payload(base) == []
+
+    bad_run = copy.deepcopy(base)
+    bad_run["run"]["provider_state"] = "mixed"
+    assert any("run.provider_state differs" in p
+               for p in measure.validate_result_payload(bad_run))
+
+    missing_run = copy.deepcopy(base)
+    del missing_run["run"]["provider_state"]
+    assert any("run.provider_state is required" in p
+               for p in measure.validate_result_payload(missing_run))
+
+    bad_contract = copy.deepcopy(base)
+    bad_contract["run"]["contract"]["provider_state"] = "mixed"
+    assert any("run.contract.provider_state differs" in p
+               for p in measure.validate_result_payload(bad_contract))
+
+    missing_contract = copy.deepcopy(base)
+    del missing_contract["run"]["contract"]["provider_state"]
+    assert any("run.contract.provider_state is required" in p
+               for p in measure.validate_result_payload(missing_contract))
+
+    mixed = copy.deepcopy(base)
+    for block in (mixed, mixed["run"], mixed["run"]["contract"]):
+        block["provider_state"] = "mixed"
+    mixed["effective"]["cell"] = None
+    mixed["run"]["contract"]["cell"] = None
+    mixed["run"]["contract"]["provider_issues"] = [
+        "mixed execution: a gpu class and cpu are both in effect"]
+    mixed["run"]["contract"]["node_assignment"]["mixed"] = True
+    assert measure.validate_result_payload(mixed) == []
+
+    mixed_as_known = copy.deepcopy(mixed)
+    for block in (mixed_as_known, mixed_as_known["run"],
+                  mixed_as_known["run"]["contract"]):
+        block["provider_state"] = "known"
+    mixed_as_known["effective"]["cell"] = "cpu"
+    mixed_as_known["run"]["contract"]["cell"] = "cpu"
+    problems = measure.validate_result_payload(mixed_as_known)
+    assert any("provider_state known conflicts with node_assignment.mixed" in p
+               for p in problems)
+    assert any("provider_state known conflicts with mixed execution" in p
+               for p in problems)
+
+    unknown = copy.deepcopy(base)
+    for block in (unknown, unknown["run"], unknown["run"]["contract"]):
+        block["provider_state"] = "unknown"
+    unknown["effective"]["provider"] = "WeirdEP"
+    unknown["effective"]["cell"] = None
+    unknown["run"]["effective_provider"] = "WeirdEP"
+    unknown["environment"]["effective_provider"] = "WeirdEP"
+    unknown["run"]["contract"]["cell"] = None
+    unknown["run"]["contract"]["provider_issues"] = ["unknown effective provider: 'WeirdEP'"]
+    assert measure.validate_result_payload(unknown) == []
+
+    unknown_as_mixed = copy.deepcopy(unknown)
+    for block in (unknown_as_mixed, unknown_as_mixed["run"],
+                  unknown_as_mixed["run"]["contract"]):
+        block["provider_state"] = "mixed"
+    problems = measure.validate_result_payload(unknown_as_mixed)
+    assert any("provider_state mixed requires a known effective.provider" in p
+               for p in problems)
+
+    bad_issue_type = copy.deepcopy(base)
+    bad_issue_type["run"]["contract"]["provider_issues"] = [123]
+    problems = measure.validate_result_payload(bad_issue_type)
+    assert any("provider_issues entries must be non-empty strings" in p
+               for p in problems)
+
+
+def test_full_accounting_state_allocation_is_cross_checked(tmp_path):
+    stats = _run_synthetic(tmp_path, preprocess_delay=0.02, inference_delay=0.02)
+    payload = _valid_result_payload(stats)
+    entry = payload["run"]["contract"]["stats_per_iteration"][0]
+    entry["coordinator_total_s"] = 1.0
+    for state in measure.COORDINATOR_STATES:
+        entry[measure.stats_totals_key(state)] = 1.0 if state == "wait" else 0.0
+    entry["full_accounting"] = {
+        "wall_s": 1.0,
+        "state_s": {
+            state: (1.0 if state == "wait" else 0.0)
+            for state in measure.COORDINATOR_STATES
+        },
+        "residual_s": 0.0,
+    }
+    payload["run"]["contract"]["iterations"][0]["raw_wall_s"] = 1.0
+    assert measure.validate_result_payload(payload) == []
+
+    tampered = copy.deepcopy(payload)
+    tampered["run"]["contract"]["stats_per_iteration"][0][
+        "full_accounting"]["state_s"]["wait"] = 0.0
+    tampered["run"]["contract"]["stats_per_iteration"][0][
+        "full_accounting"]["state_s"]["other"] = 1.0
+    problems = measure.validate_result_payload(tampered)
+    assert any("full_accounting.state_s.wait differs from coordinator_wait_s" in p
+               for p in problems)
+
+
+def test_residual_boundary_small_window_and_missing_stage_stats_support():
+    state_s = {state: 0.0 for state in measure.COORDINATOR_STATES}
+    state_s["other"] = 0.0024
+    state_s["wait"] = 0.047494
+    base = measure.CoordinatorClock._measurement_dict(
+        state_s, 0.05, 0.000106, unmeasured=False, reason=None, closed=True)
+    assert base["other_ratio"] == 0.05012
+    # residual を 7e-6 削り、5.012% を 4.998% に見せかける境界改ざん
+    # （旧 1e-5 許容では通るが、丸め上限 5.5e-6 では拒否）。
+    base["residual_s"] = 0.000099
+    base["other_ratio"] = 0.04998
+    assert base["other_ratio"] < measure.OTHER_MAX_RATIO
+    completed = measure.complete_measurement(
+        base, stage_stats={}, workers=1, preprocess_worker_s=0.0)
+    payload = _valid_result_payload({"measurement": completed})
+    problems = measure.validate_result_payload(payload)
+    assert any("residual_s does not match wall_s - state_s total" in p for p in problems)
+
+    # 1e-5 削って 5.01% を 4.99% に見せかける境界改ざんも拒否。
+    state_s = {state: 0.0 for state in measure.COORDINATOR_STATES}
+    state_s["other"] = 0.0024
+    state_s["wait"] = 0.047495
+    base = measure.CoordinatorClock._measurement_dict(
+        state_s, 0.05, 0.000105, unmeasured=False, reason=None, closed=True)
+    assert base["other_ratio"] == 0.0501
+    base["residual_s"] = 0.000095
+    base["other_ratio"] = 0.0499
+    completed = measure.complete_measurement(
+        base, stage_stats={}, workers=1, preprocess_worker_s=0.0)
+    payload = _valid_result_payload({"measurement": completed})
+    problems = measure.validate_result_payload(payload)
+    assert any("residual_s does not match wall_s - state_s total" in p for p in problems)
+
+    missing_time = _measurement_for_wall(1.0)
+    missing_time["unmeasured"] = True
+    missing_time["unmeasured_reason"] = "missing_stage_stats"
+    missing_time["threshold_checks"] = measure.evaluate_stage_thresholds(missing_time)
+    missing_time["stage_breakdown"]["stack_s"] = 0.01
+    missing_time["stage_breakdown"]["inference_s"] = 0.01
+    missing_time["stage_breakdown"]["ratio_to_wall"]["stack_s"] = 0.01
+    missing_time["stage_breakdown"]["ratio_to_wall"]["inference_s"] = 0.01
+    time_payload = _valid_result_payload({"measurement": missing_time})
+    assert any("missing_stage_stats requires zero stage times" in p
+               for p in measure.validate_result_payload(time_payload))
+
+    missing_errors = _measurement_for_wall(1.0)
+    missing_errors["unmeasured"] = True
+    missing_errors["unmeasured_reason"] = "missing_stage_stats"
+    missing_errors["threshold_checks"] = measure.evaluate_stage_thresholds(missing_errors)
+    missing_errors["failed_attempts"] = {
+        "infer_calls": 0,
+        "infer_failed_calls": 0,
+        "inference_errors": 2,
+        "failed_items": 1,
+        "by_stage": {},
+    }
+    error_payload = _valid_result_payload({"measurement": missing_errors})
+    problems = measure.validate_result_payload(error_payload)
+    assert any("missing_stage_stats requires inference_errors=0" in p
+               for p in problems)
+    assert any("missing_stage_stats requires failed_items=0" in p
+               for p in problems)

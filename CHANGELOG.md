@@ -8,26 +8,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Stage measurement round-twelve fixes: recorded provider-condition mismatches
+  in known payloads are schema-valid when the exact mismatch issue is present
+  (missing records still reject); huge integers in numeric fields are reported
+  as validation problems instead of raising `OverflowError`/`ValueError`;
+  unknown providers always record an effective-provider issue even with an
+  empty session provider list and `auto` condition; `provider_state` duplicate
+  anchors (top/run/contract), mixed known-provider requirements, node_assignment
+  consistency, and non-string provider issues are validated; full-accounting
+  states are cross-checked state-by-state; the residual tolerance is tightened
+  to the `5.5e-6` rounding bound and `missing_stage_stats` requires zero stage
+  times and zero inference/failure/error counts; documentation and stale-key
+  tests cover the real fallback and non-overwrite paths.
+- 段別計測の第12回レビュー修正: 既知 provider の条件不一致は、生成側が記録した
+  完全一致の不一致 issue がある場合にスキーマ有効化（無記録の不一致は拒否）。
+  数値フィールド全般の巨大整数を例外ではなく problems として報告。未知
+  provider はセッション provider 列が空で条件 auto でも issue を必ず記録。
+  `provider_state` の top/run/contract 重複アンカー、mixed の既知 provider
+  要件、node_assignment 整合、provider_issues の文字列要素を検証。
+  full_accounting の状態別値を coordinator 状態値と照合。residual 許容を
+  丸め上限 `5.5e-6` に絞り、`missing_stage_stats` に段時間ゼロと推論・失敗・
+  エラー件数ゼロを追加。文書と stale キーテストを実フォールバック・非上書き
+  経路に合わせて更新。
 - Stage measurement round-eleven fixes: mixed and unknown provider payloads are
-  representable with a mandatory `provider_state` anchor (mixed/unknown allow a
+  representable with recorded `provider_state` anchors (validated, and derived
+  from provider/cell when the top-level key is absent; mixed/unknown allow a
   null cell with non-empty `provider_issues` without forcing `unmeasured`);
   `stats_per_iteration.coordinator_total_s` reconciles state totals plus
   `full_accounting.residual_s` while single-field inflation stays rejected; the
-  stored residual rounding tolerance is tightened to `1e-5` to close
-  `other_ratio` boundary tampering; oversized `batch_distribution` keys are
-  rejected without integer-conversion crashes; broken `stats_per_iteration`
-  entries are reported; condition and effective provider classes must agree;
-  `missing_stage_stats` also requires `infer_calls=0`; `fixed_batch_dim`
-  anchors cover run and stats entries; isolated mutation tests cover remaining
-  validation sub-branches; and stale stats cleanup plus README now list
-  `preprocess_total_s` and the enumerated preprocessing keys consistently.
-- 段別計測の第11回レビュー修正: 混成・未知 provider payload を必須
-  `provider_state` アンカーで表現可能にし（mixed／unknown は null cell と
-  非空 `provider_issues` を許容し、未計測を強制しない）、
+  stored residual rounding tolerance is tightened to close `other_ratio`
+  boundary tampering (subsequently tightened to `5.5e-6`); oversized
+  `batch_distribution` keys are rejected without integer-conversion crashes;
+  broken `stats_per_iteration` entries are reported; condition and effective
+  provider classes must agree; `missing_stage_stats` also requires
+  `infer_calls=0`; `fixed_batch_dim` anchors cover run and stats entries;
+  isolated mutation tests cover remaining validation sub-branches; and stale
+  stats cleanup plus README now list `preprocess_total_s` and the enumerated
+  preprocessing keys consistently.
+- 段別計測の第11回レビュー修正: 混成・未知 provider payload を記録された
+  `provider_state` アンカーで表現可能にし（検証時にトップレベル欠落時は
+  provider/cell から導出、mixed／unknown は null cell と非空
+  `provider_issues` を許容し、未計測を強制しない）、
   `stats_per_iteration.coordinator_total_s` を状態合計＋
   `full_accounting.residual_s` で照合しつつ単独水増しを拒否。保存 residual の
-  丸め許容を `1e-5` に絞り other_ratio 境界の改ざんを遮断。巨大な
-  batch_distribution キーを整数変換例外なしで拒否し、壊れた
+  丸め許容を絞り other_ratio 境界の改ざんを遮断（後に `5.5e-6` へ厳格化）。
+  巨大な batch_distribution キーを整数変換例外なしで拒否し、壊れた
   stats_per_iteration entry を problems 化。条件 provider と実効 provider の
   クラス一致を検証し、`missing_stage_stats` に `infer_calls=0` を追加。
   `fixed_batch_dim` アンカーを run・stats entry まで拡張し、残る検証

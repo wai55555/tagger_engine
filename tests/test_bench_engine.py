@@ -784,6 +784,14 @@ def test_generated_mixed_and_unknown_provider_payloads_validate(tmp_path, monkey
             ),
             bench.Condition(provider="cpu", iterations=1),
         ),
+        (
+            SimpleNamespace(
+                session=SimpleNamespace(get_providers=list),
+                effective_provider="WeirdEP",
+                model_path=Path("model.onnx"),
+            ),
+            bench.Condition(provider="auto", iterations=1),
+        ),
     ]
     for tagger, condition in cases:
         monkeypatch.setattr(
@@ -799,4 +807,25 @@ def test_generated_mixed_and_unknown_provider_payloads_validate(tmp_path, monkey
             order=[condition.key], grouping={condition.key: condition.key})
         assert payload["provider_state"] in ("mixed", "unknown")
         assert payload["effective"]["cell"] is None
+        assert payload["run"]["contract"]["provider_issues"]
         assert measure.validate_result_payload(payload) == []
+
+
+def test_generated_known_condition_mismatch_payload_validates(tmp_path, monkeypatch):
+    """条件 cuda・実効 CPU の known payload は記録済み不一致 issue で受理される。"""
+    images = _write_images(tmp_path / "imgs", 1)
+    _fake_run(monkeypatch, effective="CPUExecutionProvider")
+    condition = bench.Condition(provider="cuda", iterations=1)
+    run = bench.run_condition(
+        condition, model_id="m", models_root=tmp_path, images=images)
+    assert run["provider_state"] == "known"
+    assert run["contract"]["cell"] == "cpu"
+    expected_issue = "expected cuda but effective is cpu"
+    assert expected_issue in run["contract"]["provider_issues"]
+    payload = bench.build_payload(
+        condition, run, images=images, models_root=tmp_path, model_id="m",
+        env_summary=measure.env_summary(run["environment"]),
+        order=[condition.key], grouping={condition.key: condition.key})
+    assert measure.validate_result_payload(payload) == []
+    # 記録済み issue は成功判定ゲートで別途拒否される。
+    assert expected_issue in payload["run"]["contract"]["provider_issues"]

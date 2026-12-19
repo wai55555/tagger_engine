@@ -1627,8 +1627,9 @@ Fixed definitions:
   `other_ratio` requires the other rule to apply with ratio > 5 % (checked on
   both stored and rounded recomputed ratio, consistency tolerance 2e-6),
   `residual` requires an interval sum mismatch beyond tolerance,
-  `missing_stage_stats` requires zero stage counts and `infer_calls=0`, and
-  `raw_scores_fallback_uninstrumented` requires zero inference/postprocess
+  `missing_stage_stats` requires zero stage counts, zero stage times and zero
+  `infer_calls` / `infer_failed_calls` / `inference_errors` / `failed_items`,
+  and `raw_scores_fallback_uninstrumented` requires zero inference/postprocess
   stage counts and times), non-finite
   numbers, inconsistent ratios or stage/residual accounting, canonical
   representative definition/index, top/representative measurement mismatch,
@@ -1642,23 +1643,35 @@ Fixed definitions:
   recorded in the corresponding iteration (`iteration.effective_workers`, and
   top `effective.workers` for the representative); effective workers must satisfy
   `1 <= effective <= min(applied_condition.workers, 16)` (unsupported models
-  use 1). `fixed_batch_dim` is recorded at top level and per iteration (null
-  for dynamic models): when set, effective batch must equal that fixed
-  dimension (fixed dimension overrides applied/64 limits; all iterations share
-  it); otherwise effective batch must satisfy
-  `1 <= effective.batch <= min(applied_condition.batch, 64)` and match the
-  representative iteration's `effective_batch`. `effective.provider` must
+  use 1). Effective batch must equal a non-null model fixed dimension (which
+  overrides applied/64 limits and is shared by all iterations) or, for dynamic
+  models, satisfy `1 <= effective.batch <= min(applied_condition.batch, 64)`
+  and match the representative iteration's `effective_batch`.
+  `effective.provider` must
   match the mandatory `run.effective_provider` and
   `environment.effective_provider`; the `effective.cell` key and
   `run.contract.cell` are mandatory and must match. Generated payloads record
-  the top-level `provider_state` (`known` / `mixed` / `unknown`; validation
-  derives it from the provider/cell when absent): `known` requires a known
-  provider and a non-null cell matching its class; `mixed` and `unknown`
-  require a null cell and non-empty `run.contract.provider_issues`.
+  `provider_state` (`known` / `mixed` / `unknown`) at top level, in `run`, and
+  in `run.contract`; validation derives it from provider/cell when the
+  top-level key is absent, requires and matches `run.provider_state` when the
+  top-level key is present, and requires/matches `run.contract.provider_state`
+  for generated contracts that include `node_assignment` (duplicates must
+  agree). `known` requires a known effective provider and a non-null cell
+  matching its class; `mixed` requires a known effective provider, a null
+  cell, non-empty string `run.contract.provider_issues`, and (when
+  `node_assignment` is present) mixed/unknown-class/effective-class-mismatch
+  evidence; `unknown` requires an unknown effective provider, a null cell,
+  and non-empty string issues. Known payloads cannot carry
+  `node_assignment.mixed=true`, non-empty `unknown_classes`, or a
+  `mixed execution` issue. Provider issue entries must be non-empty strings.
   Mixed/unknown-provider payloads are schema-valid even when
   `measurement.unmeasured=false` (the run-success gate still rejects provider
   issues separately). When both the condition provider and effective provider
-  name known classes, they must match (`auto` and unknown classes are skipped).
+  name known classes, they must match, except that an exact recorded
+  `expected <condition-class> but effective is <effective-class>` issue (a
+  provider failure rejected by the success gate) is accepted for a known
+  provider mismatch as well; `auto` and unknown classes are skipped.
+  A condition mismatch without that recorded issue is rejected.
   `condition_model` and `applied_condition_model` must agree with the
   requested/applied batch/workers and the contract provider. A run marked
   unmeasured must have a non-empty reason from the generated reason set, and
@@ -1674,21 +1687,26 @@ Fixed definitions:
   rounding), at least the full-run `coordinator_total_s` from
   `stats_per_iteration` when available, and at most that full-run wall +
   `max(2 s, 50 %)` (falling back to interval wall + `max(2 s, 50 %)` when full
-  stats are absent). `stats_per_iteration` length must match iterations; when
-  `stats_per_iteration` entries are objects with finite non-negative
-  `coordinator_total_s`; it must be >= interval wall and match the sum of the
+  stats are absent). When `stats_per_iteration` is present, its length must
+  match `iterations`; if the key is omitted, validation falls back to the
+  interval-only anchors (per-iteration coordinator checks are skipped and
+  `raw_wall_s` uses the interval-wall upper bound). Each
+  `stats_per_iteration` entry must be an object with finite non-negative
+  `coordinator_total_s` >= interval wall that matches the sum of the
   `coordinator_<state>_s` keys plus the recorded
-  `full_accounting.residual_s` (within unified tolerance), with internal
-  `full_accounting` wall/state/residual consistency. A large legitimate
-  teardown residual is accepted while inflating `coordinator_total_s` alone is
-  still rejected. The stored `residual_s` must match
-  `max(0, wall_s - state sum)` within rounding of its 6-decimal fields
-  (`1e-5`), preventing boundary tampering such as lowering `residual_s` to
-  push a 5.2 % `other` ratio to 5.0 %. `fixed_batch_dim` is recorded at top
-  level, `run.fixed_batch_dim`, every iteration, and each
-  `stats_per_iteration` entry; when the model has a fixed dimension
-  (`fixed_batch_dim` is non-null), those anchors are mandatory and must match.
-  Using the full-run wall
+  `full_accounting.residual_s` (within unified tolerance). `full_accounting`
+  must be internally consistent in wall/state/residual, and its
+  `state_s.<state>` values are cross-checked state-by-state against
+  `coordinator_<state>_s`. A large legitimate teardown residual is accepted
+  while inflating `coordinator_total_s` alone is still rejected. The stored
+  `residual_s` must match `max(0, wall_s - state sum)` within the 6-decimal
+  rounding upper bound (`5.5e-6`), preventing boundary tampering such as
+  lowering `residual_s` by `1e-5` to push a 5.01 % `other` ratio to 4.99 %.
+  `fixed_batch_dim` is recorded at top level, `run.fixed_batch_dim`, every
+  iteration, and each `stats_per_iteration` entry; when the model has a fixed
+  dimension (`fixed_batch_dim` is non-null), those anchors are mandatory and
+  must match (for dynamic models the keys may be omitted, and are checked if
+  present). Using the full-run wall
   as the upper-bound anchor allows legitimate slow teardown/GC/shutdown while
   still rejecting arbitrary values. Sweep conditions are
   clamped to the fixture: `batch <= image count` and
@@ -1696,6 +1714,15 @@ Fixed definitions:
   are both recorded (`condition_clamped`), and `plan` deduplicates collapsed
   conditions and reports them as duplicates. Invalid batch / workers /
   fixture-count values are rejected with an error.
+  For stats-less collection shims (external/fake `collect_tag_results`
+  implementations that omit coordinator or measurement stats), `bench.py`
+  records explicit fallback anchors: a missing `coordinator_total_s` is filled
+  with the rounded iteration wall and all wall time attributed to
+  `coordinator_other_s` (other states 0); a missing `measurement` is
+  synthesized with `state_s.other = wall_s`, zero residual and zero stage
+  stats/errors, marked `unmeasured=true` with reason `missing_stage_stats`.
+  Real pipeline stats are used unchanged, and these fallbacks remain
+  unmeasured.
 - **Histograms**: `batch_hist` = `{"ok": {"4": n}, "failed": {...}}` and
   `shape_hist` = `{"real": {"Bx3xHxW": n}, "padded": {...}}` (padded rows are
   counted separately from real rows). `infer_calls` counts attempts including
