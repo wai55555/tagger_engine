@@ -1233,9 +1233,9 @@ class _TaggingPipeline:
     def run(self) -> list:
         _fatal = False
         self.clock.start()
+        self.clock.push("other")
         try:
-            with self.clock.state("other"):
-                self._run_loop()
+            self._run_loop()
         except _PipelineStop:
             self._emit_stop_once()
             with self.clock.state("other"):
@@ -1972,37 +1972,37 @@ class _StreamingPipeline(_TaggingPipeline):
         """
         _fatal = False
         self.clock.start()
+        self.clock.push("other")
         try:
-            with self.clock.state("other"):
-                while True:
-                    try:
-                        if self._ready:
-                            # 停止が立っていれば、配送待ちを出す前に掃引へ入る
-                            # （待ちの前処理を起動しない）。掃引後は配送待ちをそのまま返す。
-                            if self._sweep_status is None and self._stopped():
-                                raise _PipelineStop()
-                            yield self._emit(self._ready.popleft())
+            while True:
+                try:
+                    if self._ready:
+                        # 停止が立っていれば、配送待ちを出す前に掃引へ入る
+                        # （待ちの前処理を起動しない）。掃引後は配送待ちをそのまま返す。
+                        if self._sweep_status is None and self._stopped():
+                            raise _PipelineStop()
+                        yield self._emit(self._ready.popleft())
+                        continue
+                    if self._sweep_status is not None:
+                        item = self._next_sweep_item()
+                        if item is None:
+                            self._sweep_status = None
                             continue
-                        if self._sweep_status is not None:
-                            item = self._next_sweep_item()
-                            if item is None:
-                                self._sweep_status = None
-                                continue
-                            yield self._emit(item)
-                            continue
-                        if self._complete():
-                            break
-                        self._advance()
-                    except _PipelineStop:
-                        self._emit_stop_once()
-                        with self.clock.state("other"):
-                            self._stop_and_sweep()
-                    except (_PipelineFixedFailure, _PipelineUnsupportedNow) as stalled:
-                        cause = getattr(stalled, "cause", None) or stalled
-                        reason = getattr(stalled, "reason", None) or str(cause)
-                        with self.clock.state("other"):
-                            self._errorize_remaining(
-                                getattr(stalled, "batch_indices", []), cause, reason)
+                        yield self._emit(item)
+                        continue
+                    if self._complete():
+                        break
+                    self._advance()
+                except _PipelineStop:
+                    self._emit_stop_once()
+                    with self.clock.state("other"):
+                        self._stop_and_sweep()
+                except (_PipelineFixedFailure, _PipelineUnsupportedNow) as stalled:
+                    cause = getattr(stalled, "cause", None) or stalled
+                    reason = getattr(stalled, "reason", None) or str(cause)
+                    with self.clock.state("other"):
+                        self._errorize_remaining(
+                            getattr(stalled, "batch_indices", []), cause, reason)
         except BaseException:
             _fatal = True
             raise
