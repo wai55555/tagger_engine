@@ -276,6 +276,13 @@ def test_failed_attempts_are_attributed_to_the_failing_stage():
 
 
 # --- review regression tests -------------------------------------------------
+def _coordinator_stats_entry(wall: float) -> dict:
+    entry: dict = {"coordinator_total_s": wall}
+    for state in measure.COORDINATOR_STATES:
+        entry[measure.stats_totals_key(state)] = wall if state == "wait" else 0.0
+    return entry
+
+
 def _valid_result_payload(stats: dict) -> dict:
     measurement = measure.attach_measurement_context(
         stats["measurement"],
@@ -300,6 +307,7 @@ def _valid_result_payload(stats: dict) -> dict:
     iteration = {
         "wall_s": iter_measurement["wall_s"],
         "raw_wall_s": iter_measurement["wall_s"],
+        "fixed_batch_dim": None,
         "effective_batch": 1,
         "effective_workers": workers,
         "files": files,
@@ -310,6 +318,7 @@ def _valid_result_payload(stats: dict) -> dict:
         "generated_by": "test",
         "model_id": "m",
         "condition_model": "cpu-b1-w1",
+        "fixed_batch_dim": None,
         "requested_condition": {"batch": 1, "workers": 1},
         "applied_condition": {"batch": 1, "workers": 1},
         "condition_clamped": False,
@@ -349,7 +358,7 @@ def _valid_result_payload(stats: dict) -> dict:
                 "fixture_fingerprint": "fixture",
                 "iterations": [iteration],
                 "stats_per_iteration": [
-                    {"coordinator_total_s": iter_measurement["wall_s"]},
+                    _coordinator_stats_entry(iter_measurement["wall_s"]),
                 ],
             },
         },
@@ -1037,6 +1046,7 @@ def _payload_from_measurements(walls: list[float], rep_index: int) -> dict:
         {
             "wall_s": m["wall_s"],
             "raw_wall_s": m["wall_s"],
+            "fixed_batch_dim": None,
             "effective_batch": 1,
             "effective_workers": 1,
             "files": {"img_0.png": {"status": "written", "tags": [], "scores": {}}},
@@ -1051,6 +1061,7 @@ def _payload_from_measurements(walls: list[float], rep_index: int) -> dict:
         "generated_by": "test",
         "model_id": "m",
         "condition_model": "cpu-b1-w1",
+        "fixed_batch_dim": None,
         "requested_condition": {"batch": 1, "workers": 1},
         "applied_condition": {"batch": 1, "workers": 1},
         "condition_clamped": False,
@@ -1088,7 +1099,7 @@ def _payload_from_measurements(walls: list[float], rep_index: int) -> dict:
                 "fixture_fingerprint": "fixture",
                 "iterations": iterations,
                 "stats_per_iteration": [
-                    {"coordinator_total_s": m["wall_s"]} for m in measurements
+                    _coordinator_stats_entry(m["wall_s"]) for m in measurements
                 ],
             },
         },
@@ -1999,6 +2010,14 @@ def test_stats_reuse_resets_serial_and_unstarted_paths(tmp_path):
             "stream_dropped": 7,
             "stream_custom": 1,
             "failed_items": 5,
+            "halved": True,
+            "onnx_threads_setting": 2,
+            "onnx_threads_session": 1,
+            "decode_n": 5,
+            "infer_calls": 9,
+            "batch_hist": {"ok": {"64": 3}, "failed": {}},
+            "shape_hist": {"real": {"64x3x8x8": 3}, "padded": {}},
+            "stack_n": 4,
             123: "non-string-key",
         }
 
@@ -2017,6 +2036,10 @@ def test_stats_reuse_resets_serial_and_unstarted_paths(tmp_path):
     assert stats["failed_items"] == 0
     assert not any(isinstance(k, str) and (k == "stream" or k.startswith("stream_"))
                    for k in stats)
+    for removed_key in ("halved", "onnx_threads_setting", "onnx_threads_session",
+                        "decode_n", "infer_calls", "batch_hist", "shape_hist", "stack_n"):
+        assert removed_key not in stats, removed_key
+    assert stats["fixed_batch_dim"] is None
     assert stats[123] == "non-string-key"
 
     stream_stats = stale_stats()
@@ -2259,7 +2282,10 @@ def test_raw_wall_upper_bound_allows_slow_teardown_via_full_run_wall():
     payload = _payload_from_measurements([1.0], 0)
     assert measure.validate_result_payload(payload) == []
     payload["run"]["contract"]["iterations"][0]["raw_wall_s"] = 5.0
-    payload["run"]["contract"]["stats_per_iteration"][0]["coordinator_total_s"] = 4.9
+    entry = payload["run"]["contract"]["stats_per_iteration"][0]
+    entry["coordinator_total_s"] = 4.9
+    for state in measure.COORDINATOR_STATES:
+        entry[measure.stats_totals_key(state)] = 4.9 if state == "wait" else 0.0
     assert measure.validate_result_payload(payload) == []
 
     smaller_than_full = copy.deepcopy(payload)
@@ -2391,12 +2417,13 @@ def test_schema_validates_counts_flags_and_reasons_at_each_measurement_position(
 
 def test_counts_attempt_stages_allow_split_retry_above_fixture_count():
     cases = [
-        ({"session_run": 1}, 2, 2),
-        ({"validate": 1}, 2, 2),
-        ({"activate": 1}, 3, 2),
-        ({"select": 1}, 3, 3),
+        ({"session_run": 1}, 3, 2, 2),
+        ({"validate": 1}, 3, 2, 2),
+        ({"activate": 1}, 3, 3, 2),
+        ({"select": 1}, 3, 3, 3),
+        ({"stack": 1}, 2, 2, 2),
     ]
-    for failed_by_stage, activate_n, select_n in cases:
+    for failed_by_stage, session_n, activate_n, select_n in cases:
         payload = _payload_from_measurements([1.0], 0)
         # fixture 2 枚、batch 2 の初回失敗 + 1 枚ずつ分割再試行 2 回成功。
         payload["fixture"]["count"] = 2
@@ -2423,7 +2450,7 @@ def test_counts_attempt_stages_allow_split_retry_above_fixture_count():
         ):
             m["stage_breakdown"]["counts"] = {
                 "decode_n": 2, "resize_n": 2, "normalize_n": 2,
-                "stack_n": 3, "session_run_n": 3,
+                "stack_n": 3, "session_run_n": session_n,
                 "activate_n": activate_n, "select_n": select_n,
             }
             m["failed_attempts"] = {
@@ -2560,3 +2587,467 @@ def test_stream_close_with_stop_observed_before_sweep_matches_next_reason(tmp_pa
     assert rest and all(item.status == "cancelled" for item in rest)
     iterator2.close()
     assert stats2["measurement"]["unmeasured_reason"] == "stream_stopped"
+
+
+# --- R10 review regression tests --------------------------------------------
+def _fixed_dim_payload(tmp_path, fixed_dim: int, applied_batch: int) -> dict:
+    stats = _run_synthetic(tmp_path, preprocess_delay=0.02, inference_delay=0.02)
+    payload = _valid_result_payload(stats)
+    payload["fixed_batch_dim"] = fixed_dim
+    payload["condition_model"] = f"cpu-b{applied_batch}-w1"
+    payload["requested_condition"] = {"batch": applied_batch, "workers": 1}
+    payload["applied_condition"] = {"batch": applied_batch, "workers": 1}
+    payload["applied_condition_model"] = f"cpu-b{applied_batch}-w1"
+    payload["effective"]["batch"] = fixed_dim
+    payload["run"]["contract"]["condition"] = {
+        "provider": "cpu",
+        "requested_batch": applied_batch, "requested_workers": 1,
+        "batch": applied_batch, "workers": 1, "clamped": False,
+    }
+    iteration = payload["run"]["contract"]["iterations"][0]
+    iteration["fixed_batch_dim"] = fixed_dim
+    iteration["effective_batch"] = fixed_dim
+    return payload
+
+
+def test_fixed_batch_dimension_payloads_are_accepted(tmp_path):
+    for fixed_dim, applied_batch in ((16, 8), (128, 128), (16, 1)):
+        payload = _fixed_dim_payload(tmp_path / str(fixed_dim), fixed_dim, applied_batch)
+        assert measure.validate_result_payload(payload) == [], (fixed_dim, applied_batch)
+
+    missing_top = _fixed_dim_payload(tmp_path / "missing", 16, 8)
+    del missing_top["fixed_batch_dim"]
+    assert any("fixed_batch_dim" in p
+               for p in measure.validate_result_payload(missing_top))
+
+    missing_iter = _fixed_dim_payload(tmp_path / "missing_iter", 16, 8)
+    del missing_iter["run"]["contract"]["iterations"][0]["fixed_batch_dim"]
+    assert any("fixed_batch_dim" in p
+               for p in measure.validate_result_payload(missing_iter))
+
+    mismatched = _fixed_dim_payload(tmp_path / "mismatch", 16, 8)
+    mismatched["run"]["contract"]["iterations"][0]["fixed_batch_dim"] = 8
+    assert any("fixed_batch_dim differs" in p
+               for p in measure.validate_result_payload(mismatched))
+
+
+def test_effective_provider_and_cell_anchors_cannot_be_bypassed(tmp_path):
+    stats = _run_synthetic(tmp_path, preprocess_delay=0.02, inference_delay=0.02)
+    valid = _valid_result_payload(stats)
+    assert measure.validate_result_payload(valid) == []
+
+    bypass = copy.deepcopy(valid)
+    bypass["effective"]["provider"] = "CUDAExecutionProvider"
+    bypass["effective"]["cell"] = None
+    del bypass["run"]["effective_provider"]
+    del bypass["environment"]["effective_provider"]
+    del bypass["run"]["contract"]["cell"]
+    problems = measure.validate_result_payload(bypass)
+    assert any("run.effective_provider is required" in p for p in problems)
+    assert any("environment.effective_provider is required" in p for p in problems)
+    assert any("run.contract.cell is required" in p for p in problems)
+    assert any("effective.cell must be non-null for a known provider" in p for p in problems)
+
+    missing_cell = copy.deepcopy(valid)
+    del missing_cell["effective"]["cell"]
+    assert any("effective.cell is required" in p
+               for p in measure.validate_result_payload(missing_cell))
+
+    unknown = copy.deepcopy(valid)
+    unknown["effective"]["provider"] = "WeirdEP"
+    unknown["effective"]["cell"] = None
+    unknown["run"]["effective_provider"] = "WeirdEP"
+    unknown["environment"]["effective_provider"] = "WeirdEP"
+    unknown["run"]["contract"]["cell"] = None
+    assert any("unknown effective.provider or null effective.cell requires unmeasured=true" in p
+               for p in measure.validate_result_payload(unknown))
+
+
+def test_raw_wall_coordinator_total_anchor_cannot_be_inflated(tmp_path):
+    stats = _run_synthetic(tmp_path, preprocess_delay=0.02, inference_delay=0.02)
+    valid = _valid_result_payload(stats)
+    assert measure.validate_result_payload(valid) == []
+
+    inflated = copy.deepcopy(valid)
+    entry = inflated["run"]["contract"]["stats_per_iteration"][0]
+    entry["coordinator_total_s"] = 9999.0
+    inflated["run"]["contract"]["iterations"][0]["raw_wall_s"] = 9999.0
+    problems = measure.validate_result_payload(inflated)
+    assert any("coordinator_total_s does not match coordinator state sum" in p
+               for p in problems)
+
+    smaller = copy.deepcopy(valid)
+    smaller["run"]["contract"]["stats_per_iteration"][0]["coordinator_total_s"] = 0.0
+    assert any("coordinator_total_s is smaller than wall_s" in p
+               for p in measure.validate_result_payload(smaller))
+
+    multi = _payload_from_measurements([1.0, 2.0], 0)
+    multi["run"]["contract"]["stats_per_iteration"].pop()
+    assert any("stats_per_iteration length must match iterations" in p
+               for p in measure.validate_result_payload(multi))
+
+    fallback = copy.deepcopy(valid)
+    del fallback["run"]["contract"]["stats_per_iteration"]
+    fallback["run"]["contract"]["iterations"][0]["raw_wall_s"] = 99999.0
+    assert any("raw_wall_s exceeds interval wall_s + max(2s, 50%)" in p
+               for p in measure.validate_result_payload(fallback))
+
+
+def _retry_payload(failed_by_stage, *, session_n: int = 3,
+                   activate_n: int = 2, select_n: int = 2) -> dict:
+    payload = _payload_from_measurements([1.0], 0)
+    payload["fixture"]["count"] = 2
+    payload["condition_model"] = "cpu-b2-w1"
+    payload["requested_condition"] = {"batch": 2, "workers": 1}
+    payload["applied_condition"] = {"batch": 2, "workers": 1}
+    payload["applied_condition_model"] = "cpu-b2-w1"
+    payload["effective"]["batch"] = 2
+    payload["run"]["contract"]["condition"] = {
+        "provider": "cpu",
+        "requested_batch": 2, "requested_workers": 1,
+        "batch": 2, "workers": 1, "clamped": False,
+    }
+    iteration = payload["run"]["contract"]["iterations"][0]
+    iteration["effective_batch"] = 2
+    iteration["files"] = {
+        "img_0.png": {"tags": [], "scores": {}, "status": "written"},
+        "img_1.png": {"tags": [], "scores": {}, "status": "written"},
+    }
+    for m in (
+        payload["measurement"],
+        iteration["measurement"],
+        payload["representative"]["measurement"],
+    ):
+        m["stage_breakdown"]["counts"] = {
+            "decode_n": 2, "resize_n": 2, "normalize_n": 2,
+            "stack_n": 3, "session_run_n": session_n,
+            "activate_n": activate_n, "select_n": select_n,
+        }
+        m["failed_attempts"] = {
+            "infer_calls": 3, "infer_failed_calls": 1,
+            "inference_errors": 0, "failed_items": 0,
+            "by_stage": dict(failed_by_stage),
+        }
+        m["batch_distribution"] = {"ok": {"1": 2}, "failed": {"2": 1}}
+        m["batch_hist"] = m["batch_distribution"]
+    return payload
+
+
+def test_failed_attempts_by_stage_validation_and_bad_types_do_not_crash():
+    impossible = _retry_payload({"validate": 3}, activate_n=0, select_n=0)
+    assert any("by_stage total does not match infer_failed_calls" in p
+               for p in measure.validate_result_payload(impossible))
+
+    empty = _retry_payload({}, activate_n=3, select_n=3)
+    assert any("by_stage total does not match infer_failed_calls" in p
+               for p in measure.validate_result_payload(empty))
+
+    for bad_value in ("x", [], float("nan")):
+        bad = _retry_payload({"stack": bad_value})
+        problems = measure.validate_result_payload(bad)
+        assert isinstance(problems, list) and problems
+        assert any("by_stage" in p for p in problems)
+
+    unknown = _retry_payload({"bogus": 1})
+    assert any("is not a known failed stage" in p
+               for p in measure.validate_result_payload(unknown))
+
+    batch_mismatch = _retry_payload({"session_run": 1})
+    m = batch_mismatch["measurement"]
+    m["batch_distribution"] = {"ok": {"1": 2}, "failed": {"2": 2}}
+    m["batch_hist"] = m["batch_distribution"]
+    assert any("batch_distribution failed total does not match infer_failed_calls" in p
+               for p in measure.validate_result_payload(batch_mismatch))
+
+
+def test_batch_distribution_keys_buckets_weighted_and_batch_hist(tmp_path):
+    stats = _run_synthetic(tmp_path, preprocess_delay=0.02, inference_delay=0.02)
+    valid = _valid_result_payload(stats)
+    assert measure.validate_result_payload(valid) == []
+
+    def _set_dist(payload: dict, dist: dict) -> None:
+        payload["measurement"]["batch_distribution"] = dist
+        payload["measurement"]["batch_hist"] = copy.deepcopy(dist)
+
+    too_large = copy.deepcopy(valid)
+    _set_dist(too_large, {"ok": {"64": 1}, "failed": {}})
+    assert any("exceeds effective batch" in p
+               for p in measure.validate_result_payload(too_large))
+
+    for bad_key in ("0", "01", "abc", "-1"):
+        payload = copy.deepcopy(valid)
+        _set_dist(payload, {"ok": {bad_key: 1}, "failed": {}})
+        assert any("positive decimal integer string" in p
+                   for p in measure.validate_result_payload(payload))
+
+    extra_bucket = copy.deepcopy(valid)
+    _set_dist(extra_bucket, {"ok": {"1": 3}, "failed": {}, "extra": {}})
+    assert any("buckets must be exactly" in p
+               for p in measure.validate_result_payload(extra_bucket))
+
+    hist_diff = copy.deepcopy(valid)
+    hist_diff["measurement"]["batch_hist"] = {"ok": {"1": 2}, "failed": {}}
+    assert any("batch_distribution differs from batch_hist" in p
+               for p in measure.validate_result_payload(hist_diff))
+
+    # effective batch 4 で 4 枚バッチ 3 回は decode 3 枚を超える加重和になる。
+    weighted = _fixed_dim_payload(tmp_path / "weighted", 4, 4)
+    # fixed=4 を外して通常の applied=4 扱いにする。
+    weighted["fixed_batch_dim"] = None
+    weighted["run"]["contract"]["iterations"][0]["fixed_batch_dim"] = None
+    weighted["effective"]["batch"] = 4
+    weighted["run"]["contract"]["iterations"][0]["effective_batch"] = 4
+    dist = {"ok": {"4": 3}, "failed": {}}
+    for m in (
+        weighted["measurement"],
+        weighted["run"]["contract"]["iterations"][0]["measurement"],
+        weighted["representative"]["measurement"],
+    ):
+        m["batch_distribution"] = copy.deepcopy(dist)
+        m["batch_hist"] = copy.deepcopy(dist)
+    assert any("weighted sum exceeds decode_n" in p
+               for p in measure.validate_result_payload(weighted))
+
+
+def test_unmeasured_reason_support_and_other_ratio_tolerance(tmp_path):
+    stats = _run_synthetic(tmp_path, preprocess_delay=0.02, inference_delay=0.02)
+    valid = _valid_result_payload(stats)
+
+    missing_stats = copy.deepcopy(valid)
+    m = missing_stats["measurement"]
+    m["unmeasured"] = True
+    m["unmeasured_reason"] = "missing_stage_stats"
+    m["threshold_checks"] = measure.evaluate_stage_thresholds(m)
+    assert any("missing_stage_stats requires zero stage counts" in p
+               for p in measure.validate_result_payload(missing_stats))
+
+    raw_fallback = copy.deepcopy(valid)
+    m2 = raw_fallback["measurement"]
+    m2["unmeasured"] = True
+    m2["unmeasured_reason"] = "raw_scores_fallback_uninstrumented"
+    m2["threshold_checks"] = measure.evaluate_stage_thresholds(m2)
+    assert any("raw_scores_fallback_uninstrumented requires zero inference/postprocess stages" in p
+               for p in measure.validate_result_payload(raw_fallback))
+
+    now = [0.0]
+    clock = measure.CoordinatorClock(clock=lambda: now[0])
+    clock.start()
+    clock.push("other")
+    clock.mark_measure_start(now=0.0)
+    now[0] = 0.5009
+    clock.pop()
+    clock.push("wait")
+    now[0] = 10.0
+    clock.pop()
+    clock.mark_measure_end(now=10.0)
+    base = clock.as_stats()["measurement"]
+    assert base["other_ratio"] == 0.05009
+    completed = measure.complete_measurement(
+        base, stage_stats={}, workers=1, preprocess_worker_s=0.0)
+    completed["other_ratio"] = 0.05
+    completed["unmeasured"] = False
+    completed["unmeasured_reason"] = None
+    completed["threshold_checks"] = measure.evaluate_stage_thresholds(completed)
+    payload = _valid_result_payload({"measurement": completed})
+    problems = measure.validate_result_payload(payload)
+    assert any("other_ratio does not match" in p for p in problems)
+    assert any("recomputed other_ratio" in p and "requires unmeasured=true" in p
+               for p in problems)
+
+
+def test_iteration_effective_batch_and_no_submission_other_ratio_preconditions(tmp_path):
+    stats = _run_synthetic(tmp_path, preprocess_delay=0.02, inference_delay=0.02)
+    valid = _valid_result_payload(stats)
+
+    bad_iter_batch = copy.deepcopy(valid)
+    bad_iter_batch["run"]["contract"]["iterations"][0]["effective_batch"] = 999
+    problems = measure.validate_result_payload(bad_iter_batch)
+    assert any("iterations[0].effective_batch exceeds min(applied_condition.batch, 64)" in p
+               for p in problems)
+    assert any("effective.batch does not match representative iteration" in p
+               for p in problems)
+
+    fake_no_submission = copy.deepcopy(valid)
+    m = fake_no_submission["measurement"]
+    m["unmeasured"] = True
+    m["unmeasured_reason"] = "no_submission"
+    m["threshold_checks"] = measure.evaluate_stage_thresholds(m)
+    problems = measure.validate_result_payload(fake_no_submission)
+    assert any("no_submission requires interval_closed=false" in p for p in problems)
+    assert any("no_submission requires wall_s=0" in p for p in problems)
+
+    fake_other = copy.deepcopy(valid)
+    m2 = fake_other["measurement"]
+    m2["unmeasured"] = True
+    m2["unmeasured_reason"] = "other_ratio"
+    m2["threshold_checks"] = measure.evaluate_stage_thresholds(m2)
+    assert any("reason other_ratio requires other_ratio > 5%" in p
+               for p in measure.validate_result_payload(fake_other))
+
+
+def _make_bare_tagger_with_session(session, *, fixed_dim=None):
+    tagger = object.__new__(OnnxTagger)
+    tagger.__dict__["tags"] = [
+        TagMeta(name=f"t{i}", category=TagCategory.GENERAL) for i in range(2)]
+    tagger._build_tag_arrays()
+    tagger.__dict__["session"] = session
+    tagger.__dict__["input_name"] = "input"
+    tagger.__dict__["output_name"] = "output"
+    tagger.__dict__["inference_config"] = InferenceConfig(
+        input_size=16, output_activation="none")
+    tagger.__dict__["input_batch_dim"] = fixed_dim
+    tagger.__dict__["effective_provider"] = "CPUExecutionProvider"
+    tagger.__dict__["session_providers"] = ["CPUExecutionProvider"]
+    tagger.__dict__["unsupported_reason"] = None
+    tagger.__dict__["tag_meta_lookup"] = {}
+    return tagger
+
+
+def test_actual_pipeline_split_retry_and_fixed_dimension_payloads(tmp_path, monkeypatch):
+    class _RetrySession:
+        def __init__(self):
+            self.calls = 0
+
+        def get_providers(self):
+            return ["CPUExecutionProvider"]
+
+        def run(self, output_names, input_feed):
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("first batch failed")
+            rows = int(input_feed["input"].shape[0])
+            return [np.full((rows, 2), 0.5, dtype=np.float64)]
+
+    images = _write_pngs(tmp_path / "retry_imgs", 2)
+    tagger = _make_bare_tagger_with_session(_RetrySession())
+    monkeypatch.setattr(
+        bench.tagger_engine, "build_tagger",
+        lambda *a, **k: SimpleNamespace(kind="ok", tagger=tagger,
+                                        model_path=Path("model.onnx")))
+    condition = bench.Condition(provider="cpu", batch=2, workers=1,
+                                warmup=0, iterations=1)
+    run = bench.run_condition(condition, model_id="m", models_root=tmp_path,
+                              images=images)
+    assert run["ok"] is True
+    payload = bench.build_payload(
+        condition, run, images=images, models_root=tmp_path, model_id="m",
+        env_summary=measure.env_summary(run["environment"]),
+        order=[condition.key], grouping={condition.key: condition.key},
+        images_root=tmp_path / "retry_imgs")
+    assert measure.validate_result_payload(payload) == []
+    m = payload["measurement"]
+    assert m["stage_breakdown"]["counts"]["stack_n"] == 3
+    assert m["stage_breakdown"]["counts"]["session_run_n"] == 3
+    assert m["stage_breakdown"]["counts"]["activate_n"] == 2
+    assert m["stage_breakdown"]["counts"]["select_n"] == 2
+    assert m["failed_attempts"]["by_stage"] == {"session_run": 1}
+    assert m["batch_distribution"] == {"ok": {"1": 2}, "failed": {"2": 1}}
+
+    class _FixedSession:
+        def get_providers(self):
+            return ["CPUExecutionProvider"]
+
+        def run(self, output_names, input_feed):
+            rows = int(input_feed["input"].shape[0])
+            return [np.full((rows, 2), 0.5, dtype=np.float64)]
+
+    fixed_images = _write_pngs(tmp_path / "fixed_imgs", 2)
+    fixed_tagger = _make_bare_tagger_with_session(_FixedSession(), fixed_dim=16)
+    monkeypatch.setattr(
+        bench.tagger_engine, "build_tagger",
+        lambda *a, **k: SimpleNamespace(kind="ok", tagger=fixed_tagger,
+                                        model_path=Path("model.onnx")))
+    fixed_condition = bench.Condition(provider="cpu", batch=8, workers=1,
+                                      warmup=0, iterations=1)
+    fixed_run = bench.run_condition(
+        fixed_condition, model_id="m", models_root=tmp_path, images=fixed_images)
+    fixed_payload = bench.build_payload(
+        fixed_condition, fixed_run, images=fixed_images, models_root=tmp_path,
+        model_id="m", env_summary=measure.env_summary(fixed_run["environment"]),
+        order=[fixed_condition.key], grouping={fixed_condition.key: fixed_condition.key},
+        images_root=tmp_path / "fixed_imgs")
+    assert fixed_payload["fixed_batch_dim"] == 16
+    assert fixed_payload["effective"]["batch"] == 16
+    assert measure.validate_result_payload(fixed_payload) == []
+
+
+def test_serial_exception_finally_records_partial_failed_items(tmp_path):
+    class _SerialTagger:
+        unsupported_reason = None
+
+        def infer_batch(self, images, thresholds=None, max_tags=None):
+            return [tagger_engine.TagResult(tags=[]) for _ in images]
+
+    bad = tmp_path / "bad.png"
+    bad.write_bytes(b"not an image")
+    good = _write_pngs(tmp_path / "good", 1)[0]
+    paths = [bad, good]
+
+    def boom(done, total):
+        raise RuntimeError("progress boom")
+
+    stats: dict = {"failed_items": 5}
+    try:
+        run_tagging(
+            _SerialTagger(), paths, thresholds={}, max_tags={}, hooks=_hooks(),
+            progress_cb=boom, stats=stats)
+    except RuntimeError as error:
+        assert "progress boom" in str(error)
+    else:  # pragma: no cover
+        raise AssertionError("expected RuntimeError")
+    assert stats["failed_items"] == 1
+
+    collect_stats: dict = {"failed_items": 5}
+    try:
+        tagger_engine.collect_tag_results(
+            _SerialTagger(), paths, thresholds={}, max_tags={},
+            progress_cb=boom, stats=collect_stats)
+    except RuntimeError as error:
+        assert "progress boom" in str(error)
+    else:  # pragma: no cover
+        raise AssertionError("expected RuntimeError")
+    assert collect_stats["failed_items"] == 1
+
+
+def test_stats_reuse_clears_halved_onnx_threads_and_core_public_keys(tmp_path):
+    def stale() -> dict:
+        return {
+            "halved": True,
+            "onnx_threads_setting": 2,
+            "onnx_threads_session": 1,
+            "decode_n": 99,
+            "infer_calls": 99,
+            "stack_n": 99,
+            "batch_hist": {"ok": {"64": 99}, "failed": {}},
+            "shape_hist": {"real": {"64x3x8x8": 99}, "padded": {}},
+            "infer_failed_by_stage": {"session_run": 9},
+        }
+
+    paths = _paths(tmp_path / "run", 2)
+    stats = stale()
+    run_tagging(
+        _SyntheticTagger(preprocess_delay=0.01, inference_delay=0.01),
+        paths, thresholds={}, max_tags={}, batch_setting=1, workers_setting=1,
+        hooks=_hooks(), stats=stats)
+    assert "halved" not in stats
+    assert "onnx_threads_setting" not in stats
+    assert "onnx_threads_session" not in stats
+    assert "shape_hist" not in stats
+    assert stats["decode_n"] == 2
+    assert stats["infer_calls"] == 2
+    assert stats["stack_n"] == 2
+    assert stats["batch_hist"] == {"ok": {"1": 2}, "failed": {}}
+
+    collect_stats = stale()
+    collected = tagger_engine.collect_tag_results(
+        _SyntheticTagger(preprocess_delay=0.01, inference_delay=0.01),
+        paths, thresholds={}, max_tags={}, batch_setting=1, workers_setting=1,
+        stats=collect_stats)
+    assert collected.written == 2
+    assert "halved" not in collect_stats
+    assert "onnx_threads_setting" not in collect_stats
+    assert "onnx_threads_session" not in collect_stats
+    assert "shape_hist" not in collect_stats
+    assert collect_stats["decode_n"] == 2
+    assert collect_stats["infer_calls"] == 2
+    assert collect_stats["batch_hist"] == {"ok": {"1": 2}, "failed": {}}
