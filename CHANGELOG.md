@@ -8,6 +8,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Stage measurement round-five fixes: streaming stop/errorize sweeps close the
+  interval as unmeasured with explicit reasons while normal completion stays
+  judged; consumer time between streaming yields is documented as included in
+  `other` symmetrically (including the last item); `coordinator_<state>_s` and
+  `coordinator_unmeasured_reason` are always written per run so reused stats
+  dicts cannot retain stale state; `CoordinatorClock` itself reports
+  `no_submission` consistently; `other_ratio_check_applies` is derived from
+  `wall_s`; whole-run and interval overflow flags are separated and
+  `full_accounting` has no misleading threshold block; the uninstrumented
+  `raw_scores` fallback is unmeasured with a documented reason; ratios use
+  rounded wall/state values; schema validation checks canonical representative
+  selection, top/representative/iteration consistency, stage/residual/ratio
+  accounting, contract fingerprints and requested/applied condition records;
+  the 50 ms exemption is documented as applying only to `other_ratio`; and
+  resume schema validation runs before the benchmark starts.
+- 段別計測の第5回レビュー修正: ストリーミングの停止・errorize 掃引は理由付きで
+  未計測にし、正常完了は判定を維持。yield 間の消費者時間は最終件も含めて `other`
+  に含める定義として文書化。`coordinator_<state>_s` と
+  `coordinator_unmeasured_reason` を毎回明示的に上書きして再利用時の前回値を
+  排除し、`CoordinatorClock` 単体でも `no_submission` を一致させる。
+  `other_ratio_check_applies` は `wall_s` から導出し、全体と区間の overflow を
+  分離して `full_accounting` から紛らわしい閾値ブロックを除去。未計装の
+  `raw_scores` フォールバックは文書化した理由で未計測化。比率は丸め後の
+  wall/state 値から計算し、スキーマ検証は代表値の正準一致・選択再計算・
+  トップ／代表／反復の整合・段／残差／比率の照合・contract 指紋必須・
+  要求／適用条件の検証を追加。50ms 免除は `other_ratio` のみと文書化し、
+  resume のスキーマ検証をベンチ実行前に移動。
 - Stage measurement review fixes: streaming runs close the interval on the
   last delivered item; interval unmeasured decisions no longer inherit
   whole-run `other`/residual reasons (whole-run accounting is published under

@@ -1490,7 +1490,9 @@ Fixed definitions:
   are subsets of the wait time, measured over the wait window itself (never
   before it, never including inference or writes), and they are never added to
   the total. The **measurement interval** is from the first item submission to
-  the last result being fixed (streaming closes on its last delivered item);
+  the last result being fixed (streaming closes after the last delivered item is
+  consumed by the caller; consumer processing time between yields is included in
+  the interval as `other`, symmetrically for the last item as well);
   its wall clock (`measurement.wall_s`) is the denominator. Session creation,
   warm-up and startup are recorded separately (`session_create_s`,
   `warmup_s`, `startup_s`) and stay outside the interval. Delivery,
@@ -1498,21 +1500,34 @@ Fixed definitions:
   state; the exclusive `inference` state is aligned with the core's
   stack + session.run time (activation + selection are reclassified into
   `postprocess`; other call overhead is moved to `other`). If a reclassification
-  would move more time than the source state actually has, the measurement is
-  marked unmeasured (`reclassify_overflow`) instead of silently truncating.
+  would move more time than the source state actually has, that scope is marked
+  unmeasured (`reclassify_overflow`) instead of silently truncating; the
+  whole-run and interval scopes track overflow separately, so a large
+  whole-run history cannot contaminate a clean interval (or vice versa).
   The whole-run accounting is always published separately in
   `full_accounting` (also aliased as `coordinator_full`) with its own
-  `unmeasured` flag; `measurement.unmeasured` depends only on the interval
-  accounting. If `other` exceeds 5 % of the interval or the interval states do
-  not close to the interval wall (within `max(1 % of wall, 100 µs)` rounding
-  allowance), the measurement is marked unmeasured with a reason and the stage
-  thresholds are not judged (`threshold_checks.judged = false`). The ratio
-  tests (`other` / residual) apply when the interval wall is at least 50 ms;
-  exactly 50 ms is judged and shorter practice runs are exempt. A run that
-  never submits an item has no interval and is unmeasured with
-  `no_submission`. Even when a run is unmeasured, observed fields such as
-  `head_blocked_s`, `budget_wait_s`, `coordinator_postprocess_s` and
-  `queue_depth_max` are retained.
+  `unmeasured` flag and no stage-threshold block (thresholds apply to the
+  measurement interval only); `measurement.unmeasured` depends only on the
+  interval accounting. `coordinator_<state>_s` and
+  `coordinator_unmeasured_reason` are always written from the current run
+  (including unmeasured runs and `no_submission`), so reused stats dicts never
+  retain stale values from a previous run. A run with no submitted item has no
+  interval and both `measurement` and the coordinator flag report
+  `no_submission`. Streaming stop and errorize sweeps close the interval as
+  unmeasured with `stream_stopped` / `stream_errorized` respectively (normal
+  completion remains judged). If `other` exceeds 5 % of the interval or the
+  interval states do not close to the interval wall (within
+  `max(1 % of wall, 100 µs)` rounding allowance), the measurement is marked
+  unmeasured with a reason and the stage thresholds are not judged
+  (`threshold_checks.judged = false`). The 50 ms minimum applies **only** to
+  the `other` ratio check (exactly 50 ms is judged, shorter runs are exempt);
+  the residual closure check always applies regardless of wall length. The
+  uninstrumented `raw_scores` fallback path (a tagger with
+  `infer_prepared_scores` + `_postprocess_scores` but no
+  `infer_prepared_with_scores`) is recorded as unmeasured with reason
+  `raw_scores_fallback_uninstrumented`. Even when a run is unmeasured, observed
+  fields such as `head_blocked_s`, `budget_wait_s`, `coordinator_postprocess_s`
+  and `queue_depth_max` are retained.
 - **Stage judgement (double numerator)**: each interval measurement records
   both `exclusive_ratio` (each exclusive state's seconds / interval wall) and
   `second_indicator` = `(preprocess_total_s / workers) / interval wall`, where
@@ -1533,12 +1548,19 @@ Fixed definitions:
   as `representative_definition`: 1 iteration uses that run; 2 use the larger
   wall; 3 or more use the iteration closest to the median wall value (for an
   even iteration count the median is the average of the two middle wall values,
-  and ties choose the earliest index). Result payloads are schema validated on
-  CLI `run` output, the `run --resume` target and the `compare --current`
-  input: missing/invalid keys, non-finite numbers, inconsistent ratios,
-  thresholds or fingerprints, or an interval state sum differing from `wall_s`
-  by more than `max(1 %, 100 µs)` exit non-zero (direct Python `compare()` /
-  `resume_check()` keep their primitive contract checks). Sweep conditions are
+  and ties choose the earliest index). Ratio values are computed from the same
+  6-decimal rounded state and wall values used by the schema, so a ~0.2 ms
+  interval cannot fail validation from independent rounding. Result payloads
+  are schema validated before execution on `run --resume` targets, on CLI
+  `run` output, and on the `compare --current` input: missing/invalid keys
+  (including requested/applied conditions, `condition_clamped` and
+  `applied_condition_model`), non-finite numbers, inconsistent ratios or
+  stage/residual accounting, canonical representative definition/index,
+  top/representative measurement mismatch, iteration wall vs measurement wall,
+  threshold mismatches, missing contract fingerprints, or an interval state
+  sum differing from `wall_s` by more than `max(1 %, 100 µs)` exit non-zero
+  (direct Python `compare()` / `resume_check()` keep their primitive contract
+  checks). Sweep conditions are
   clamped to the fixture: `batch <= image count` and
   `workers <= floor(image count / batch)`; requested and applied batch/workers
   are both recorded (`condition_clamped`), and `plan` deduplicates collapsed

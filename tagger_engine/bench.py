@@ -428,8 +428,15 @@ def run_condition(condition: Condition, *, model_id: str, models_root: Path,
         wall_s = time.perf_counter() - started
         per_file = _serialize_results(collected, images, root=images_root)
         stats_per_iteration.append(json.loads(json.dumps(stats)))
+        iteration_wall_s = round(wall_s, 6)
+        measurement_block = stats.get("measurement") if isinstance(stats, dict) else None
+        if isinstance(measurement_block, dict) and isinstance(
+                measurement_block.get("wall_s"), (int, float)) and not isinstance(
+                measurement_block.get("wall_s"), bool):
+            iteration_wall_s = round(float(measurement_block["wall_s"]), 6)
         iteration = {
-            "wall_s": round(wall_s, 6),
+            "wall_s": iteration_wall_s,
+            "raw_wall_s": round(wall_s, 6),
             "written": collected.written,
             "errors": collected.errors,
             "effective_batch": collected.effective_batch,
@@ -890,6 +897,20 @@ def main(argv: list[str] | None = None) -> int:
               "as unmeasured)", file=sys.stderr)
         return 2
     images_root = Path(args.images) if Path(args.images).is_dir() else None
+    resume_payload: dict[str, Any] | None = None
+    if args.resume:
+        try:
+            resume_payload = load_payload(Path(args.resume))
+        except (OSError, ValueError) as exc:
+            print(f"could not load resume payload: {exc}", file=sys.stderr)
+            return 4
+        resume_problems = measure.validate_result_payload(resume_payload)
+        if resume_problems:
+            print("resume payload schema validation failed: " + "; ".join(resume_problems),
+                  file=sys.stderr)
+            print(json.dumps({"ok": False, "schema_errors": resume_problems},
+                             ensure_ascii=False, indent=2))
+            return 4
     run = run_condition(
         condition, model_id=args.model_id, models_root=models_root, images=images,
         images_root=images_root,
@@ -915,15 +936,8 @@ def main(argv: list[str] | None = None) -> int:
                          ensure_ascii=False, indent=2))
         return 4
     if args.resume:
-        stored = load_payload(Path(args.resume))
-        stored_problems = measure.validate_result_payload(stored)
-        if stored_problems:
-            print("resume payload schema validation failed: " + "; ".join(stored_problems),
-                  file=sys.stderr)
-            print(json.dumps({"ok": False, "schema_errors": stored_problems},
-                             ensure_ascii=False, indent=2))
-            return 4
-        ok, reasons = resume_check(stored, payload)
+        assert resume_payload is not None
+        ok, reasons = resume_check(resume_payload, payload)
         if not ok:
             print("refusing to resume: " + "; ".join(reasons), file=sys.stderr)
             return 3
