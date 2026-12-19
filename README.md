@@ -1546,10 +1546,17 @@ Fixed definitions:
   path, streaming including unstarted close and input-type errors, and the
   pipeline teardown): `preprocess_wall_s`,
   `effective_batch`, `effective_workers`, `final_cap`, `failed_items`,
-  `measurement`, coordinator/measurement keys, `stream` / `stream_*` keys and
-  `pixel_budget*` keys. Serial fallbacks write their current values
-  (`effective_batch=1`, `effective_workers=1`, `final_cap=1`, current
-  `failed_items`), and entry errors retain reset defaults (0 / absent).
+  `fixed_batch_dim`, `measurement`, `halved`, `onnx_threads_setting` /
+  `onnx_threads_session`, coordinator/measurement keys, `stream` / `stream_*`
+  keys, `pixel_budget*` keys, and all stage/detail accumulators (`decode_*`,
+  `resize_*`, `normalize_*`, `stack_*`, `session_run_*`, `activate_*`,
+  `select_*`, `load_s`, `preprocess_*_s`, `inference_s`, `postprocess_s`,
+  `write_s`, `eligibility_s`, `infer_calls`, `infer_failed_calls`,
+  `inference_errors`, `batch_hist`, `shape_hist`, `infer_failed_by_stage`).
+  Serial fallbacks write their current values (`effective_batch=1`,
+  `effective_workers=1`, `final_cap=1`, current `failed_items` also via
+  `finally` when a callback/exception interrupts the loop), and entry errors
+  retain reset defaults (0 / absent).
   Non-string stats keys are preserved safely. `preprocess_wall_s` is the span
   from first submission to last collection, or to teardown when a submitted run
   never collected, and is 0 only when no item was submitted.
@@ -1577,8 +1584,17 @@ Fixed definitions:
   minus stack failures, `activate_n` equals attempted calls before activate
   (subtracting stack/session_run/validate failures), and `select_n` equals
   `activate_n` minus activate failures. Inference/postprocess stage counts are
-  attempt-based, so split-retry runs may
-  legitimately exceed the fixture image count. The fixture object and its
+  attempt-based, so split-retry runs may legitimately exceed the fixture image
+  count. `failed_attempts.by_stage` keys are limited to
+  `stack`/`session_run`/`validate`/`activate`/`select`, values must be
+  non-negative integers, and `sum(by_stage) == infer_failed_calls ==
+  batch_distribution failed total` (bad types are reported without raising).
+  `batch_distribution` keys must be canonical positive decimal integer strings
+  (no `0`, leading zero, sign or text) not exceeding effective batch, buckets
+  must be exactly `ok`/`failed`, `batch_distribution` must equal `batch_hist`,
+  and the weighted batch-size sum must be >= batch calls and, without
+  failures, <= `decode_n` (with failures bounded by
+  `decode_n + infer_failed_calls * effective_batch`). The fixture object and its
   `count` are mandatory; every iteration's `files` count must equal
   `fixture.count` and both form the preprocess-counts upper bound (so deleting
   or inflating `fixture.count` cannot bypass the bound). Older schema payloads
@@ -1606,8 +1622,12 @@ Fixed definitions:
   `other_ratio_check_applies` as a non-null boolean, and accepted unmeasured
   reasons only with their preconditions: `interval_incomplete` requires an
   open interval, `no_submission` requires an open zero-wall interval,
-  `other_ratio` requires the other rule to apply with ratio > 5 %, and
-  `residual` requires an interval sum mismatch beyond tolerance), non-finite
+  `other_ratio` requires the other rule to apply with ratio > 5 % (checked on
+  both stored and rounded recomputed ratio, consistency tolerance 2e-6),
+  `residual` requires an interval sum mismatch beyond tolerance,
+  `missing_stage_stats` requires zero stage counts, and
+  `raw_scores_fallback_uninstrumented` requires zero inference/postprocess
+  stage counts and times), non-finite
   numbers, inconsistent ratios or stage/residual accounting, canonical
   representative definition/index, top/representative measurement mismatch,
   iteration wall vs measurement wall, threshold mismatches, missing contract
@@ -1620,11 +1640,17 @@ Fixed definitions:
   recorded in the corresponding iteration (`iteration.effective_workers`, and
   top `effective.workers` for the representative); effective workers must satisfy
   `1 <= effective <= min(applied_condition.workers, 16)` (unsupported models
-  use 1). Effective batch must satisfy
+  use 1). `fixed_batch_dim` is recorded at top level and per iteration (null
+  for dynamic models): when set, effective batch must equal that fixed
+  dimension (fixed dimension overrides applied/64 limits; all iterations share
+  it); otherwise effective batch must satisfy
   `1 <= effective.batch <= min(applied_condition.batch, 64)` and match the
-  representative iteration's `effective_batch`; `effective.provider` must
-  agree with `run.effective_provider` and `environment.effective_provider`,
-  and `effective.cell` must match the provider class and `run.contract.cell`.
+  representative iteration's `effective_batch`. `effective.provider` must
+  match the mandatory `run.effective_provider` and
+  `environment.effective_provider`; the `effective.cell` key and
+  `run.contract.cell` are mandatory and must match; known providers require a
+  non-null cell matching the provider class, while unknown provider or null
+  cell requires the measurement to be unmeasured.
   `condition_model` and `applied_condition_model` must agree with the
   requested/applied batch/workers and the contract provider. A run marked
   unmeasured must have a non-empty reason from the generated reason set, and
@@ -1640,9 +1666,12 @@ Fixed definitions:
   rounding), at least the full-run `coordinator_total_s` from
   `stats_per_iteration` when available, and at most that full-run wall +
   `max(2 s, 50 %)` (falling back to interval wall + `max(2 s, 50 %)` when full
-  stats are absent). Using the full-run wall as the upper-bound anchor allows
-  legitimate slow teardown/GC/shutdown while still rejecting arbitrary
-  values. Sweep conditions are
+  stats are absent). `stats_per_iteration` length must match iterations; when
+  `coordinator_total_s` is present it must be >= interval wall and match the
+  sum of the `coordinator_<state>_s` keys in that stats entry (within unified
+  tolerance), so the anchor itself cannot be inflated. Using the full-run wall
+  as the upper-bound anchor allows legitimate slow teardown/GC/shutdown while
+  still rejecting arbitrary values. Sweep conditions are
   clamped to the fixture: `batch <= image count` and
   `workers <= floor(image count / batch)`; requested and applied batch/workers
   are both recorded (`condition_clamped`), and `plan` deduplicates collapsed

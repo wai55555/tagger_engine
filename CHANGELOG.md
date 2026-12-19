@@ -8,6 +8,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Stage measurement round-ten fixes: `fixed_batch_dim` is recorded per
+  payload/iteration and fixed-batch models validate effective batch against
+  that fixed dimension instead of applied/64 limits (including >64 and
+  unsupported fixed-dimension cases); provider/cell anchors and
+  `effective.cell` key are mandatory with known-provider non-null class
+  matching and unknown/null requiring unmeasured;
+  `stats_per_iteration.coordinator_total_s` is validated against interval wall
+  and coordinator state sum with matching list length;
+  `failed_attempts.by_stage` stage keys/types are safely validated with
+  sum == failed calls == batch failed total; batch-distribution keys/buckets/
+  batch_hist equality/weighted-sum bounds are enforced; unmeasured reason
+  exemptions require support conditions and other-ratio consistency uses a
+  2e-6 rounding bound with recomputed threshold checking; reused stats clear
+  all public per-run keys (halved, onnx_threads_*, stage/detail accumulators)
+  and serial finally writes partial `failed_items`; mutation tests cover stack
+  failure retries, actual split-retry/fixed-dimension payloads and branch
+  preconditions.
+- 段別計測の第10回レビュー修正: `fixed_batch_dim` を payload／反復に記録し、
+  固定バッチモデルは applied／64 上限ではなく固定次元と effective.batch を
+  照合（128 や非対応固定次元も受理）。provider／cell アンカーと
+  `effective.cell` キーを必須化し、既知 provider は非 null・クラス一致、未知
+  provider／null は未計測を要求。`stats_per_iteration.coordinator_total_s` を
+  区間 wall・coordinator 状態合計・配列長で検証。`failed_attempts.by_stage`
+  の段キー・型を安全に検証し、合計＝失敗回数＝失敗バッチ合計を照合。
+  batch_distribution のキー・bucket・batch_hist 一致・加重和境界を検証。
+  未計測理由の免除に裏付け条件を付け、other_ratio の再計算許容を 2e-6 に
+  絞って再計算側でも境界判定。stats 再利用で halved・onnx_threads・段累計を
+  含む公開 per-run キーを全リセットし、直列 finally で部分 failed_items を
+  確定。stack 失敗再試行・実生成の分割再試行／固定次元・理由前提の変異テストを
+  追加。
 - Stage measurement round-eight supplementary follow-up: top `effective.batch`
   and `effective.workers` are taken from the representative iteration (not the
   last iteration), so runs whose effective values change between iterations

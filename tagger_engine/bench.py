@@ -434,9 +434,17 @@ def run_condition(condition: Condition, *, model_id: str, models_root: Path,
                 measurement_block.get("wall_s"), (int, float)) and not isinstance(
                 measurement_block.get("wall_s"), bool):
             iteration_wall_s = round(float(measurement_block["wall_s"]), 6)
+        iteration_fixed_dim = (stats.get("fixed_batch_dim")
+                               if isinstance(stats, dict) else None)
+        if iteration_fixed_dim is not None and (
+                isinstance(iteration_fixed_dim, bool)
+                or not isinstance(iteration_fixed_dim, int)
+                or iteration_fixed_dim <= 0):
+            iteration_fixed_dim = None
         iteration = {
             "wall_s": iteration_wall_s,
             "raw_wall_s": round(wall_s, 6),
+            "fixed_batch_dim": iteration_fixed_dim,
             "written": collected.written,
             "errors": collected.errors,
             "effective_batch": collected.effective_batch,
@@ -596,6 +604,7 @@ def run_condition(condition: Condition, *, model_id: str, models_root: Path,
         "effective_provider": effective,
         "effective_batch": representative_iteration.get("effective_batch"),
         "effective_workers": representative_iteration.get("effective_workers"),
+        "fixed_batch_dim": representative_iteration.get("fixed_batch_dim"),
         "requested_batch": condition.batch,
         "requested_workers": condition.workers,
         "applied_batch": applied_condition.batch,
@@ -648,6 +657,7 @@ def build_payload(condition: Condition, run: dict[str, Any], *, images: list,
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "model_id": model_id,
         "condition_model": condition.key,
+        "fixed_batch_dim": run.get("fixed_batch_dim"),
         "condition_fingerprint": condition_fp or str(
             (run.get("contract") or {}).get("condition_fingerprint") or ""),
         "requested_condition": requested_condition_block,
