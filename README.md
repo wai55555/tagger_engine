@@ -1568,16 +1568,21 @@ Fixed definitions:
   timers remain in `stats` / `stats_per_iteration`, not inside
   `stage_breakdown` (the per-stage `_n` counts are stored in
   `stage_breakdown.counts`; schema v4 requires the exact counts key set,
-  validates decode/resize/normalize count equality and each count <= the
-  fixture bound, and checks count identities: `stack_n` equals the total
-  `batch_distribution` (ok + failed) calls, `session_run_n == stack_n`,
-  `activate_n == select_n` and (with zero failed calls) equals the ok batch
-  count, and `stack_n <= decode_n`. The fixture object and its `count` are
-  mandatory; every iteration's `files` count must equal `fixture.count` and
-  acts together with it as the counts upper bound (so deleting or inflating
-  `fixture.count` cannot bypass the bound). Older schema payloads without
-  counts are rejected; regenerate them or backfill counts from
-  `stats_per_iteration` before resuming/comparing).
+  validates decode/resize/normalize count equality and bounds only those
+  image-unit stages by fixture count, and checks count identities:
+  `stack_n` equals `failed_attempts.infer_calls` and the total
+  `batch_distribution` (ok + failed) calls, `session_run_n` equals `stack_n`
+  minus stack failures, `activate_n` equals attempted calls before activate
+  (subtracting stack/session_run/validate failures), and `select_n` equals
+  `activate_n` minus activate failures. Inference/postprocess stage counts are
+  attempt-based, so split-retry runs may
+  legitimately exceed the fixture image count. The fixture object and its
+  `count` are mandatory; every iteration's `files` count must equal
+  `fixture.count` and both form the preprocess-counts upper bound (so deleting
+  or inflating `fixture.count` cannot bypass the bound). Older schema payloads
+  (including schema v3 without counts) are rejected and must be **regenerated**;
+  offline backfilling of counts is not supported or documented as a migration
+  path.
   Threshold checks compare inference >= 70 %, preprocess +
   postprocess <= 15 % (second indicator + postprocess exclusive ratio), and
   preprocess alone <= 25 % / <= 20 % (S1 after) against the second indicator.

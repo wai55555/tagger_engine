@@ -2419,7 +2419,7 @@ def _validate_measurement(measurement: Any, *, prefix: str,
                         problems.append(
                             f"{prefix}.stage_breakdown.counts decode/resize/normalize must match")
                     if fixture_count is not None:
-                        for count_key in required_count_keys:
+                        for count_key in ("decode_n", "resize_n", "normalize_n"):
                             if counts[count_key] > fixture_count:
                                 problems.append(
                                     f"{prefix}.stage_breakdown.counts.{count_key} "
@@ -2428,25 +2428,52 @@ def _validate_measurement(measurement: Any, *, prefix: str,
                     session_n = counts["session_run_n"]
                     activate_n = counts["activate_n"]
                     select_n = counts["select_n"]
-                    if stack_n > decode_n:
-                        problems.append(
-                            f"{prefix}.stage_breakdown.counts.stack_n exceeds decode_n")
-                    if session_n != stack_n:
-                        problems.append(
-                            f"{prefix}.stage_breakdown.counts.session_run_n != stack_n")
-                    if select_n > activate_n or activate_n > stack_n:
-                        problems.append(
-                            f"{prefix}.stage_breakdown.counts select/activate exceed batch calls")
+                    skip_attempt_relation = (
+                        unmeasured is True and reason == "missing_stage_stats")
+                    if not skip_attempt_relation:
+                        failed_raw = measurement.get("failed_attempts")
+                        attempts: int | None = None
+                        failed_by_stage: dict[str, Any] = {}
+                        if isinstance(failed_raw, dict):
+                            raw_attempts = failed_raw.get("infer_calls")
+                            if (isinstance(raw_attempts, int)
+                                    and not isinstance(raw_attempts, bool)
+                                    and raw_attempts >= 0):
+                                attempts = raw_attempts
+                            raw_by_stage = failed_raw.get("by_stage")
+                            if isinstance(raw_by_stage, dict):
+                                failed_by_stage = raw_by_stage
+                        if attempts is not None and stack_n != attempts:
+                            problems.append(
+                                f"{prefix}.stage_breakdown.counts.stack_n "
+                                "does not match failed_attempts.infer_calls")
+                        if session_n != stack_n - int(failed_by_stage.get("stack", 0) or 0):
+                            problems.append(
+                                f"{prefix}.stage_breakdown.counts.session_run_n "
+                                "does not match stack_n minus stack failures")
+                        pre_activate_fail = sum(
+                            int(failed_by_stage.get(key, 0) or 0)
+                            for key in ("stack", "session_run", "validate"))
+                        if activate_n != stack_n - pre_activate_fail:
+                            problems.append(
+                                f"{prefix}.stage_breakdown.counts.activate_n "
+                                "does not match attempts before activate")
+                        if select_n != activate_n - int(
+                                failed_by_stage.get("activate", 0) or 0):
+                            problems.append(
+                                f"{prefix}.stage_breakdown.counts.select_n "
+                                "does not match activate_n minus activate failures")
                     batch_raw = measurement.get("batch_distribution")
                     if isinstance(batch_raw, dict):
                         ok_raw = batch_raw.get("ok")
-                        failed_raw = batch_raw.get("failed")
-                        if (isinstance(ok_raw, dict) and isinstance(failed_raw, dict)
+                        failed_raw_hist = batch_raw.get("failed")
+                        if (isinstance(ok_raw, dict) and isinstance(failed_raw_hist, dict)
                                 and all(
                                     isinstance(v, int) and not isinstance(v, bool) and v >= 0
-                                    for bucket in (ok_raw, failed_raw) for v in bucket.values())):
+                                    for bucket in (ok_raw, failed_raw_hist)
+                                    for v in bucket.values())):
                             batch_ok = sum(ok_raw.values())
-                            batch_failed = sum(failed_raw.values())
+                            batch_failed = sum(failed_raw_hist.values())
                             batch_total = batch_ok + batch_failed
                             if stack_n != batch_total:
                                 problems.append(
