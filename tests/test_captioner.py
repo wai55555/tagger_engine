@@ -156,23 +156,27 @@ def _captioner_onnx_graphs(layers: int, never_eos: bool,
         [_tensor_proto("feat_const", [1, 1, _HIDDEN], 1, feat.tobytes())],
         [_value_info("pixel_values", 1,
                      [_dim(1), _dim(3), _dim(_IMAGE_SIZE), _dim(_IMAGE_SIZE)])],
-        [_value_info("image_features", 1, [_dim(1), _dim(1), _dim(_HIDDEN)])],
+        [_value_info("image_features", 1,
+                     [_dim(1), _sym("image_seq"), _dim(_HIDDEN)])],
     )
     embed = _onnx_model(
-        [_node("Identity", ["emb_const"], ["text_embeds"], "id_emb")],
+        [_node("Identity", ["emb_const"], ["inputs_embeds"], "id_emb")],
         [_tensor_proto("emb_const", [1, 1, _HIDDEN], 1, emb.tobytes())],
-        [_value_info("input_ids", 7, [_dim(1), _dim(1)])],
-        [_value_info("text_embeds", 1, [_dim(1), _dim(1), _dim(_HIDDEN)])],
+        [_value_info("input_ids", 7, [_dim(1), _sym("prompt_seq")])],
+        [_value_info("inputs_embeds", 1,
+                     [_dim(1), _sym("prompt_seq"), _dim(_HIDDEN)])],
     )
     encoder = _onnx_model(
-        [_node("Identity", ["enc_const"], ["encoder_hidden_states"], "id_enc")],
+        [_node("Identity", ["enc_const"], ["last_hidden_state"], "id_enc")],
         [_tensor_proto("enc_const", [1, 2, _HIDDEN], 1, enc.tobytes())],
         [
-            _value_info("inputs_embeds", 1, [_dim(1), _dim(2), _dim(_HIDDEN)]),
-            _value_info("attention_mask", 7, [_dim(1), _dim(2)]),
+            _value_info("inputs_embeds", 1,
+                        [_dim(1), _sym("encoder_seq"), _dim(_HIDDEN)]),
+            _value_info("attention_mask", 7,
+                        [_dim(1), _sym("encoder_seq")]),
         ],
-        [_value_info("encoder_hidden_states", 1,
-                     [_dim(1), _dim(2), _dim(_HIDDEN)])],
+        [_value_info("last_hidden_state", 1,
+                     [_dim(1), _sym("encoder_seq"), _dim(_HIDDEN)])],
     )
 
     past_dims = [_dim(1), _sym("heads"), _sym("seq"), _sym("head_dim")]
@@ -184,9 +188,10 @@ def _captioner_onnx_graphs(layers: int, never_eos: bool,
         _node("Add", ["contrib", "base_const"], ["logits"], "add_logits"),
     ]
     dec_inputs = [
-        _value_info("encoder_attention_mask", 7, [_dim(1), _dim(2)]),
+        _value_info("encoder_attention_mask", 7,
+                    [_dim(1), _sym("encoder_seq")]),
         _value_info("encoder_hidden_states", 1,
-                    [_dim(1), _dim(2), _dim(_HIDDEN)]),
+                    [_dim(1), _sym("encoder_seq"), _dim(_HIDDEN)]),
         _value_info("inputs_embeds", 1, [_dim(1), _dim(1), _dim(_HIDDEN)]),
         _value_info("use_cache_branch", 9, [_dim(1)]),
     ]
@@ -1677,18 +1682,24 @@ def test_captioner_session_input_validation_checks_required_names_only(tmp_path)
             self.name = name
 
     class _Session:
-        def __init__(self, names):
+        def __init__(self, names, outputs):
             self._names = list(names)
+            self._outputs = list(outputs)
 
         def get_inputs(self):
             return [_Input(name) for name in self._names]
 
+        def get_outputs(self):
+            return [_Input(name) for name in self._outputs]
+
     captioner = object.__new__(Florence2Captioner)
     captioner.config = CaptionerConfig(model_dir=tmp_path)
-    captioner.vision_encoder = _Session(["pixel_values", "extra_optional"])
-    captioner.embed_tokens = _Session(["input_ids", "extra_optional"])
+    captioner.vision_encoder = _Session(
+        ["pixel_values", "extra_optional"], ["image_features"])
+    captioner.embed_tokens = _Session(
+        ["input_ids", "extra_optional"], ["inputs_embeds"])
     captioner.encoder_model = _Session(
-        ["inputs_embeds", "attention_mask", "extra_optional"])
+        ["inputs_embeds", "attention_mask", "extra_optional"], ["last_hidden_state"])
     captioner._validate_session_inputs()
 
 
@@ -2371,19 +2382,21 @@ def _static_captioner(tmp_path):
         model_dir=tmp_path, image_size=3, decoder_layers=1,
         decoder_attention_heads=12, decoder_head_dim=64)
     captioner._tokenizer_vocab_size = 6
-    captioner.vision_encoder = _static_session([
-        _static_arg("pixel_values", [1, 3, 3, 3]),
-    ])
-    captioner.embed_tokens = _static_session([
-        _static_arg("input_ids", [1, 1], "tensor(int64)"),
-    ])
-    captioner.encoder_model = _static_session([
-        _static_arg("inputs_embeds", [1, 2, 768]),
-        _static_arg("attention_mask", [1, 2], "tensor(int64)"),
-    ])
+    captioner.vision_encoder = _static_session(
+        [_static_arg("pixel_values", [1, 3, 3, 3])],
+        [_static_arg("image_features", [1, "image_seq", 768])])
+    captioner.embed_tokens = _static_session(
+        [_static_arg("input_ids", [1, "prompt_seq"], "tensor(int64)")],
+        [_static_arg("inputs_embeds", [1, "prompt_seq", 768])])
+    captioner.encoder_model = _static_session(
+        [
+            _static_arg("inputs_embeds", [1, "encoder_seq", 768]),
+            _static_arg("attention_mask", [1, "encoder_seq"], "tensor(int64)"),
+        ],
+        [_static_arg("last_hidden_state", [1, "encoder_seq", 768])])
     decoder_inputs = [
-        _static_arg("encoder_attention_mask", [1, 2], "tensor(int64)"),
-        _static_arg("encoder_hidden_states", [1, 2, 768]),
+        _static_arg("encoder_attention_mask", [1, "encoder_seq"], "tensor(int64)"),
+        _static_arg("encoder_hidden_states", [1, "encoder_seq", 768]),
         _static_arg("inputs_embeds", [1, 1, 768]),
         _static_arg("use_cache_branch", [1], "tensor(bool)"),
     ]
@@ -2392,7 +2405,7 @@ def _static_captioner(tmp_path):
         decoder_inputs.append(_static_arg(
             f"past_key_values.0.{suffix}", [1, 12, 0, 64]))
         decoder_outputs.append(_static_arg(
-            f"present.0.{suffix}", [1, 12, 2, 64]))
+            f"present.0.{suffix}", [1, 12, "present_seq", 64]))
     captioner.decoder_model_merged = _static_session(decoder_inputs, decoder_outputs)
     captioner._decoder_output_names = [o.name for o in decoder_outputs]
     return captioner
@@ -2613,3 +2626,580 @@ def test_package_import_does_not_load_captioner_dependencies(tmp_path):
     )
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.strip().endswith("False False")
+
+
+def test_captioner_config_tasks_are_frozen_and_hashable(tmp_path):
+    import dataclasses
+
+    cfg = CaptionerConfig(model_dir=tmp_path, tasks={"CAPTION": "describe"})
+    assert isinstance(cfg.tasks, dict)
+    assert cfg.tasks == {"CAPTION": "describe"}
+    assert json.dumps(cfg.tasks) == '{"CAPTION": "describe"}'
+    assert dataclasses.asdict(cfg)["tasks"] == {"CAPTION": "describe"}
+    same = CaptionerConfig(model_dir=tmp_path, tasks={"CAPTION": "describe"})
+    assert hash(cfg) == hash(same)
+    mutations = (
+        lambda: cfg.tasks.__setitem__("CAPTION", "other"),
+        lambda: cfg.tasks.update({"A": "B"}),
+        lambda: cfg.tasks.pop("CAPTION"),
+        lambda: cfg.tasks.clear(),
+    )
+    for mutate in mutations:
+        with pytest.raises(TypeError):
+            mutate()
+    assert cfg.tasks == {"CAPTION": "describe"}
+
+
+def test_captioner_static_contract_rejects_negative_dims_at_unconstrained_positions(tmp_path):
+    input_cases = [
+        ("embed_tokens", "input_ids", [1, -1],
+         "input_ids dim 1 is -1 (expected non-negative)"),
+        ("encoder_model", "inputs_embeds", [1, -1, 768],
+         "inputs_embeds dim 1 is -1 (expected non-negative)"),
+        ("encoder_model", "attention_mask", [1, -1],
+         "attention_mask dim 1 is -1 (expected non-negative)"),
+    ]
+    for role, name, shape, snippet in input_cases:
+        captioner = _static_captioner(tmp_path)
+        _mutate_static_arg(captioner, role, name, shape=shape)
+        with pytest.raises(ValueError) as excinfo:
+            captioner._validate_session_inputs()
+        assert snippet in str(excinfo.value), (role, name, str(excinfo.value))
+    decoder_cases = [
+        ("decoder_model_merged", "inputs_embeds", [1, -1, 768],
+         "inputs_embeds dim 1 is -1 (expected non-negative)"),
+        ("decoder_model_merged", "present.0.decoder.key", [1, 12, -1, 64],
+         "present.0.decoder.key dim 2 is -1 (expected non-negative)"),
+    ]
+    for role, name, shape, snippet in decoder_cases:
+        captioner = _static_captioner(tmp_path)
+        _mutate_static_arg(captioner, role, name, shape=shape)
+        with pytest.raises(ValueError) as excinfo:
+            captioner._validate_decoder_contract()
+        assert snippet in str(excinfo.value), (role, name, str(excinfo.value))
+
+
+def test_captioner_generate_rejects_decoder_logits_shape_mismatches(tmp_path):
+    root = tmp_path / "models"
+    _write_captioner_fixture(root, "fixture-greedy-guard", layers=1)
+    built = build_captioner("fixture-greedy-guard", root)
+    assert built.kind == "ok", built.reason
+    captioner = built.captioner
+    assert captioner is not None
+
+    class _FixedDecoder:
+        def __init__(self, logits):
+            self.logits = logits
+
+        def run(self, names, feed):
+            return [self.logits]
+
+    image = Image.new("RGB", (8, 8))
+    shapes = ((1, 1, 5), (1, 1, 10), (2, 1, 6), (1, 2, 6), (1, 0, 6))
+    for shape in shapes:
+        captioner.decoder_model_merged = _FixedDecoder(
+            np.zeros(shape, dtype=np.float32))
+        with pytest.raises(ImportError, match="invalid shape"):
+            captioner.generate(image, "describe")
+
+
+def test_captioner_diagnostics_bound_dynamic_exception_type_and_logs(tmp_path, monkeypatch):
+    from tagger_engine import captioner as captioner_module
+
+    root = tmp_path / "models"
+    _write_captioner_fixture(root, "fixture-dyn-exc", layers=1)
+    long_error = type("E" * 5000, (RuntimeError,), {})
+
+    class _LongNameTokenizer:
+        from_file = staticmethod(
+            lambda _path: (_ for _ in ()).throw(
+                long_error("detail\n" + "z" * 5000)))
+
+    monkeypatch.setattr(captioner_module, "_load_tokenizer_class", lambda: _LongNameTokenizer)
+    res = build_captioner("fixture-dyn-exc", root)
+    assert res.kind == "error"
+    reason = res.reason or ""
+    assert "\n" not in reason and "\r" not in reason
+    assert len(reason) < 800
+    assert "..." in reason
+
+    class _BadStrError(RuntimeError):
+        def __str__(self):
+            raise RuntimeError("__str__ failed")
+
+    class _BadStrTokenizer:
+        from_file = staticmethod(
+            lambda _path: (_ for _ in ()).throw(_BadStrError()))
+
+    monkeypatch.setattr(captioner_module, "_load_tokenizer_class", lambda: _BadStrTokenizer)
+    res = build_captioner("fixture-dyn-exc", root)
+    assert res.kind == "error"
+    assert "_BadStrError" in (res.reason or "")
+    assert "<unprintable>" in (res.reason or "")
+
+    messages: list[str] = []
+    monkeypatch.setattr(
+        captioner_module, "log_dbg",
+        lambda message, *args, **kwargs: messages.append(str(message)))
+    model_dir = tmp_path / "preproc"
+    model_dir.mkdir()
+    (model_dir / "preprocessor_config.json").write_text(
+        json.dumps({"resample": "r" * 2000 + "\n" + "s" * 2000}), encoding="utf-8")
+    assert captioner_module._read_preprocessor_resampling(model_dir) == "bilinear"
+    assert messages
+    assert all(len(message) < 400 for message in messages)
+    assert all("\n" not in message and "\r" not in message for message in messages)
+
+
+def test_build_captioner_rejects_invalid_roots_without_raising(tmp_path):
+    res = build_captioner("anything", None)
+    assert res.kind == "error"
+    assert res.entry is None and res.model_dir is None
+    assert len(res.reason or "") < 500
+    res = build_captioner("anything", tmp_path, resource_root=object())
+    assert res.kind == "error"
+    assert res.entry is None and res.model_dir is None
+    assert len(res.reason or "") < 500
+
+
+def test_build_captioner_manifest_non_regular_file_is_error_not_missing(tmp_path):
+    root = tmp_path / "models"
+    fixture_dir = _write_captioner_fixture(root, "fixture-nonregular", layers=1)
+    target = fixture_dir / "onnx" / "vision_encoder_quantized.onnx"
+    target.unlink()
+    target.mkdir()
+    res = build_captioner("fixture-nonregular", root)
+    assert res.kind == "error"
+    assert res.entry is not None and res.model_dir == fixture_dir
+    assert "must be a regular file" in (res.reason or "")
+    target.rmdir()
+    res = build_captioner("fixture-nonregular", root)
+    assert res.kind == "missing"
+
+
+def test_captioner_direct_argument_types_and_tokenizer_duplicate(tmp_path):
+    root = tmp_path / "models"
+    fixture_dir = _write_captioner_fixture(root, "fixture-direct-args", layers=1)
+    manifest = json.loads((fixture_dir / "model_config.json").read_text(encoding="utf-8"))
+    cfg = build_captioner_config(fixture_dir, manifest)
+    decoder_path = fixture_dir / "onnx" / "decoder_model_merged_quantized.onnx"
+    with pytest.raises(ValueError, match="same file"):
+        Florence2Captioner(cfg, tokenizer_path=decoder_path)
+    hardlink = fixture_dir / "tokenizer_hardlink.json"
+    os.link(decoder_path, hardlink)
+    try:
+        with pytest.raises(ValueError, match="same file"):
+            Florence2Captioner(cfg, tokenizer_path=hardlink)
+    finally:
+        hardlink.unlink()
+    with pytest.raises(ValueError, match="get_string must be callable"):
+        Florence2Captioner(cfg, get_string=cast(Any, "not-callable"))
+    with pytest.raises(ValueError, match="base_dir must be a path"):
+        Florence2Captioner(cfg, base_dir=cast(Any, object()))
+    with pytest.raises(ValueError, match="must be a mapping"):
+        Florence2Captioner(cfg, model_files=cast(Any, ["vision_encoder"]))
+    with pytest.raises(ValueError, match=r"model_files\[vision_encoder\] must be a path"):
+        Florence2Captioner(
+            cfg, model_files=cast(Any, {"vision_encoder": 123}))
+    with pytest.raises(ValueError, match="tokenizer_path must be a path"):
+        Florence2Captioner(cfg, tokenizer_path=cast(Any, 123))
+
+
+def test_ort_module_complete_handles_non_modules_raising_attrs_and_duck_typing(monkeypatch):
+    import types
+
+    from tagger_engine import providers as prov
+
+    class _RaisingAttrs:
+        def __getattr__(self, name):
+            raise RuntimeError(f"attribute failure: {name}")
+
+    class _DuckOrt:
+        InferenceSession = staticmethod(lambda *args, **kwargs: None)
+        SessionOptions = staticmethod(lambda: None)
+        get_available_providers = staticmethod(list)
+
+    assert prov._ort_module_complete(None) is False
+    assert prov._ort_module_complete(object()) is False
+    assert prov._ort_module_complete(_RaisingAttrs()) is False
+    assert prov._ort_module_complete(_DuckOrt()) is True
+    partial = types.ModuleType("onnxruntime")
+    cast(Any, partial).InferenceSession = lambda *args, **kwargs: None
+    assert prov._ort_module_complete(partial) is False
+
+    original = sys.modules.pop("onnxruntime", None)
+    try:
+        monkeypatch.setattr(prov, "_ort_cache", None)
+        sys.modules["onnxruntime"] = cast(Any, _RaisingAttrs())
+        assert prov._load_ort() is None
+        assert prov._ort_cache is None
+        sys.modules["onnxruntime"] = cast(Any, _DuckOrt())
+        assert prov._load_ort() is not None
+        assert prov._ort_cache is not None
+    finally:
+        sys.modules.pop("onnxruntime", None)
+        if original is not None:
+            sys.modules["onnxruntime"] = original
+
+
+def test_captioner_vocab_size_cap_and_large_int_diagnostics(tmp_path, monkeypatch):
+    from tagger_engine import captioner as captioner_module
+
+    root = tmp_path / "models"
+    fixture_dir = _write_captioner_fixture(root, "fixture-huge-vocab", layers=1)
+    manifest = json.loads((fixture_dir / "model_config.json").read_text(encoding="utf-8"))
+    cfg = build_captioner_config(fixture_dir, manifest)
+
+    class _HugeTokenizer:
+        def encode(self, text):
+            return type("_E", (), {"ids": [1]})()
+
+        def decode(self, ids, skip_special_tokens=True):
+            return "cap"
+
+        def get_vocab_size(self):
+            return 10**5000
+
+    class _HugeVocabClass:
+        from_file = staticmethod(lambda path: _HugeTokenizer())
+
+    monkeypatch.setattr(captioner_module, "_load_tokenizer_class", lambda: _HugeVocabClass)
+    with pytest.raises(ImportError, match="too large"):
+        Florence2Captioner(cfg)
+    res = build_captioner("fixture-huge-vocab", root)
+    assert res.kind == "error"
+    reason = res.reason or ""
+    assert "too large" in reason
+    assert "Exceeds the limit" not in reason
+    assert len(reason) < 800
+
+    static = _static_captioner(tmp_path)
+    static._tokenizer_vocab_size = 10**5000
+    with pytest.raises(ValueError) as excinfo:
+        static._validate_decoder_contract()
+    message = str(excinfo.value)
+    assert "expected <large>" in message
+    assert "Exceeds the limit" not in message
+    assert captioner_module._format_dim_value(10**5000) == "<large>"
+
+
+def test_captioner_inode_zero_is_not_treated_as_duplicate(tmp_path, monkeypatch):
+    import stat as stat_module
+    from types import SimpleNamespace
+
+    root = tmp_path / "models"
+    fixture_dir = _write_captioner_fixture(root, "fixture-inode-zero", layers=1)
+    fake_paths = {
+        os.path.realpath(path)
+        for path in [
+            *(fixture_dir / "onnx" / name for name in (
+                "vision_encoder_quantized.onnx",
+                "embed_tokens_quantized.onnx",
+                "encoder_model_quantized.onnx",
+                "decoder_model_merged_quantized.onnx",
+            )),
+            fixture_dir / "tokenizer.json",
+        ]
+    }
+    real_stat = Path.stat
+
+    def _fake_stat(self, *args, **kwargs):
+        resolved = os.path.realpath(str(self))
+        if resolved in fake_paths:
+            return SimpleNamespace(
+                st_mode=stat_module.S_IFREG | 0o644,
+                st_size=1,
+                st_dev=123,
+                st_ino=0,
+            )
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", _fake_stat)
+    res = build_captioner("fixture-inode-zero", root)
+    assert res.kind == "ok", res.reason
+    assert res.captioner is not None
+
+
+def test_captioner_argument_validation_precedes_dependencies_and_pathlike(tmp_path, monkeypatch):
+    from tagger_engine import captioner as captioner_module
+
+    root = tmp_path / "models"
+    fixture_dir = _write_captioner_fixture(root, "fixture-arg-order", layers=1)
+    manifest = json.loads((fixture_dir / "model_config.json").read_text(encoding="utf-8"))
+    cfg = build_captioner_config(fixture_dir, manifest)
+
+    class _BytesPath:
+        def __fspath__(self):
+            return b"not-a-str-path"
+
+    class _FalseyGetter:
+        def __bool__(self):
+            return False
+
+        def __call__(self, section, key, **kwargs):
+            return f"USED:{section}:{key}"
+
+    getter = _FalseyGetter()
+    direct = Florence2Captioner(cfg, get_string=getter)
+    assert direct.get_string is getter
+
+    invalid_cases = [
+        ({"model_files": cast(Any, {"vision_encoder": 123})}, "must be a path"),
+        ({"model_files": cast(Any, {"vision_encoder": _BytesPath()})}, "must be a path"),
+        ({"tokenizer_path": cast(Any, 123)}, "must be a path"),
+        ({"tokenizer_path": cast(Any, _BytesPath())}, "must be a path"),
+        ({"base_dir": cast(Any, 123)}, "must be a path"),
+        ({"base_dir": cast(Any, _BytesPath())}, "must be a path"),
+    ]
+    for kwargs, message in invalid_cases:
+        with pytest.raises(ValueError, match=message):
+            Florence2Captioner(cfg, **kwargs)
+
+    monkeypatch.setattr(captioner_module, "_load_tokenizer_class", lambda: None)
+    monkeypatch.setattr(captioner_module, "_tokenizer_import_failure", lambda: None)
+    monkeypatch.setattr(captioner_module, "_ort_loaded", lambda: False)
+    with pytest.raises(ImportError, match="tokenizers"):
+        Florence2Captioner(cfg)
+    with pytest.raises(ValueError, match="must be a path"):
+        Florence2Captioner(cfg, model_files=cast(Any, {"vision_encoder": 123}))
+    with pytest.raises(ValueError, match="must be a path"):
+        Florence2Captioner(cfg, tokenizer_path=cast(Any, 123))
+
+    res = build_captioner("anything", "")
+    assert res.kind == "error"
+    assert res.entry is None and res.model_dir is None
+    assert "ValueError" in (res.reason or "")
+    res = build_captioner("anything", tmp_path, resource_root="")
+    assert res.kind == "error"
+    res = build_captioner("anything", cast(Any, _BytesPath()))
+    assert res.kind == "error"
+
+
+def test_captioner_static_output_contracts_and_dynamic_sequence_dims(tmp_path):
+    input_cases = [
+        ("embed_tokens", "input_ids", [1, 1],
+         "input_ids dim 1 is 1 (expected dynamic)"),
+        ("encoder_model", "inputs_embeds", [1, 2, 768],
+         "inputs_embeds dim 1 is 2 (expected dynamic)"),
+        ("encoder_model", "attention_mask", [1, 2],
+         "attention_mask dim 1 is 2 (expected dynamic)"),
+    ]
+    for role, name, shape, snippet in input_cases:
+        captioner = _static_captioner(tmp_path)
+        _mutate_static_arg(captioner, role, name, shape=shape)
+        with pytest.raises(ValueError) as excinfo:
+            captioner._validate_session_inputs()
+        assert snippet in str(excinfo.value), (role, name, str(excinfo.value))
+
+    output_cases = [
+        ("embed_tokens", "inputs_embeds", [1, 0, 768],
+         "inputs_embeds dim 1 is 0 (expected positive)"),
+        ("embed_tokens", "inputs_embeds", [2, "seq", 768],
+         "inputs_embeds dim 0 is 2 (expected 1)"),
+        ("vision_encoder", "image_features", [1, "seq", 999],
+         "image_features dim 2 is 999 (expected 768)"),
+        ("encoder_model", "last_hidden_state", [1, 0, 768],
+         "last_hidden_state dim 1 is 0 (expected positive)", None),
+        ("embed_tokens", "inputs_embeds", [1, "seq", 768],
+         "inputs_embeds has type tensor(float16)", "tensor(float16)"),
+    ]
+    for case in output_cases:
+        role, name, shape, snippet = case[:4]
+        arg_type = case[4] if len(case) > 4 else None
+        captioner = _static_captioner(tmp_path)
+        _mutate_static_arg(captioner, role, name, shape=shape, arg_type=arg_type)
+        with pytest.raises(ValueError) as excinfo:
+            captioner._validate_session_inputs()
+        assert snippet in str(excinfo.value), (role, name, str(excinfo.value))
+
+    captioner = _static_captioner(tmp_path)
+    captioner.vision_encoder._outputs[0].name = "wrong_output"
+    with pytest.raises(ValueError, match="missing required outputs: image_features"):
+        captioner._validate_session_inputs()
+
+    decoder_cases = [
+        ("decoder_model_merged", "encoder_attention_mask", [1, 2],
+         "encoder_attention_mask dim 1 is 2 (expected dynamic)"),
+        ("decoder_model_merged", "encoder_hidden_states", [1, 2, 768],
+         "encoder_hidden_states dim 1 is 2 (expected dynamic)"),
+        ("decoder_model_merged", "inputs_embeds", [1, 2, 768],
+         "inputs_embeds dim 1 is 2 (expected 1)"),
+        ("decoder_model_merged", "logits", [1, 2, 6],
+         "logits dim 1 is 2 (expected 1)"),
+        ("decoder_model_merged", "present.0.decoder.key", [1, 12, 2, 64],
+         "present.0.decoder.key dim 2 is 2 (expected dynamic)"),
+    ]
+    for role, name, shape, snippet in decoder_cases:
+        captioner = _static_captioner(tmp_path)
+        _mutate_static_arg(captioner, role, name, shape=shape)
+        with pytest.raises(ValueError) as excinfo:
+            captioner._validate_decoder_contract()
+        assert snippet in str(excinfo.value), (role, name, str(excinfo.value))
+
+    spec_cases = [
+        ("decoder_model_merged", "encoder_hidden_states", "tensor(float16)", None,
+         "encoder_hidden_states has type tensor(float16)"),
+        ("decoder_model_merged", "encoder_hidden_states", None, [1, "enc", 999],
+         "encoder_hidden_states dim 2 is 999 (expected 768)"),
+        ("decoder_model_merged", "encoder_attention_mask", "tensor(int32)", None,
+         "encoder_attention_mask has type tensor(int32)"),
+        ("decoder_model_merged", "logits", "tensor(float16)", None,
+         "logits has type tensor(float16)"),
+        ("decoder_model_merged", "past_key_values.0.decoder.key", "tensor(float16)",
+         None, "past_key_values.0.decoder.key has type tensor(float16)"),
+        ("encoder_model", "attention_mask", "tensor(int32)", None,
+         "attention_mask has type tensor(int32)"),
+    ]
+    for role, name, arg_type, shape, snippet in spec_cases:
+        captioner = _static_captioner(tmp_path)
+        _mutate_static_arg(captioner, role, name, shape=shape, arg_type=arg_type)
+        with pytest.raises(ValueError) as excinfo:
+            if role == "encoder_model":
+                captioner._validate_session_inputs()
+            else:
+                captioner._validate_decoder_contract()
+        assert snippet in str(excinfo.value), (role, name, str(excinfo.value))
+
+
+def test_captioner_config_hash_ignores_unvalidated_fields_and_supports_pickle(tmp_path):
+    import copy
+    import pickle
+
+    cfg = CaptionerConfig(
+        model_dir=tmp_path, tasks={"A": "a", "B": "b"},
+        image_seq_length=cast(Any, ["unvalidated"]),
+        bos_token_id=cast(Any, {"x": 1}),
+        pad_token_id=cast(Any, [1, 2]))
+    other = CaptionerConfig(
+        model_dir=tmp_path, tasks={"B": "b", "A": "a"},
+        image_seq_length=cast(Any, object()),
+        bos_token_id=cast(Any, None), pad_token_id=cast(Any, None))
+    assert hash(cfg) == hash(other)
+    copied = copy.copy(cfg)
+    deep = copy.deepcopy(cfg)
+    restored = pickle.loads(pickle.dumps(cfg))
+    assert copied == cfg and deep == cfg and restored == cfg
+    assert hash(copied) == hash(deep) == hash(restored) == hash(cfg)
+
+    tasks = cast(Any, cfg.tasks)
+
+    def _setitem():
+        tasks["C"] = "c"
+
+    def _delitem():
+        del tasks["A"]
+
+    def _ior():
+        tasks.__ior__({"C": "c"})
+
+    mutations = (
+        _setitem,
+        _delitem,
+        lambda: tasks.update({"C": "c"}),
+        lambda: tasks.clear(),
+        lambda: tasks.pop("A"),
+        lambda: tasks.popitem(),
+        lambda: tasks.setdefault("C", "c"),
+        _ior,
+    )
+    for mutate in mutations:
+        with pytest.raises(TypeError):
+            mutate()
+    assert cfg.tasks == {"A": "a", "B": "b"}
+
+
+def test_captioner_diagnostics_metaclass_and_get_string_are_bounded(tmp_path, monkeypatch):
+    from tagger_engine import captioner as captioner_module
+
+    class _ExplodingMeta(type):
+        def __getattribute__(cls, name):
+            if name == "__name__":
+                raise ZeroDivisionError("meta boom")
+            return super().__getattribute__(name)
+
+    class _ExplodingNameError(Exception, metaclass=_ExplodingMeta):
+        pass
+
+    formatted = captioner_module._format_exception(
+        _ExplodingNameError("detail\n" + "x" * 10000))
+    assert formatted.startswith("exception: detail")
+    assert "\n" not in formatted and len(formatted) < 700
+    assert captioner_module._truncate_name("a" * 100) == "a" * 100
+    assert captioner_module._truncate_name("a" * 101) == "a" * 97 + "..."
+    assert captioner_module._truncate_name("x" * 2_000_000) == "x" * 97 + "..."
+
+    root = tmp_path / "models"
+    _write_captioner_fixture(root, "fixture-meta-exc", layers=1)
+
+    class _MetaTokenizer:
+        from_file = staticmethod(
+            lambda path: (_ for _ in ()).throw(_ExplodingNameError("boom")))
+
+    monkeypatch.setattr(captioner_module, "_load_tokenizer_class", lambda: _MetaTokenizer)
+    res = build_captioner("fixture-meta-exc", root)
+    assert res.kind == "error"
+    reason = res.reason or ""
+    assert "exception: boom" in reason
+    assert "\n" not in reason and len(reason) < 800
+
+    class _HugeGetter:
+        def __call__(self, section, key, **kwargs):
+            return "LOCALIZED\n" + "z" * 10000
+
+    monkeypatch.setattr(captioner_module, "_load_tokenizer_class", lambda: None)
+    monkeypatch.setattr(captioner_module, "_tokenizer_import_failure", lambda: None)
+    monkeypatch.setattr(captioner_module, "_ort_loaded", lambda: False)
+    res = build_captioner("fixture-meta-exc", root, get_string=_HugeGetter())
+    assert res.kind == "error"
+    reason = res.reason or ""
+    assert "LOCALIZED" in reason
+    assert "\n" not in reason
+    assert len(reason) < 800
+
+    messages: list[str] = []
+    monkeypatch.setattr(
+        captioner_module, "log_dbg",
+        lambda message, *args, **kwargs: messages.append(str(message)))
+    monkeypatch.setattr(captioner_module, "_load_tokenizer_class", lambda: _load_real_tok_class())
+    res = build_captioner("fixture-meta-exc", root, get_string=_HugeGetter())
+    assert res.kind == "ok", res.reason
+    assert messages
+    assert all("\n" not in message and "\r" not in message for message in messages)
+    assert all(len(message) < 700 for message in messages)
+
+
+def _load_real_tok_class():
+    import tokenizers
+
+    return tokenizers.Tokenizer
+
+
+def test_captioner_tokenizer_fifo_swap_is_rejected_without_blocking(tmp_path, monkeypatch):
+    from tagger_engine import captioner as captioner_module
+
+    mkfifo = getattr(os, "mkfifo", None)
+    if not callable(mkfifo):
+        return
+    root = tmp_path / "models"
+    fixture_dir = _write_captioner_fixture(root, "fixture-tok-fifo-race", layers=1)
+    manifest = json.loads((fixture_dir / "model_config.json").read_text(encoding="utf-8"))
+    cfg = build_captioner_config(fixture_dir, manifest)
+    tokenizer_file = fixture_dir / "tokenizer.json"
+    original_open = os.open
+    swapped = {"done": False}
+
+    def _swap_before_open(path, flags):
+        if Path(path) == tokenizer_file and not swapped["done"]:
+            swapped["done"] = True
+            tokenizer_file.unlink()
+            mkfifo(tokenizer_file)
+        return original_open(path, flags)
+
+    monkeypatch.setattr(captioner_module.os, "open", _swap_before_open)
+    try:
+        with pytest.raises(ValueError, match="tokenizer path must be a regular file"):
+            Florence2Captioner(cfg)
+    finally:
+        monkeypatch.setattr(captioner_module.os, "open", original_open)
+        if tokenizer_file.exists() or tokenizer_file.is_fifo():
+            tokenizer_file.unlink(missing_ok=True)

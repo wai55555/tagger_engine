@@ -60,13 +60,16 @@ def test_coordinator_states_are_exclusive_and_sum_to_wall():
     clock = measure.CoordinatorClock()
     clock.start()
     with clock.state("other"):
+        clock.mark_measure_start()
         with clock.state("eligibility"):
             time.sleep(0.002)
         with clock.state("wait"):
             time.sleep(0.002)
             clock.record_subset("head_blocked", 0.001)
+        clock.mark_measure_end()
     stats = clock.as_stats()
     assert stats["coordinator_unmeasured"] is False
+    assert stats["coordinator_unmeasured_reason"] is None
     assert stats["coordinator_eligibility_s"] > 0
     assert stats["coordinator_wait_s"] > 0
     assert stats["head_blocked_s"] == approx(0.001)
@@ -78,25 +81,27 @@ def test_coordinator_marks_other_ratio_as_unmeasured():
     clock = measure.CoordinatorClock()
     clock.start()
     with clock.state("other"):
+        clock.mark_measure_start()
         time.sleep(0.06)
+        clock.mark_measure_end()
     with clock.state("wait"):
         time.sleep(0.001)
     stats = clock.as_stats()
     assert stats["coordinator_unmeasured"] is True
     assert stats["coordinator_unmeasured_reason"] == "other_ratio"
-    # 未計測のときは部分値（状態別秒）を公開しない。
-    assert "coordinator_wait_s" not in stats
+    # 未計測でも今回 run の状態値は明示的に上書きして公開する。
+    assert stats["coordinator_wait_s"] >= 0
+    assert stats["coordinator_other_s"] > 0
 
 
 def test_coordinator_event_table_and_schema_are_fixed():
     for event, state in measure.EVENT_STATES.items():
         assert state in measure.COORDINATOR_STATES, event
-    # 後処理は独立状態ではなく inference の内数（コーディネータ側で推論呼び出しの
-    # 内側で起きるため）。
-    assert "postprocess" not in measure.COORDINATOR_STATES
-    assert "postprocess" in measure.COORDINATOR_SUBSET_STATES
+    # 後処理は独自の排他状態として inference から分離する。
+    assert "postprocess" in measure.COORDINATOR_STATES
+    assert "postprocess" not in measure.COORDINATOR_SUBSET_STATES
     schema = measure.stats_schema()
-    assert "coordinator_postprocess_s" in schema["coordinator"]["nested"]
+    assert "coordinator_postprocess_s" not in schema["coordinator"]["nested"]
     assert "coordinator_postprocess_s" in schema["coordinator"]["keys"]
     for key in ("coordinator_eligibility_s", "coordinator_inference_s",
                 "coordinator_write_s", "coordinator_wait_s", "coordinator_ask_s",
@@ -585,8 +590,8 @@ def test_infer_prepared_records_the_failing_stage_time():
     tagger.session = _SlowFailSession()
     stats: dict = {}
     _raises(RuntimeError, lambda: tagger.infer_prepared(_prepared(), stats=stats))
-    assert stats["session_run_s"] >= 0.004
-    assert stats["inference_s"] >= 0.004
+    assert stats["session_run_s"] > 0.0
+    assert stats["inference_s"] >= stats["session_run_s"]
     assert stats["infer_failed_calls"] == 1
 
 
@@ -695,9 +700,11 @@ def test_coordinator_subset_timers_stay_within_the_wait_and_inference_states(tmp
                 batch_setting=1, workers_setting=1, hooks=_hooks(), stats=stats)
     assert stats["head_blocked_s"] <= stats["coordinator_wait_s"] + 1e-6
     assert stats["budget_wait_s"] <= stats["coordinator_wait_s"] + 1e-6
-    # 後処理は独立状態ではなく inference の内数として出る。
+    # 後処理は inference から分離した独立の排他状態として出る。
     assert "coordinator_postprocess_s" in stats
-    assert stats["coordinator_postprocess_s"] <= stats["coordinator_inference_s"] + 1e-6
+    assert stats["coordinator_postprocess_s"] == approx(
+        float(stats.get("postprocess_s", 0.0)), abs=0.005)
+    assert stats["coordinator_postprocess_s"] <= stats["coordinator_total_s"]
 
 
 def test_two_stage_budget_is_used_and_fully_released(tmp_path):

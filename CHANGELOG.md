@@ -6,6 +6,313 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Stage measurement round-thirteen fixes: timing-sensitive assertions in the
+  measurement/budget test suite were stabilized without weakening stale-key
+  detection (no upper elapsed-time bounds or tight Windows sleep thresholds);
+  huge-integer formatting in schema/error paths and dict-key path reporting is
+  now safe; `node_assignment` fields are recomputed from `providers` and
+  cross-checked, `unknown_classes` entries are restricted to unknown provider
+  strings, and `contract.provider_state` is mandatory when the top-level
+  provider state is present; the coordinator fallback drops inconsistent
+  full-accounting fields while preserving an existing measurement's unmeasured
+  flag as documented; residual acceptance, missing-stage time/error positions,
+  huge count/worker values, mixed evidence, and stale-key paths gained isolated
+  regression tests; historical changelog wording was made consistent with the
+  current contract.
+- 段別計測の第13回レビュー修正: 計測・予算テストの実時間依存アサーションを
+  stale 検出力を落とさず安定化（経過時間の上限比較や Windows の厳しい sleep
+  閾値を除去）。schema・エラー表示・辞書キー経路の巨大整数文字列化を安全化。
+  `node_assignment` を `providers` から再計算して照合し、`unknown_classes`
+  要素を未知 provider 文字列に限定、トップレベル provider_state がある場合は
+  `contract.provider_state` を必須化。coordinator フォールバックでは整合しない
+  full_accounting を落とし、既存 measurement の unmeasured フラグは保持する
+  実装に文書を一致。residual の陽性境界、missing_stage_stats の時間・エラー
+  位置別、巨大 count/worker、mixed 証拠、stale キー経路の個別回帰テストを追加。
+  履歴 CHANGELOG の旧仕様記述も現行契約に合わせて一貫化。
+- Stage measurement round-twelve fixes: recorded provider-condition mismatches
+  in known payloads are schema-valid when the exact mismatch issue is present
+  (missing records still reject); huge integers in numeric fields are reported
+  as validation problems instead of raising `OverflowError`/`ValueError`;
+  unknown providers always record an effective-provider issue even with an
+  empty session provider list and `auto` condition; `provider_state` duplicate
+  anchors (top/run/contract), mixed known-provider requirements, node_assignment
+  consistency, and non-string provider issues are validated; full-accounting
+  states are cross-checked state-by-state; the residual tolerance is tightened
+  to the `5.5e-6` rounding bound and `missing_stage_stats` requires zero stage
+  times and zero inference/failure/error counts; documentation and stale-key
+  tests cover the real fallback and non-overwrite paths.
+- 段別計測の第12回レビュー修正: 既知 provider の条件不一致は、生成側が記録した
+  完全一致の不一致 issue がある場合にスキーマ有効化（無記録の不一致は拒否）。
+  数値フィールド全般の巨大整数を例外ではなく problems として報告。未知
+  provider はセッション provider 列が空で条件 auto でも issue を必ず記録。
+  `provider_state` の top/run/contract 重複アンカー、mixed の既知 provider
+  要件、node_assignment 整合、provider_issues の文字列要素を検証。
+  full_accounting の状態別値を coordinator 状態値と照合。residual 許容を
+  丸め上限 `5.5e-6` に絞り、`missing_stage_stats` に段時間ゼロと推論・失敗・
+  エラー件数ゼロを追加。文書と stale キーテストを実フォールバック・非上書き
+  経路に合わせて更新。
+- Stage measurement round-eleven fixes: mixed and unknown provider payloads are
+  representable with recorded `provider_state` anchors (validated, and derived
+  from provider/cell when the top-level key is absent; mixed/unknown allow a
+  null cell with non-empty `provider_issues` without forcing `unmeasured`);
+  `stats_per_iteration.coordinator_total_s` reconciles state totals plus
+  `full_accounting.residual_s` while single-field inflation stays rejected; the
+  stored residual rounding tolerance is tightened to close `other_ratio`
+  boundary tampering (subsequently tightened to `5.5e-6`); oversized
+  `batch_distribution` keys are rejected without integer-conversion crashes;
+  broken `stats_per_iteration` entries are reported; condition and effective
+  provider classes must agree (later relaxed for exact recorded mismatch
+  issues); `missing_stage_stats` also requires `infer_calls=0` (later
+  extended to zero stage times and inference/failure/error counts);
+  `fixed_batch_dim` anchors cover run and stats entries;
+  isolated mutation tests cover remaining validation sub-branches; and stale
+  stats cleanup plus README now list `preprocess_total_s` and the enumerated
+  preprocessing keys consistently.
+- 段別計測の第11回レビュー修正: 混成・未知 provider payload を記録された
+  `provider_state` アンカーで表現可能にし（検証時にトップレベル欠落時は
+  provider/cell から導出、mixed／unknown は null cell と非空
+  `provider_issues` を許容し、未計測を強制しない）、
+  `stats_per_iteration.coordinator_total_s` を状態合計＋
+  `full_accounting.residual_s` で照合しつつ単独水増しを拒否。保存 residual の
+  丸め許容を絞り other_ratio 境界の改ざんを遮断（後に `5.5e-6` へ厳格化）。
+  巨大な batch_distribution キーを整数変換例外なしで拒否し、壊れた
+  stats_per_iteration entry を problems 化。条件 provider と実効 provider の
+  クラス一致を検証（後に完全一致の記録済み不一致 issue を例外化）し、
+  `missing_stage_stats` に `infer_calls=0` を追加（後に段時間・推論/失敗/
+  エラー件数ゼロまで拡張）。`fixed_batch_dim` アンカーを run・stats entry
+  まで拡張し、残る検証
+  サブ分岐の孤立変異テストを追加。stale stats 全消去と README に
+  `preprocess_total_s` と列挙キーを反映。
+- Stage measurement round-ten fixes: `fixed_batch_dim` is recorded per
+  payload/iteration and fixed-batch models validate effective batch against
+  that fixed dimension instead of applied/64 limits (including >64 and
+  unsupported fixed-dimension cases); provider/cell anchors and
+  `effective.cell` key are mandatory with known-provider non-null class
+  matching and unknown/null requiring unmeasured;
+  `stats_per_iteration.coordinator_total_s` is validated against interval wall
+  and coordinator state sum with matching list length;
+  `failed_attempts.by_stage` stage keys/types are safely validated with
+  sum == failed calls == batch failed total; batch-distribution keys/buckets/
+  batch_hist equality/weighted-sum bounds are enforced; unmeasured reason
+  exemptions require support conditions and other-ratio consistency uses a
+  2e-6 rounding bound with recomputed threshold checking; reused stats clear
+  all public per-run keys (halved, onnx_threads_*, stage/detail accumulators)
+  and serial finally writes partial `failed_items`; mutation tests cover stack
+  failure retries, actual split-retry/fixed-dimension payloads and branch
+  preconditions.
+- 段別計測の第10回レビュー修正: `fixed_batch_dim` を payload／反復に記録し、
+  固定バッチモデルは applied／64 上限ではなく固定次元と effective.batch を
+  照合（128 や非対応固定次元も受理）。provider／cell アンカーと
+  `effective.cell` キーを必須化し、既知 provider は非 null・クラス一致、未知
+  provider／null は未計測を要求。`stats_per_iteration.coordinator_total_s` を
+  区間 wall・coordinator 状態合計・配列長で検証。`failed_attempts.by_stage`
+  の段キー・型を安全に検証し、合計＝失敗回数＝失敗バッチ合計を照合。
+  batch_distribution のキー・bucket・batch_hist 一致・加重和境界を検証。
+  未計測理由の免除に裏付け条件を付け、other_ratio の再計算許容を 2e-6 に
+  絞って再計算側でも境界判定。stats 再利用で halved・onnx_threads・段累計を
+  含む公開 per-run キーを全リセットし、直列 finally で部分 failed_items を
+  確定。stack 失敗再試行・実生成の分割再試行／固定次元・理由前提の変異テストを
+  追加。
+- Stage measurement round-eight supplementary follow-up: top `effective.batch`
+  and `effective.workers` are taken from the representative iteration (not the
+  last iteration), so runs whose effective values change between iterations
+  validate consistently; `collect_tag_results` resets reused stats before
+  `list(image_paths)` input validation; and streaming close with the stop
+  checker already true uses `stream_stopped` even when sweep setup has not run,
+  matching the next()-observed stop reason.
+- 段別計測の第8回補足2修正: トップの `effective.batch`／`effective.workers` を
+  最終反復ではなく代表反復の値から生成し、反復間で実効値が変わる run も整合
+  検証。`collect_tag_results` は入力 `list()` 検証より前に再利用 stats を
+  リセット。停止チェッカーが真のまま掃引セットアップ前に close しても
+  `stream_stopped` として next() 観測時と同じ理由に統一。
+- Stage measurement round-eight fixes: fixture must be an object with a
+  mandatory non-negative integer `count`; every iteration's `files` count must
+  match it and both form the preprocess-counts upper bound so deleting or
+  inflating the count cannot widen it; preprocess counts are fixture-bounded
+  while attempt-stage counts are cross-checked with
+  `failed_attempts.infer_calls` / failure-stage attribution and
+  `batch_distribution` (allowing split-retry counts to exceed fixture count);
+  per-run reset keys now include
+  `effective_batch`/`effective_workers`/`final_cap`/`failed_items`/`stream*`
+  across serial, `collect_tag_results`, unsupported and entry-error paths;
+  `raw_wall_s` upper bound uses the full-run `coordinator_total_s` so slow
+  teardown remains valid; reason preconditions (`interval_incomplete`,
+  `no_submission`, `other_ratio`, `residual`) and effective batch/provider/cell
+  consistency are validated; and mutation tests cover top/iteration/
+  representative positions independently with direct cancelled/dropped asserts.
+- 段別計測の第8回レビュー修正: fixture を必須オブジェクトとし `count` を必須の
+  非負整数化。各反復の `files` 件数と一致させ、双方を前処理 counts 上限として
+  削除・水増しによる上限回避を防止。前処理件数は fixture 上限、試行段は
+  `failed_attempts.infer_calls`・失敗段帰属・`batch_distribution` との恒等式で
+  照合し、分割再試行で試行段が fixture 件数を超える正当 payload を許容。stats リセット対象に effective_batch/effective_workers/final_cap/
+  failed_items/stream 系を追加し、直列・collect_tag_results・非対応モデル・
+  入口エラー経路まで統一。`raw_wall_s` 上限は全体 `coordinator_total_s` 基準に
+  して遅い teardown を許容。未計測理由ごとの前提と effective の batch／
+  provider／cell 整合を検証。トップ／反復／代表の位置別変異テストと、停止掃引の
+  cancelled 未生成・未配送件数の直接検証を追加。
+- Stage measurement round-seven fixes: `measurement.workers` is validated
+  against effective workers (`iteration.effective_workers` / top
+  `effective.workers`) with the `1 <= effective <= min(applied, 16)` relation
+  (unsupported models fixed at 1), so capped effective worker counts are valid
+  while forged 999 values still fail; pending `stream_stopped` is preserved
+  when a stopped streaming run is closed before cancelled sweep items are
+  generated; stage counts are required (exact key set, decode/resize/normalize
+  equality and preprocess-only fixture-count bound) and schema v4 documents
+  that older payloads must be regenerated (no backfill migration); null `other_ratio_check_applies`, provider
+  mismatches, null/unknown unmeasured reasons and open measured intervals are
+  rejected; the 5 % `other` boundary uses the rounded stored ratio; `raw_wall_s`
+  bounds are explicit; mutation tests isolate top/iteration/representative
+  objects; and reused stats are reset on serial, streaming, unstarted-close and
+  input-error paths with non-string keys preserved and submitted-without-collect
+  `preprocess_wall_s` defined to teardown.
+- 段別計測の第7回レビュー修正: `measurement.workers` を実効 workers
+  （`iteration.effective_workers` / トップ `effective.workers`）と照合し、
+  `1 <= effective <= min(applied, 16)`（非対応モデルは 1）の関係を検証。
+  実効値が上限で丸められた正当な payload を通しつつ 999 捏造は拒否。
+  cancelled 掃引生成前に close した停止ストリーミングでも保留中の
+  `stream_stopped` を保持。段件数 counts を必須化（キー集合・
+  decode/resize/normalize 一致・fixture 件数上限）し、スキーマ v4 で旧
+  payload は再生成のみで、補完移行は非対応と明記。
+  `other_ratio_check_applies=null`、provider 不一致、null／未知の未計測理由、
+  未閉区間の計測済み扱いを拒否。5% other 境界は丸め後記録値で統一。
+  `raw_wall_s` の上下限を明示。変異テストはトップ／反復／代表を独立
+  オブジェクト化し、直列・ストリーミング・未開始 close・入力型エラー経路でも
+  stats をリセットし、非文字列キーを保持し、投入後未回収の
+  `preprocess_wall_s` を teardown までのスパンに定義。
+- Stage measurement round-six fixes: streaming close/break/islice completion
+  paths finalize a fully delivered interval as normal (and preserve stop/error
+  reasons when cancelled/error items were actually produced); stop with all
+  remaining results ready as success is normal while pre-submission stop/error
+  stays `no_submission`; `measurement.workers` is checked against
+  `applied_condition.workers`; the 50 ms boundary uses rounded wall
+  consistently; reused stats reset `preprocess_wall_s` and stale
+  `pixel_budget*` keys; schema validation requires `condition_model` requested
+  match, `run.contract.condition`, `interval_closed` and
+  `other_ratio_check_applies`, enforces unmeasured when the interval is not
+  closed, tightens stage tolerances and applies them to unmeasured payloads;
+  `raw_wall_s` is recorded and validated while representative selection uses
+  the interval wall; `coordinator_postprocess_s` is documented as the
+  whole-run postprocess total.
+- 段別計測の第6回レビュー修正: ストリーミングの close／break／islice 完了経路でも
+  全件配送済みなら正常完了として区間を閉じ、停止・errorize は実際に
+  cancelled／error を生成した場合のみ理由を保持。残件が全て success で配送待ちの
+  停止は正常完了、投入前の停止・error は `no_submission` を維持。
+  `measurement.workers` を `applied_condition.workers` と照合。50ms 境界は
+  丸め後 wall で統一。stats 再利用時に `preprocess_wall_s` と古い
+  `pixel_budget*` をリセット。スキーマ検証で `condition_model` の要求値一致、
+  `run.contract.condition`、`interval_closed`、`other_ratio_check_applies` を
+  必須化し、未閉区間の未計測整合、段許容差の厳格化と未計測時の照合を追加。
+  `raw_wall_s` を記録・検証し、代表選択は区間 wall 基準と文書化。
+  `coordinator_postprocess_s` は全体会計であることを明記。
+- Stage measurement round-five fixes: streaming stop/errorize sweeps close the
+  interval as unmeasured with explicit reasons while normal completion stays
+  judged; consumer time between streaming yields is documented as included in
+  `other` symmetrically (including the last item); `coordinator_<state>_s` and
+  `coordinator_unmeasured_reason` are always written per run so reused stats
+  dicts cannot retain stale state; `CoordinatorClock` itself reports
+  `no_submission` consistently; `other_ratio_check_applies` is derived from
+  `wall_s`; whole-run and interval overflow flags are separated and
+  `full_accounting` has no misleading threshold block; the uninstrumented
+  `raw_scores` fallback is unmeasured with a documented reason; ratios use
+  rounded wall/state values; schema validation checks canonical representative
+  selection, top/representative/iteration consistency, stage/residual/ratio
+  accounting, contract fingerprints and requested/applied condition records;
+  the 50 ms exemption is documented as applying only to `other_ratio`; and
+  resume schema validation runs before the benchmark starts.
+- 段別計測の第5回レビュー修正: ストリーミングの停止・errorize 掃引は理由付きで
+  未計測にし、正常完了は判定を維持。yield 間の消費者時間は最終件も含めて `other`
+  に含める定義として文書化。`coordinator_<state>_s` と
+  `coordinator_unmeasured_reason` を毎回明示的に上書きして再利用時の前回値を
+  排除し、`CoordinatorClock` 単体でも `no_submission` を一致させる。
+  `other_ratio_check_applies` は `wall_s` から導出し、全体と区間の overflow を
+  分離して `full_accounting` から紛らわしい閾値ブロックを除去。未計装の
+  `raw_scores` フォールバックは文書化した理由で未計測化。比率は丸め後の
+  wall/state 値から計算し、スキーマ検証は代表値の正準一致・選択再計算・
+  トップ／代表／反復の整合・段／残差／比率の照合・contract 指紋必須・
+  要求／適用条件の検証を追加。50ms 免除は `other_ratio` のみと文書化し、
+  resume のスキーマ検証をベンチ実行前に移動。
+- Stage measurement review fixes: streaming runs close the interval on the
+  last delivered item; interval unmeasured decisions no longer inherit
+  whole-run `other`/residual reasons (whole-run accounting is published under
+  `full_accounting`); runs with no submission are unmeasured with
+  `no_submission`; result schema validation rejects inconsistent ratios,
+  thresholds, fingerprints, NaN/Inf and broken run/iteration/representative
+  shapes; CLI resume/compare inputs validate the schema; requested and applied
+  batch/workers are both recorded and `plan` deduplicates collapsed conditions;
+  reused stats dicts diff every stage key; the second indicator includes decode;
+  exclusive inference excludes delivery/finalisation/log/progress; the 50 ms
+  ratio boundary and even-count representative rule are documented and tested;
+  interval tolerance is unified to `max(1 %, 100 µs)`; reclassification overflow
+  becomes unmeasured; unmeasured runs keep observed subset/queue values; and
+  invalid batch/workers/fixture counts are rejected.
+- 段別計測のレビュー修正: ストリーミングは最後の配送で区間を閉じ、区間の未計測判定が
+  全体の other／残差理由を引き継がないよう全体会計を `full_accounting` に分離。
+  投入なしは `no_submission` で未計測。結果スキーマ検証は比率・閾値・指紋の不一致、
+  NaN/Inf、run／反復／代表値の形状崩れを拒否し、CLI の resume／compare 入力にも
+  適用。要求値と適用値の batch/workers を両方記録し、plan は縮小で重複した条件を
+  排除して明示。stats dict 再利用時は全段別キーを差分化し、第二指標に decode を
+  含め、排他 inference から配送・最終処分・ログ・進捗を除外。50ms 境界と偶数反復の
+  代表値規則を文書化・テスト化し、区間許容を `max(1%, 100µs)` に統一。付け替え量が
+  実測を超えた場合は未計測とし、未計測でも観測済みの内数・キュー深度を保持。
+  不正な batch/workers/fixture 件数はエラーにする。
+- Stage measurement for M1 fixed: coordinator states now include postprocess as
+  an exclusive state; decode/resize/normalize, stack/session.run and
+  activation/selection substage timings are recorded; the measurement interval
+  is first submission to last result with wall-clock ratio and worker-adjusted
+  second indicator; `other > 5 %` marks a measurement unmeasured without
+  judging; result JSONs record fingerprints, environment summary, batch
+  distribution, queue depth, head-blocked time, failed-attempt attribution and
+  the representative-value definition; schema validation exits non-zero on
+  missing keys or interval-sum mismatch beyond 1 %; sweep conditions are
+  bounded by fixture count and batch size.
+- M1 の段別計測を修正: コーディネータの排他状態に後処理を追加し、
+  デコード／縮小／正規化、stack／session.run、活性化／選別の段内訳を記録。
+  計測区間を最初の投入から最後の結果確定までとし、壁時計比とワーカー数で
+  調整した第二指標を併記。`other > 5%` は判定せず未計測とし、結果 JSON に
+  条件・fixture 指紋、環境要約、バッチ分布、キュー深度、先頭ブロック時間、
+  失敗試行の帰属、代表値定義を記録。必須キー欠落・区間合計の 1% 超不一致は
+  非ゼロ終了。掃引条件は枚数とバッチで上限を制限する。
+- Florence-2 captioner edge hardening: `CaptionerConfig` exposes `tasks` as a
+  read-only mapping and is hashable; diagnostics bound dynamic exception type
+  names, broken exception stringification and preprocessor log messages and
+  open the preprocessor config in binary mode; static negative dimensions are
+  rejected even at otherwise unconstrained positions; generated token ids are
+  validated before reuse and invalid logits shapes are reported as
+  `ImportError`; invalid roots return a bounded error result instead of
+  raising; manifest entries that exist but are not regular files are reported
+  as `error`; direct constructor argument types are validated and a tokenizer
+  path sharing a role file path or inode is rejected.
+- Florence-2 captioner follow-up hardening: ONNX Runtime completion checks
+  never leak attribute exceptions and pin non-module duck-typed adoption;
+  tokenizer vocabulary size is capped at 10,000,000 with bounded large-int
+  diagnostics and inode identity is skipped when `st_ino == 0`; all direct
+  argument type checks run before dependency checks, PathLike values returning
+  bytes and empty roots are rejected, and falsey callable `get_string` is
+  retained; diagnostics bound exception type-name retrieval, bounded-prefix
+  truncation scanning and `get_string`-derived text/logs; static checks cover
+  the three session outputs, dynamic/positive sequence rules and exact dynamic
+  logits shape `(1, 1, vocab)`; `CaptionerConfig` hash covers validated fields
+  only; tokenizer files are read through non-blocking open/`fstat`/bytes with
+  `from_buffer` when available to close the FIFO swap.
+- Florence-2 captioner の境界強化: `CaptionerConfig` の `tasks` を読み取り専用
+  として公開しハッシュ可能にした（hash は検証済みフィールドのみ）。診断は動的な
+  例外型名・壊れた例外文字列化・`get_string` 由来文字列・preprocessor ログも
+  有界化し、表示名の切り詰めは入力全体を走査せず上限までで止め、preprocessor
+  設定をバイナリモードで開く。静的な負次元は制約の無い位置でも拒否し、3 セッション
+  の出力契約・可変長 sequence の固定/0 拒否・動的 logits の `(1, 1, vocab)` 完全
+  一致を検証し、生成トークン ID は再利用前に検証して不正な logits 形状は
+  `ImportError` で報告する。語彙サイズに上限を設け巨大 int の診断整形を有界化し、
+  `st_ino==0` では inode 同一判定を行わない。不正なルートは例外を投げず有界な
+  error 結果で返し、manifest 上で存在する非通常ファイルは `error` として報告する。
+  直接構築の全引数型を依存確認より前に検証し、bytes を返す PathLike・空ルートを
+  拒否し、falsey な callable `get_string` を保持する。役割ファイルとパスまたは
+  inode を共有する tokenizer パスを拒否し、tokenizer は非ブロッキング open と
+  `fstat`・バイト読み取り・`from_buffer` で stat→open の FIFO 差し替えを閉じる。
+  ONNX Runtime 完成判定は属性取得の例外を漏らさず、非モジュールのダックタイピング
+  採用をテストで固定する。
+
 ## [0.4.0] - 2026-12-19
 
 ### Added
