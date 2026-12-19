@@ -50,15 +50,20 @@ class _SyntheticTagger:
         )
 
     def infer_prepared(self, items, thresholds=None, max_tags=None, stats=None):
-        time.sleep(self.inference_delay + self.postprocess_delay)
+        started = time.perf_counter()
+        time.sleep(self.inference_delay)
+        inference_s = time.perf_counter() - started
+        post_started = time.perf_counter()
+        time.sleep(self.postprocess_delay)
+        postprocess_s = time.perf_counter() - post_started
         if stats is not None:
             stats["infer_calls"] = int(stats.get("infer_calls", 0)) + 1
-            stats["inference_s"] = float(stats.get("inference_s", 0.0)) + self.inference_delay
+            stats["inference_s"] = float(stats.get("inference_s", 0.0)) + inference_s
             stats["postprocess_s"] = (
-                float(stats.get("postprocess_s", 0.0)) + self.postprocess_delay)
-            measure.record_stage_stat(stats, "stack", self.inference_delay)
+                float(stats.get("postprocess_s", 0.0)) + postprocess_s)
+            measure.record_stage_stat(stats, "stack", inference_s)
             measure.record_stage_stat(stats, "session_run", 0.0)
-            measure.record_stage_stat(stats, "activate", self.postprocess_delay)
+            measure.record_stage_stat(stats, "activate", postprocess_s)
             measure.record_stage_stat(stats, "select", 0.0)
             hist = stats.get("batch_hist")
             if not isinstance(hist, dict):
@@ -110,10 +115,10 @@ def _run_synthetic(tmp_path: Path, *, preprocess_delay: float, inference_delay: 
 
 
 def test_exclusive_ratio_reverses_between_preprocess_and_inference_delays(tmp_path):
-    pre_dominant = _run_synthetic(tmp_path / "pre", preprocess_delay=0.05,
-                                  inference_delay=0.002)
-    inf_dominant = _run_synthetic(tmp_path / "inf", preprocess_delay=0.002,
-                                  inference_delay=0.05)
+    pre_dominant = _run_synthetic(tmp_path / "pre", preprocess_delay=0.08,
+                                  inference_delay=0.004)
+    inf_dominant = _run_synthetic(tmp_path / "inf", preprocess_delay=0.004,
+                                  inference_delay=0.08)
     pre_m = pre_dominant["measurement"]
     inf_m = inf_dominant["measurement"]
     pre_ratio = pre_m["exclusive_ratio"]
@@ -388,7 +393,7 @@ def test_streaming_normal_completion_closes_measurement_interval(tmp_path):
     paths = _paths(tmp_path, 3)
     stats: dict = {}
     items = list(iter_tag_results(
-        _SyntheticTagger(preprocess_delay=0.01, inference_delay=0.01),
+        _SyntheticTagger(preprocess_delay=0.03, inference_delay=0.03),
         paths, batch_setting=1, workers_setting=1, stats=stats))
     assert [item.status for item in items] == ["success", "success", "success"]
     measurement = stats["measurement"]
@@ -555,6 +560,7 @@ def test_schema_validation_rejects_inconsistency_nan_and_broken_shapes(tmp_path)
     bad_rep_measurement["representative"]["measurement"] = copy.deepcopy(
         bad_rep_measurement["measurement"])
     bad_rep_measurement["representative"]["measurement"]["unmeasured"] = True
+    bad_rep_measurement["representative"]["measurement"]["unmeasured_reason"] = "injected"
     assert any("representative.measurement" in problem
                for problem in measure.validate_result_payload(bad_rep_measurement))
 
@@ -690,10 +696,16 @@ def test_stats_dict_reuse_measurement_matches_single_run(tmp_path):
         fresh_paths, thresholds={}, max_tags={}, batch_setting=1,
         workers_setting=1, hooks=_hooks(), stats=fresh_stats)
     fresh = fresh_stats["measurement"]
-    for key in ("decode_s", "resize_s", "normalize_s", "stack_s", "session_run_s",
-                "activate_s", "select_s", "preprocess_worker_s", "preprocess_total_s",
-                "inference_s", "postprocess_s"):
+    for key in ("decode_s", "resize_s", "normalize_s",
+                "preprocess_worker_s", "preprocess_total_s"):
         assert reused["stage_breakdown"][key] == fresh["stage_breakdown"][key]
+    for key in ("stack_s", "session_run_s", "activate_s", "select_s",
+                "inference_s", "postprocess_s"):
+        left = reused["stage_breakdown"][key]
+        right = fresh["stage_breakdown"][key]
+        assert abs(left - right) <= max(0.01, abs(right) * 0.5)
+    assert reused["stage_breakdown"]["inference_s"] < 1.0
+    assert reused["stage_breakdown"]["postprocess_s"] < 1.0
     assert reused["batch_distribution"] == fresh["batch_distribution"] == {
         "ok": {"1": 3}, "failed": {}}
     assert reused["failed_attempts"]["infer_calls"] == 3
