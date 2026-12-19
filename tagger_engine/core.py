@@ -701,6 +701,9 @@ class PreparedItem:
     error: BaseException | None = None
     load_s: float = 0.0
     preprocess_s: float = 0.0
+    decode_s: float = 0.0
+    resize_s: float = 0.0
+    normalize_s: float = 0.0
 
 
 def _shape_key(shape) -> str:
@@ -730,6 +733,15 @@ class _StageRecorder:
         self.stats[total_key] = float(self.stats.get(total_key, 0.0)) + value
         self.stats[count_key] = int(self.stats.get(count_key, 0)) + 1
         self.stats[f"{stage}_max_s"] = max(float(self.stats.get(f"{stage}_max_s", 0.0)), value)
+
+    def fail_stage(self, stage: str) -> None:
+        if self.stats is None:
+            return
+        by_stage = self.stats.get("infer_failed_by_stage")
+        if not isinstance(by_stage, dict):
+            by_stage = {}
+        by_stage[stage] = int(by_stage.get(stage, 0)) + 1
+        self.stats["infer_failed_by_stage"] = by_stage
 
     def finish(self, *, ok: bool, shape_key: str | None, real: int, padded: int) -> None:
         if self.stats is None:
@@ -887,67 +899,100 @@ class OnnxTagger:
             elif self._output_dtype_reason(_out_meta):
                 self.unsupported_reason = self._output_dtype_reason(_out_meta)
 
-    def prepare_batch_from_rgb_np(self, images: Sequence[NDArray[np.uint8]]) -> tuple[NDArray[np.float32], dict[str, NDArray[Any]]]:
+    def _prepare_batch_with_timings(
+        self,
+        images: Sequence[NDArray[np.uint8]],
+        timings: dict[str, float] | None = None,
+    ) -> tuple[NDArray[np.float32], dict[str, NDArray[Any]], float, float]:
+        """RGB 配列列を resize と normalize に分けて計時しつつバッチ化する。"""
         cfg = self.inference_config
         target_size = cfg.input_size
         preprocessed_images: list[NDArray[np.float32]] = []
         padding_masks: list[NDArray[np.bool_]] = []
         needs_padding_mask = "padding_mask" in cfg.extra_inputs
         resampling = resampling_filter(cfg.resampling)
+        resize_total = 0.0
+        normalize_total = 0.0
 
         for img_array in images:
-            image_pil = Image.fromarray(img_array)
-            w, h = image_pil.size
-            ratio = min(target_size / w, target_size / h)
-            # REQ-A6: int() 切り捨てだと極端なアスペクト比（長辺の 1/448 未満）で
-            # 短辺が 0 になり PIL が例外を出す。VLM 側と同じ round()＋最小1で揃える。
-            new_w = max(1, round(w * ratio))
-            new_h = max(1, round(h * ratio))
-            resized_image = image_pil.resize((new_w, new_h), resampling)
-            canvas = Image.new("RGB", (target_size, target_size), cfg.pad_color_rgb)
-            x_offset = (target_size - new_w) // 2
-            y_offset = (target_size - new_h) // 2
-            canvas.paste(resized_image, (x_offset, y_offset))
+            resize_start = perf_counter()
+            try:
+                image_pil = Image.fromarray(img_array)
+                w, h = image_pil.size
+                ratio = min(target_size / w, target_size / h)
+                # REQ-A6: int() 切り捨てだと極端なアスペクト比（長辺の 1/448 未満）で
+                # 短辺が 0 になり PIL が例外を出す。VLM 側と同じ round()＋最小1で揃える。
+                new_w = max(1, round(w * ratio))
+                new_h = max(1, round(h * ratio))
+                resized_image = image_pil.resize((new_w, new_h), resampling)
+                canvas = Image.new("RGB", (target_size, target_size), cfg.pad_color_rgb)
+                x_offset = (target_size - new_w) // 2
+                y_offset = (target_size - new_h) // 2
+                canvas.paste(resized_image, (x_offset, y_offset))
 
-            if needs_padding_mask:
-                mask = np.ones((target_size, target_size), dtype=np.bool_)
-                mask[y_offset:y_offset + new_h, x_offset:x_offset + new_w] = False
-                padding_masks.append(mask)
+                if needs_padding_mask:
+                    mask = np.ones((target_size, target_size), dtype=np.bool_)
+                    mask[y_offset:y_offset + new_h, x_offset:x_offset + new_w] = False
+                    padding_masks.append(mask)
 
-            img_np = np.asarray(canvas, dtype=np.float32)
-            if cfg.channel_order == "bgr":
-                img_np = img_np[:, :, ::-1]
-            if cfg.rescale_to_unit:
-                img_np = img_np / 255.0
+                img_np = np.asarray(canvas, dtype=np.float32)
+            finally:
+                elapsed = perf_counter() - resize_start
+                resize_total += elapsed
+                if timings is not None:
+                    timings["resize"] = float(timings.get("resize", 0.0)) + elapsed
 
-            if cfg.layout == "nhwc":
-                normalized = img_np
-                if cfg.normalize_mean is not None and cfg.normalize_std is not None:
-                    mean = np.asarray(cfg.normalize_mean, dtype=np.float32)
-                    std = np.asarray(cfg.normalize_std, dtype=np.float32)
-                    normalized = (normalized - mean) / std
-                normalized = normalized.astype(np.float32, copy=False)
-            else:
-                img_chw = img_np.transpose((2, 0, 1))
-                if cfg.normalize_mean is not None and cfg.normalize_std is not None:
-                    mean = np.asarray(cfg.normalize_mean, dtype=np.float32)
-                    std = np.asarray(cfg.normalize_std, dtype=np.float32)
-                    normalized = _normalize_np_chw(img_chw, mean, std)
+            normalize_start = perf_counter()
+            try:
+                if cfg.channel_order == "bgr":
+                    img_np = img_np[:, :, ::-1]
+                if cfg.rescale_to_unit:
+                    img_np = img_np / 255.0
+
+                if cfg.layout == "nhwc":
+                    normalized = img_np
+                    if cfg.normalize_mean is not None and cfg.normalize_std is not None:
+                        mean = np.asarray(cfg.normalize_mean, dtype=np.float32)
+                        std = np.asarray(cfg.normalize_std, dtype=np.float32)
+                        normalized = (normalized - mean) / std
+                    normalized = normalized.astype(np.float32, copy=False)
                 else:
-                    normalized = img_chw.astype(np.float32, copy=False)
-            preprocessed_images.append(normalized)
+                    img_chw = img_np.transpose((2, 0, 1))
+                    if cfg.normalize_mean is not None and cfg.normalize_std is not None:
+                        mean = np.asarray(cfg.normalize_mean, dtype=np.float32)
+                        std = np.asarray(cfg.normalize_std, dtype=np.float32)
+                        normalized = _normalize_np_chw(img_chw, mean, std)
+                    else:
+                        normalized = img_chw.astype(np.float32, copy=False)
+                preprocessed_images.append(normalized)
+            finally:
+                elapsed = perf_counter() - normalize_start
+                normalize_total += elapsed
+                if timings is not None:
+                    timings["normalize"] = float(timings.get("normalize", 0.0)) + elapsed
 
         extra_input_batches: dict[str, NDArray[Any]] = {}
-        if not preprocessed_images:
-            empty_shape = (0, target_size, target_size, 3) if cfg.layout == "nhwc" else (0, 3, target_size, target_size)
-            batch = np.empty(empty_shape, dtype=np.float32)
-        else:
-            batch = np.stack(preprocessed_images, axis=0)
-        if needs_padding_mask:
-            extra_input_batches["padding_mask"] = (
-                np.stack(padding_masks, axis=0) if padding_masks else np.empty((0, target_size, target_size), dtype=np.bool_)
-            )
-        return batch, extra_input_batches
+        stack_start = perf_counter()
+        try:
+            if not preprocessed_images:
+                empty_shape = (0, target_size, target_size, 3) if cfg.layout == "nhwc" else (0, 3, target_size, target_size)
+                batch = np.empty(empty_shape, dtype=np.float32)
+            else:
+                batch = np.stack(preprocessed_images, axis=0)
+            if needs_padding_mask:
+                extra_input_batches["padding_mask"] = (
+                    np.stack(padding_masks, axis=0) if padding_masks else np.empty((0, target_size, target_size), dtype=np.bool_)
+                )
+        finally:
+            elapsed = perf_counter() - stack_start
+            normalize_total += elapsed
+            if timings is not None:
+                timings["normalize"] = float(timings.get("normalize", 0.0)) + elapsed
+        return batch, extra_input_batches, resize_total, normalize_total
+
+    def prepare_batch_from_rgb_np(self, images: Sequence[NDArray[np.uint8]]) -> tuple[NDArray[np.float32], dict[str, NDArray[Any]]]:
+        batch, extra_inputs, _resize_s, _normalize_s = self._prepare_batch_with_timings(images)
+        return batch, extra_inputs
 
     def infer_batch_prepared(
         self,
@@ -1338,7 +1383,8 @@ class OnnxTagger:
         処理順序は現行の直列経路と同一（長パス変換して open → EXIF transpose →
         alpha 合成 → resize → 正規化）で、テンソル本体も現行のバッチ前処理を
         1枚分だけ通すため、直列経路の対応行と一致する。エラーは種別付きで
-        値として返し、ログ・会計はコーディネータが行う。
+        値として返し、ログ・会計はコーディネータが行う。段別時間として
+        decode / resize / normalize も記録する。
         """
         item = PreparedItem()
         load_start = perf_counter()
@@ -1349,26 +1395,35 @@ class OnnxTagger:
                 image = image.copy()
         except Exception as e:  # 読込・EXIF の失敗は「画像読込失敗」
             item.load_s = perf_counter() - load_start
+            item.decode_s = item.load_s
             item.error_kind = "load"
             item.error = e
             return item
         item.load_s = perf_counter() - load_start
+        item.decode_s = item.load_s
 
         preprocess_start = perf_counter()
+        timings: dict[str, float] = {"resize": 0.0, "normalize": 0.0}
         try:
+            rgb_start = perf_counter()
             background_rgb = self.inference_config.alpha_background_rgb
             if background_rgb is None:
                 rgb_image = image.convert("RGB")
             else:
                 rgb_image = flatten_alpha_to_rgb(image, background_rgb)
             rgb_array = np.asarray(rgb_image, dtype=np.uint8)
-            batch, extra_inputs = self.prepare_batch_from_rgb_np([rgb_array])
+            rgb_elapsed = perf_counter() - rgb_start
+            timings["resize"] = timings.get("resize", 0.0) + rgb_elapsed
+            batch, extra_inputs, _resize_s, _normalize_s = self._prepare_batch_with_timings(
+                [rgb_array], timings)
             item.tensor = batch[0]
             item.extra_inputs = {name: values[0] for name, values in extra_inputs.items()}
             item.nbytes = int(item.tensor.nbytes + sum(v.nbytes for v in item.extra_inputs.values()))
         except Exception as e:  # alpha 合成・resize・正規化の失敗は「推論失敗」
             item.error_kind = "inference"
             item.error = e
+        item.resize_s = float(timings.get("resize", 0.0))
+        item.normalize_s = float(timings.get("normalize", 0.0))
         item.preprocess_s = perf_counter() - preprocess_start
         return item
 
@@ -1468,6 +1523,7 @@ class OnnxTagger:
         shape_key = None
         padded = 0
         scores_out = None
+        current_stage = "stack"
         try:
             # 各段は try/finally で測る。段が途中で失敗しても、その段が使った時間を
             # 段別統計と inference_s / postprocess_s に残す（「失敗時も部分時間を
@@ -1479,18 +1535,22 @@ class OnnxTagger:
                 stage.add("stack", perf_counter() - t0)
             shape_key = _shape_key(batch.shape)
             padded = max(0, int(batch.shape[0]) - n_items)
+            current_stage = "session_run"
             t0 = perf_counter()
             try:
                 raw_scores = self._run_scores(batch, extras)
             finally:
                 stage.add("session_run", perf_counter() - t0)
+            current_stage = "validate"
             self._validate_score_shape(raw_scores, batch.shape[0])
             scores = raw_scores[:, :len(self.tags)] if raw_scores.shape[1] > len(self.tags) else raw_scores
+            current_stage = "activate"
             t0 = perf_counter()
             try:
                 activated = self._activate_scores(scores)
             finally:
                 stage.add("activate", perf_counter() - t0)
+            current_stage = "select"
             t0 = perf_counter()
             try:
                 results = self._postprocess_scores(activated, thresholds, max_tags)
@@ -1501,6 +1561,7 @@ class OnnxTagger:
                 # （infer_prepared_scores と同じ行・同じ形状）。
                 scores_out = np.array(activated[:n_items], dtype=np.float64, copy=True)
         except BaseException:
+            stage.fail_stage(current_stage)
             stage.finish(ok=False, shape_key=shape_key, real=n_items, padded=padded)
             raise
         stage.finish(ok=True, shape_key=shape_key, real=n_items, padded=padded)

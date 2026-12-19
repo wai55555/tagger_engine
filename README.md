@@ -203,11 +203,13 @@ if not cancelled:
   leaves the core in a known-safe state (a success or a GPU-unavailable
   restore) also clears the in-process ONNX Runtime import-failure cache so a
   later import retry can succeed after the core is restored. The loader adopts
-  an `onnxruntime` module from `sys.modules` only when it is complete (all
-  required attributes callable); a partially initialized module goes through
-  the normal import (waiting for the import lock) and is never cached, and an
-  import after external repair is retried instead of caching a failure
-  permanently. When the caller's `device` was omitted (implicit `auto`), the
+  an `onnxruntime` entry from `sys.modules` only when it is complete (all
+  required attributes callable; a non-module duck-typed object with those
+  callable attributes is also accepted) and attribute lookup never lets an
+  exception escape from the completion check; a partially initialized module
+  goes through the normal import (waiting for the import lock) and is never
+  cached, and an import after external repair is retried instead of caching a
+  failure permanently. When the caller's `device` was omitted (implicit `auto`), the
   captioner's CPU preparation does not record `cpu` as the device selection;
   the recorded device remains omitted so a later device-omitted
   `prepare_runtime`/`preload_gpu_dlls` still resolves by auto/manifest order
@@ -270,8 +272,10 @@ if not cancelled:
   `decoder_start_token_id` must be non-negative signed 64-bit integers (the
   parsed tokenizer's vocabulary range is checked at construction); `tasks`,
   when present, must be an object mapping task names to non-empty prompt
-  strings (`null` is rejected; omit it or use `{}` for no tasks); `default_task`
-  must be a string. The unused fields
+  strings (`null` is rejected; omit it or use `{}` for no tasks) and is exposed
+  as a read-only mapping, with `CaptionerConfig` hashable (the hash covers only
+  validated fields, so arbitrary values in the unused fields still hash);
+  `default_task` must be a string. The unused fields
   `image_seq_length`, `bos_token_id` and `pad_token_id` are not validated. The
   `preprocessor_config.json` is opened with `O_NONBLOCK`, checked as a regular
   file with `fstat` on the opened descriptor (closing the stat-to-open race),
@@ -282,12 +286,19 @@ if not cancelled:
   back to `bilinear`. The resampling name table is imported from the engine
   core's single definition. Role file duplicates are detected both by resolved
   path and by `(st_dev, st_ino)` for existing regular files (hardlinks are
-  rejected). All build/validation diagnostics are bounded and single-line:
-  displayed names are truncated to 100 characters, paths to 200, exception
-  details to 500, control characters are escaped, and list diagnostics show at
-  most five items plus a count; this covers unknown `model_id`/model type,
-  missing paths, unsafe/ambiguous names, invalid KV names, unknown manifest or
-  `model_files` keys, and tokenizer/ONNX Runtime exception text. The remaining
+  rejected), except that inode identity is ignored when `st_ino` is 0; a
+  tokenizer path that resolves to or shares an inode with a role file is
+  rejected in the same way. All build/validation diagnostics are bounded and
+  single-line: displayed names are truncated to 100 characters by scanning at
+  most the bounded prefix (never escaping a whole input first), paths to 200,
+  exception type names to 100 and exception details to 500, control characters
+  are escaped, and list diagnostics show at most five items plus a count; this
+  covers unknown `model_id`/model type, missing paths, unsafe/ambiguous names,
+  invalid KV names, unknown manifest or `model_files` keys, tokenizer/ONNX
+  Runtime exception text, and localized `get_string` text. Type-name and
+  stringification failures in diagnostics fall back to bounded names instead
+  of escaping. The parsed tokenizer vocabulary size is capped at 10,000,000
+  (larger values report a bounded `ImportError`). The remaining
   tokenizer files (`vocab.json`, `merges.txt`, `tokenizer_config.json`, …) are
   not read by this engine.
 - **Arguments and direct construction.** `build_captioner(model_id, models_root,
@@ -306,6 +317,15 @@ if not cancelled:
   path, and omitted values use the fixed layout under `config.model_dir`.
   Directly supplied model files and the tokenizer path must not be FIFOs or
   device files; existing non-regular files are rejected with `ValueError`.
+  `model_files` must be a mapping whose keys are the four role names and whose
+  values are paths, `tokenizer_path` and `base_dir` must be paths (a PathLike
+  returning bytes is rejected), and `get_string` must be callable when provided
+  (a falsey callable is kept, not replaced); all argument-type validation runs
+  before dependency checks so these errors raise `ValueError` even when the
+  extra is missing, while valid arguments with a missing dependency still
+  raise `ImportError`. Empty root strings and invalid root types make
+  `build_captioner` return a bounded `error` result instead of searching the
+  current directory or raising.
   Direct `intra_op_num_threads` is normalized and clamped like
   `build_captioner`'s `onnx_threads` rather than passed raw to ONNX Runtime.
   `CaptionerConfig` validates the same consumed fields at construction
@@ -319,29 +339,41 @@ if not cancelled:
   `ValueError`, not silently ignored) and rejects assigning the same resolved
   path or the same `(st_dev, st_ino)` inode to two roles. The four ONNX
   sessions are built after `tokenizer.json` is parsed, so a corrupt or missing
-  tokenizer fails before session construction; `tokenizer.from_file` exceptions
-  and invalid return values (missing callable `encode`/`decode`/`get_vocab_size`,
-  or a vocabulary size that is not a positive integer) are normalized into
-  `ImportError` with the original error preserved, as are lazy
-  `Tokenizer`/`from_file` attribute failures; then `eos_token_id` and
-  `decoder_start_token_id` are checked against the tokenizer vocabulary size.
+  tokenizer fails before session construction. The tokenizer file is opened
+  non-blocking, checked with `fstat` on the opened descriptor and read to bytes,
+  and the parsed bytes are supplied through `from_buffer` when available
+  (`tokenizers` 0.23.1), closing the stat-to-open FIFO swap for the pinned
+  tokenizer; `from_file` exceptions and invalid return values (missing callable
+  `encode`/`decode`/`get_vocab_size`, or a vocabulary size that is not a
+  positive integer within the cap) are normalized into `ImportError` with the
+  original error preserved, as are lazy `Tokenizer`/`from_file` attribute
+  failures; then `eos_token_id` and `decoder_start_token_id` are checked
+  against the tokenizer vocabulary size.
   For the decoder, the required base input names and the `logits` output must be
   present, and the KV layer indices must be canonical decimal strings (ASCII
   digits, no leading zero except `0`, at most 6 digits) and match
   `decoder_layers` exactly in both directions (extra KV layers are rejected).
-  For the other three sessions, the presence of the required input names is
-  checked (`pixel_values` for the vision encoder, `input_ids` for the embedding
-  session, and `inputs_embeds` plus `attention_mask` for the encoder). In
-  addition, comparable static integer dimensions and declared tensor types are
-  checked for the fixed contracts (`pixel_values` shape
+  For the other three sessions, the required input names are checked
+  (`pixel_values` for the vision encoder, `input_ids` for the embedding
+  session, and `inputs_embeds` plus `attention_mask` for the encoder) and the
+  three session outputs are checked too (image features, token embeddings and
+  encoder hidden state: float tensors with batch 1 and last dimension
+  `decoder_attention_heads * decoder_head_dim`). Variable-length sequence
+  dimensions (prompt, encoder/image sequence) must be symbolic/dynamic; a
+  static fixed or zero sequence dimension is rejected for inputs, while output
+  sequence dimensions must be symbolic or a positive static integer (zero is
+  rejected). In addition, comparable static integer dimensions and declared
+  tensor types are checked for the fixed contracts (`pixel_values` shape
   `[1, 3, image_size, image_size]` as float32, int64 token/attention ids,
   float embeddings with last dimension `decoder_attention_heads *
   decoder_head_dim` for encoder/decoder embeddings and encoder hidden states,
   bool `use_cache_branch`, KV batch/heads/head_dim and empty past length when
-  static, `logits` last dimension equal to the parsed tokenizer vocabulary
-  size when static, and float `logits`/`present.*`); static negative dimensions
-  and empty shape lists (rank 0) mismatch the expected rank, while symbolic /
-  `None` / dynamic dimensions and unknown types are skipped. Because ONNX
+  static, static logits shape `(1, 1, vocab)` where the sequence length is
+  fixed to 1, dynamic KV output sequence dimensions, and float
+  `logits`/`present.*`); static negative dimensions (including at otherwise
+  unconstrained positions) and empty shape lists (rank 0) mismatch the
+  expected rank, while symbolic / `None` dimensions and unknown types are
+  skipped. Because ONNX
   Runtime's Python API does not expose whether an extra graph input is optional,
   other extra input names (including non-KV decoder inputs) are not rejected.
   Any mismatch raises `ValueError` (which `build_captioner` reports as
@@ -349,9 +381,13 @@ if not cancelled:
   a non-string or blank task prompt before image preprocessing, rejects a
   prompt that encodes to zero tokens before running the vision encoder,
   validates the tokenizer's encode result (`.ids` must be a list/tuple of
-  integer ids in `[0, vocab_size)`), validates generated ids and the decode
-  result (must be `str`), and normalizes broken tokenizer encode/decode results
-  or exceptions into `ImportError`. ONNX Runtime import errors of any exception
+  integer ids in `[0, vocab_size)`), validates generated ids before they are fed
+  back into decoding and validates the decode result (must be `str`), and
+  normalizes broken tokenizer encode/decode results, invalid logits shapes or
+  exceptions into `ImportError`. Dynamic decoder logits must have the exact
+  runtime shape `(1, 1, vocab_size)` including batch 1, sequence length 1 and
+  the tokenizer vocabulary dimension (both smaller and larger vocabulary sizes
+  are rejected rather than silently truncating). ONNX Runtime import errors of any exception
   type are normalized into the missing-dependency `ImportError`.
   `CaptionerConfig`'s field names and defaults are part of the guaranteed
   Layer A surface (listed under Public API contract).
@@ -451,7 +487,9 @@ if not cancelled:
   可能にします。ONNX Runtime ローダーは必須属性が callable な完成モジュールだけを
   `sys.modules` から採用し、部分初期化モジュールは採用せず通常 import（import
   lock 待ち）に倒してキャッシュせず、外部修復後は import 失敗を恒久的にキャッシュ
-  せず再試行します。CPU 準備が false を返した場合は不明なコア状態のまま ONNX
+  せず再試行します。完成判定は必須属性が callable な完成オブジェクト（必須属性を
+  持つ非モジュールのダックタイピングも含む）だけを採用し、属性取得の例外は外へ
+  漏らさず不完全扱いにします。CPU 準備が false を返した場合は不明なコア状態のまま ONNX
   Runtime を import せず、`prepare_failure_reason()` を含む `RuntimeError` で
   構築を失敗させます。コア状態不明の失敗は再利用せず再試行します。
   DirectML/CUDA/CPU のいずれかで準備が成功済みなら、その状態を再利用して
@@ -498,7 +536,9 @@ if not cancelled:
   （subnormal std や商がオーバーフローする組は拒否）、`eos_token_id` /
   `decoder_start_token_id` は非負の符号付き 64-bit 整数（語彙範囲は構築時に
   解析済み tokenizer のサイズと照合）、`tasks` はある場合に文字列から空でない
-  文字列への dict（`null` は拒否、無指定か `{}` が空）、`default_task` は
+  文字列への dict（`null` は拒否、無指定か `{}` が空）で、読み取り専用として
+  公開し `CaptionerConfig` はハッシュ可能（hash は検証済みフィールドだけを対象と
+  するため未検証フィールドに任意値が入っても壊れない）、`default_task` は
   文字列。未使用の `image_seq_length` / `bos_token_id` / `pad_token_id` は
   検証しません。`preprocessor_config.json` は `O_NONBLOCK` で開いて `fstat` で
   開いた実体が通常ファイルであることを確認し（stat→open の差し替え競合を閉じる）、
@@ -507,11 +547,16 @@ if not cancelled:
   解析不能（深いネストの `RecursionError` や桁数超過の `ValueError` を含む）も
   `bilinear` にフォールバックします。resampling の許容名は core の単一表を
   import します。役割ファイル重複は解決パスと既存通常ファイルの
-  `(st_dev, st_ino)` の両方で検出し（hardlink も拒否）、全構築・検証診断は
-  単一行かつ有界（表示名 100 文字、パス 200 文字、例外詳細 500 文字に切り詰め、
-  制御文字を escape、一覧は先頭 5 件＋残件数。unknown `model_id`/model type、
-  欠落パス、安全でない/曖昧な名前、不正 KV 名、manifest/`model_files` 未知キー、
-  tokenizer/ONNX Runtime 例外文を含む）です。
+  `(st_dev, st_ino)` の両方で検出し（hardlink も拒否。`st_ino` が 0 の FS では
+  inode 判定を行わない）、役割ファイルと同じ解決パスまたは inode を指す
+  tokenizer パスも同様に拒否します。全構築・検証診断は単一行かつ有界（表示名
+  100 文字は上限までの先頭だけを走査して切り詰め、パス 200 文字、例外型名
+  100 文字、例外詳細 500 文字、制御文字を escape、一覧は先頭 5 件＋残件数。
+  unknown `model_id`/model type、欠落パス、安全でない/曖昧な名前、不正 KV 名、
+  manifest/`model_files` 未知キー、tokenizer/ONNX Runtime 例外文、`get_string`
+  由来文字列を含む）です。型名取得や例外文字列化が失敗しても既定の有界名へ
+  倒します。tokenizer の語彙サイズは 10,000,000 を上限とし、超過は有界な
+  `ImportError` にします。
 - **引数と直接構築**: `build_captioner(model_id, models_root, *, onnx_threads=0,
   resource_root=None, get_string=None, base_dir=None)` の `onnx_threads` は 4
   セッションの `intra_op_num_threads` 上限（0 は ORT 既定）、`resource_root` は
@@ -525,7 +570,13 @@ if not cancelled:
   `model_files` は役割ごとの ONNX パス、`tokenizer_path` は tokenizer パスの上書きで、
   省略時は `config.model_dir` 配下の固定配置）。直接渡すモデルファイルと
   tokenizer パスは FIFO・デバイスファイルを拒否し（既存の非通常ファイルは
-  `ValueError`）、直接指定の `intra_op_num_threads` も `build_captioner` の
+  `ValueError`）、`model_files` は 4 役割名をキーとするマッピングで値はパス必須、
+  `tokenizer_path` と `base_dir` はパス必須（bytes を返す PathLike は拒否）、
+  `get_string` は指定時に callable 必須（`__bool__` が False の callable も保持し、
+  不正は `ValueError`）。引数型検証は依存確認より前に実行するため extra 未導入でも
+  不正引数は `ValueError`、依存不足は従来どおり `ImportError` です。空文字の
+  ルートや不正型のルートは cwd を検索せず `build_captioner` の有界な `error`
+  結果で返します。直接指定の `intra_op_num_threads` も `build_captioner` の
   `onnx_threads` と同様に正規化・クランプします。`CaptionerConfig` は構築時に
   同じ消費フィールドを検証し（`max_new_tokens <= 0`、`image_size <= 0`、dict でない
   `tasks`、空の task prompt、未知の `resampling` 名、範囲外の token id 等は
@@ -536,8 +587,11 @@ if not cancelled:
   （未知キーは無言で無視せず `ValueError`）、同じ解決パスまたは同じ
   `(st_dev, st_ino)` inode を 2 役割に割り当てることも拒否します。4 セッションは
   `tokenizer.json` を解析した後に構築するため、破損・欠落した tokenizer は
-  セッション構築前に失敗します。`tokenizer.from_file` の例外と不正な戻り値
-  （callable な `encode`/`decode`/`get_vocab_size` の欠落、正の整数でない語彙
+  セッション構築前に失敗します。tokenizer ファイルは非ブロッキングで開いて
+  `fstat` で実体を確認しバイト列を読み、`from_buffer` が使える実装
+  （固定版 `tokenizers` 0.23.1）ではそのバイト列から解析して stat→open の
+  FIFO 差し替えを閉じます。`from_file` の例外と不正な戻り値（callable な
+  `encode`/`decode`/`get_vocab_size` の欠落、正の整数でない・上限超過の語彙
   サイズ）は元のエラーを保持して `ImportError` に正規化し、`Tokenizer` /
   `from_file` の遅延属性失敗も同様です。続いて `eos_token_id` /
   `decoder_start_token_id` を tokenizer の語彙サイズと照合します。decoder は必須の
@@ -545,23 +599,30 @@ if not cancelled:
   以外の先行ゼロなし・6 桁以下）で `decoder_layers` と両方向完全一致することを
   要求します（余剰 KV 層は拒否）。残り 3 セッション（vision encoder は
   `pixel_values`、embedding は `input_ids`、encoder は `inputs_embeds` と
-  `attention_mask`）は必須入力名の存在を構築時に照合します。さらに比較可能な
-  静的 int 次元と宣言 tensor 型を固定契約に照らして照合します
+  `attention_mask`）は必須入力名と 3 出力（image features / token embeddings /
+  encoder hidden state）を構築時に照合します。可変長の sequence 次元は入力では
+  symbolic/動的必須（固定値・0 は拒否）、出力では symbolic または正の静的値
+  （0 は拒否）とし、静的 logits は `(1, 1, vocab)`、present KV の系列次元は
+  動的必須です。さらに比較可能な静的 int 次元と宣言 tensor 型を固定契約に
+  照らして照合します
   （`pixel_values` は `[1, 3, image_size, image_size]` の float32、int64 の
   token/attention id、encoder/decoder の embedding と encoder hidden states の
   最終次元は `decoder_attention_heads * decoder_head_dim`、bool の
   `use_cache_branch`、静的なら KV の batch/heads/head_dim と past 長 0、静的なら
   `logits` 最終次元は解析済み tokenizer の語彙サイズ、float の
-  `logits`/`present.*`）。静的な負次元と空 shape リスト（rank 0）は期待 rank・
-  次元不一致として拒否し、symbolic/`None`/動的次元と未知の型は照合しません。
+  `logits`/`present.*`）。静的な負次元（制約の無い位置も含む）と空 shape リスト
+  （rank 0）は期待 rank・次元不一致として拒否し、symbolic/`None`/動的次元と
+  未知の型は照合しません。
   ONNX Runtime の Python API は余剰グラフ入力が任意入力かを区別できないため、
   その他の余剰入力名（decoder の非 KV 入力を含む）は拒否しません。不一致は
   `ValueError`（`build_captioner` では `kind="error"`、診断は短い一覧に上限）です。
   `generate` は非文字列・空・空白のみの task prompt を画像前処理前に拒否し、
   トークン 0 件に符号化される prompt も vision encoder 実行前に拒否します。
   tokenizer の encode 戻り値（`.ids` が `[0, vocab_size)` の int の list/tuple）、
-  生成 id、decode 戻り値（`str` 必須）も検証し、破損・例外は `ImportError` に
-  正規化します。ONNX Runtime の import も任意例外を欠落依存の `ImportError` に
+  生成 id（デコードで再利用する前に検証）、logits の実行時形状
+  `(1, 1, vocab_size)`（batch 1・seq 1・語彙次元完全一致。小さい側も拒否）、
+  decode 戻り値（`str` 必須）も検証し、破損・例外は `ImportError` に正規化します。
+  ONNX Runtime の import も任意例外を欠落依存の `ImportError` に
   正規化します。
   `CaptionerConfig` のフィールド名と既定値は層A の保証対象です
   （Public API contract を参照）。
@@ -679,21 +740,26 @@ may alter these names, their argument meanings/defaults, or their return values.
   constructor is `(config, get_string=None, intra_op_num_threads=0, *,
   model_files=None, tokenizer_path=None, base_dir=None)`; its `get_string`,
   `intra_op_num_threads`, and keyword-only `model_files`, `tokenizer_path` and
-  `base_dir` arguments are guaranteed (`model_files` maps a role to its ONNX
-  path and accepts only the four role keys, rejecting an unknown key or the
-  same resolved path/inode assigned to two roles with `ValueError`;
-  `tokenizer_path` overrides the tokenizer path; non-regular direct files are
-  rejected, direct `intra_op_num_threads` is normalized/clamped, and the config
-  argument must be a `CaptionerConfig` instance with a `pathlib.Path`
-  `model_dir`). `CaptionerConfig`'s
+  `base_dir` arguments are guaranteed (`model_files` must be a mapping from a
+  role to its ONNX path and accepts only the four role keys, rejecting an
+  unknown key, a non-path value, or the same resolved path/inode assigned to
+  two roles with `ValueError`; `tokenizer_path` overrides the tokenizer path
+  and is rejected when it resolves to or shares an inode with a role file;
+  non-regular direct files are rejected, direct `intra_op_num_threads` is
+  normalized/clamped, `get_string` must be callable when provided, `base_dir`
+  must be a path, and the config argument must be a `CaptionerConfig` instance
+  with a `pathlib.Path` `model_dir`). `CaptionerConfig`'s
   field names and defaults are fixed (model_dir, image_size, normalize_mean,
   normalize_std, image_seq_length, bos_token_id, eos_token_id, pad_token_id,
   decoder_start_token_id, max_new_tokens, decoder_layers,
   decoder_attention_heads, decoder_head_dim, tasks, default_task, resampling),
-  and direct construction validates the consumed fields with `ValueError` just
-  like the manifest path (including the six allowed resampling names,
-  non-empty task prompts, float32-safe normalize values and signed 64-bit
-  token ids).
+  with read-only `tasks` and a working hash over validated fields (unvalidated
+  fields never break hashing), and direct construction validates the consumed
+  fields with `ValueError` just like the manifest path (including the six
+  allowed resampling names, non-empty task prompts, float32-safe normalize
+  values and signed 64-bit token ids). Argument type validation runs before
+  dependency checks; PathLike values returning bytes and empty roots are
+  rejected, and a falsey callable `get_string` is retained.
   `build_captioner(model_id, models_root, *, onnx_threads=0, resource_root=None,
   get_string=None, base_dir=None)` builds a captioner on CPU only
   (`CPUExecutionProvider`; no `device` argument): `onnx_threads` caps the
@@ -718,8 +784,10 @@ may alter these names, their argument meanings/defaults, or their return values.
   CPU preparation aborts construction with the failure reason. An omitted
   device keeps its implicit-auto semantics (the captioner CPU preparation does
   not record `cpu` as the selected device). The ONNX Runtime loader adopts only
-  a complete module from `sys.modules` (partial initialization is never
-  cached) and retries after external repair. A DirectML core
+  a complete entry from `sys.modules` (required callable attributes; a
+  duck-typed non-module object is accepted, attribute lookup exceptions never
+  escape, partial initialization is never cached) and retries after external
+  repair. A DirectML core
   intended for a tagger in the same process (including `device="auto"`
   resolving to DirectML) must be prepared before building the captioner. `CaptionerBuildResult` carries `captioner`, `entry`, `reason`,
   `model_dir`, `kind`; `kind` uses the same `ok` / `missing` / `unknown_model` /
@@ -742,27 +810,40 @@ may alter these names, their argument meanings/defaults, or their return values.
   `preprocessor_config.json` (regular file verified after a non-blocking open
   with `fstat`, real read cap 64 KiB; missing/non-regular/replaced/oversized/
   unparseable or unknown falls back to `bilinear`). Duplicate role files are
-  detected by resolved path and by `(st_dev, st_ino)` hardlink identity. Token
-  ids are checked against the parsed tokenizer vocabulary at construction;
-  `tokenizer.from_file` exceptions and invalid return objects are normalized to
-  `ImportError`; `generate` validates encode `.ids` and decode string results
-  (normalizing failures to `ImportError`). For the other three sessions the
-  presence of required input names is checked (`pixel_values`, `input_ids`,
-  `inputs_embeds` plus `attention_mask`; extra inputs are not rejected) and
-  comparable static integer dimensions/tensor types are checked including the
-  hidden dimension (`decoder_attention_heads * decoder_head_dim`) and static
-  logits vocabulary size (empty shape lists/negative static dimensions fail
+  detected by resolved path and by `(st_dev, st_ino)` hardlink identity (inode
+  identity is skipped when st_ino is 0), and a tokenizer path sharing a
+  resolved path or inode with a role file is rejected. Tokenizer bytes are read
+  through a non-blocking open/fstat/read and parsed from buffer when supported,
+  closing the FIFO swap for the pinned tokenizer.
+  Token ids are checked against the parsed tokenizer vocabulary at construction
+  and the vocabulary size is capped at 10,000,000; `tokenizer.from_file`
+  exceptions and invalid return objects are normalized to `ImportError`;
+  `generate` validates encode `.ids`, generated ids before reuse, exact
+  runtime logits shape `(1, 1, vocab)` and decode string results (normalizing
+  failures to `ImportError`). For the other three sessions required input
+  names are checked (`pixel_values`, `input_ids`, `inputs_embeds` plus
+  `attention_mask`; extra inputs are not rejected) and the three session
+  outputs are checked with the same geometry; variable sequence dimensions must
+  be dynamic for inputs (fixed/zero static rejected) and dynamic or positive
+  for outputs (zero rejected); static logits use `(1, 1, vocab)` and present KV
+  sequence dimensions must be dynamic; comparable static integer dimensions
+  and tensor types including the hidden dimension
+  (`decoder_attention_heads * decoder_head_dim`) are checked (empty shape lists
+  and negative static dimensions, including at unconstrained positions, fail
   rank/dimension checks; symbolic/`None` dimensions and unknown types are
   skipped); the decoder KV layer indices must be canonical decimal names
   matching `decoder_layers` exactly in both directions (a mismatch is an
   error). A non-string/blank task prompt is rejected by `generate` before
   image preprocessing, and a prompt that encodes to zero tokens is rejected
   before the vision encoder runs. All diagnostics are bounded and single-line:
-  display names 100 characters, paths 200, exception details 500, control
-  characters escaped, list diagnostics at most five items plus a count. `Florence2Captioner`'s
+  display names 100 characters, paths 200, exception type names 100 and
+  exception details 500, control characters escaped, list diagnostics at most
+  five items plus a count. `Florence2Captioner`'s
   `generate(image, task_prompt, stop_checker=None)` is the single-image entry
   returning `(text, cancelled)` and polling `stop_checker` once per decoded
-  token; `cancelled=True` means `text` is a truncated fragment. Image loops,
+  token; generated ids are checked before reuse and invalid logits shapes are
+  rejected as `ImportError`; `cancelled=True` means `text` is a truncated
+  fragment. Image loops,
   file writes and stop UI remain in the caller; concurrent calls on one
   captioner instance are not guaranteed. The `tokenizers` dependency is only in
   the optional `captioner` extra (not the base install), and importing the
@@ -1404,16 +1485,258 @@ Fixed definitions:
   the comparison does not hold. `concurrent` / `score` modes stay on the GUI
   side, and DirectML conditions are excluded from `concurrent` comparisons.
 - **Coordinator time** is exclusive: `coordinator_<state>_s` for eligibility /
-  inference / write / wait / ask / other / teardown, plus `coordinator_total_s`.
-  Post-processing happens inside the inference call on the coordinator, so it is
-  not a separate state: `coordinator_postprocess_s` is recorded as a **subset of
-  `coordinator_inference_s`** (from the core's `postprocess_s`).
-  `head_blocked_s` and `budget_wait_s` are subsets of the wait time, measured
-  over the wait window itself (never before it, never including inference or
-  writes), and they are never added to the total. If a run is dominated by
-  `other` (> 10 %) or the states do not close to the wall clock, the run is
-  reported as unmeasured (`coordinator_unmeasured`) instead of publishing
-  partial values.
+  inference / postprocess / write / wait / ask / other / teardown, plus
+  `coordinator_total_s` for the whole call. `head_blocked_s` and `budget_wait_s`
+  are subsets of the wait time, measured over the wait window itself (never
+  before it, never including inference or writes), and they are never added to
+  the total. The **measurement interval** is from the first item submission to
+  the last result being fixed (streaming closes after the last delivered item is
+  consumed by the caller, or in the generator's close/break/islice cleanup when
+  all items have already been delivered; consumer processing time between
+  yields is included in the interval as `other`, symmetrically for the last item
+  as well); its wall clock (`measurement.wall_s`) is the denominator. Session
+  creation,
+  warm-up and startup are recorded separately (`session_create_s`,
+  `warmup_s`, `startup_s`) and stay outside the interval. Delivery,
+  finalisation, logging and progress callbacks are outside the `inference`
+  state; the exclusive `inference` state is aligned with the core's
+  stack + session.run time (activation + selection are reclassified into
+  `postprocess`; other call overhead is moved to `other`). If a reclassification
+  would move more time than the source state actually has, that scope is marked
+  unmeasured (`reclassify_overflow`) instead of silently truncating; the
+  whole-run and interval scopes track overflow separately, so a large
+  whole-run history cannot contaminate a clean interval (or vice versa).
+  The whole-run accounting is always published separately in
+  `full_accounting` (also aliased as `coordinator_full`) with its own
+  `unmeasured` flag and no stage-threshold block (thresholds apply to the
+  measurement interval only); `measurement.unmeasured` depends only on the
+  interval accounting. `coordinator_<state>_s` and
+  `coordinator_unmeasured_reason` are always written from the current run
+  (including unmeasured runs and `no_submission`), so reused stats dicts never
+  retain stale values from a previous run. A run with no submitted item has no
+  interval and both `measurement` and the coordinator flag report
+  `no_submission`. Streaming stop sweeps mark the interval `stream_stopped`
+  only when a cancelled item is actually produced: a stop after all remaining
+  results are already ready as success is a normal completion, and a stop or
+  error delivery before any submission reports `no_submission` rather than a
+  sweep reason. If a stopped streaming run is closed after receiving ready
+  successes but before the sweep has generated a cancelled item, teardown still
+  uses `stream_stopped` when cancelled items could have been generated (or when
+  the stop checker is already true at teardown, including before sweep setup),
+  not `teardown_before_last_result`, while a fully delivered all-ready run
+  remains normal completion. Errorize sweeps mark
+  `stream_errorized`; normal completion remains judged. The 5 % `other`
+  boundary, its unmeasured reason and `other_ratio_check_applies` are evaluated
+  from the same rounded `wall_s` and stored `other_ratio` (6 decimals) that the
+  payload contains. If `other` exceeds 5 % of the interval or the
+  interval states do not close to the interval wall (within
+  `max(1 % of wall, 100 µs)` rounding allowance), the measurement is marked
+  unmeasured with a reason and the stage thresholds are not judged
+  (`threshold_checks.judged = false`). The 50 ms minimum applies **only** to
+  the `other` ratio check (exactly 50 ms is judged, shorter runs are exempt);
+  the residual closure check always applies regardless of wall length. The
+  uninstrumented `raw_scores` fallback path (a tagger with
+  `infer_prepared_scores` + `_postprocess_scores` but no
+  `infer_prepared_with_scores`) is recorded as unmeasured with reason
+  `raw_scores_fallback_uninstrumented`. Even when a run is unmeasured, observed
+  fields such as `head_blocked_s`, `budget_wait_s`, `coordinator_postprocess_s`
+  and `queue_depth_max` are retained. Reusing a stats dict resets a common
+  per-run key set at every entry point (pipeline, serial fallback,
+  `collect_tag_results` before input `list()` validation, unsupported-model
+  path, streaming including unstarted close and input-type errors, and the
+  pipeline teardown): `preprocess_wall_s`,
+  `effective_batch`, `effective_workers`, `final_cap`, `failed_items`,
+  `fixed_batch_dim`, `measurement`, `halved`, `onnx_threads_setting` /
+  `onnx_threads_session`, coordinator/measurement keys, `stream` / `stream_*`
+  keys, `pixel_budget*` keys, and all stage/detail accumulators (`decode_*`,
+  `resize_*`, `normalize_*`, `stack_*`, `session_run_*`, `activate_*`,
+  `select_*`, `load_s`, `preprocess_worker_s`, `preprocess_s`,
+  `preprocess_total_s`, `inference_s`, `postprocess_s`,
+  `write_s`, `eligibility_s`, `infer_calls`, `infer_failed_calls`,
+  `inference_errors`, `batch_hist`, `shape_hist`, `infer_failed_by_stage`).
+  Serial fallbacks write their current values (`effective_batch=1`,
+  `effective_workers=1`, `final_cap=1`, current `failed_items` also via
+  `finally` when a callback/exception interrupts the loop), and entry errors
+  retain reset defaults (0 / absent).
+  Non-string stats keys are preserved safely. `preprocess_wall_s` is the span
+  from first submission to last collection, or to teardown when a submitted run
+  never collected, and is 0 only when no item was submitted.
+  `pixel_budget_oversize_active` is always present as a boolean when a
+  budget-capable run has a budget (false when not oversize) and is removed when
+  the current run has no budget; `coordinator_postprocess_s` is the whole-run
+  postprocess state total (the interval value is
+  `measurement.state_s.postprocess`).
+- **Stage judgement (double numerator)**: each interval measurement records
+  both `exclusive_ratio` (each exclusive state's seconds / interval wall) and
+  `second_indicator` = `(preprocess_total_s / workers) / interval wall`, where
+  `preprocess_total_s = decode_s + preprocess_worker_s` (decode is part of
+  preprocessing) and `preprocess_worker_s` is the summed resize + normalize
+  worker time. `stage_breakdown` records the `_s` values for `decode_s` /
+  `resize_s` / `normalize_s`, `stack_s` / `session_run_s`, and `activate_s` /
+  `select_s`, plus `preprocess_worker_s`, `preprocess_total_s`, `inference_s`,
+  `postprocess_s` and their `ratio_to_wall` map; the `_n` / `_avg_s` / `_max_s`
+  timers remain in `stats` / `stats_per_iteration`, not inside
+  `stage_breakdown` (the per-stage `_n` counts are stored in
+  `stage_breakdown.counts`; schema v4 requires the exact counts key set,
+  validates decode/resize/normalize count equality and bounds only those
+  image-unit stages by fixture count, and checks count identities:
+  `stack_n` equals `failed_attempts.infer_calls` and the total
+  `batch_distribution` (ok + failed) calls, `session_run_n` equals `stack_n`
+  minus stack failures, `activate_n` equals attempted calls before activate
+  (subtracting stack/session_run/validate failures), and `select_n` equals
+  `activate_n` minus activate failures. Inference/postprocess stage counts are
+  attempt-based, so split-retry runs may legitimately exceed the fixture image
+  count. `failed_attempts.by_stage` keys are limited to
+  `stack`/`session_run`/`validate`/`activate`/`select`, values must be
+  non-negative integers, and `sum(by_stage) == infer_failed_calls ==
+  batch_distribution failed total` (bad types are reported without raising).
+  `batch_distribution` keys must be canonical positive decimal integer strings
+  (no `0`, leading zero, sign or text) not exceeding effective batch, buckets
+  must be exactly `ok`/`failed`, `batch_distribution` must equal `batch_hist`,
+  and, because keys are positive, the weighted batch-size sum is automatically
+  at least the batch call count; its upper bound is `decode_n` without
+  failures (with failures bounded by
+  `decode_n + infer_failed_calls * effective_batch`). The fixture object and its
+  `count` are mandatory; every iteration's `files` count must equal
+  `fixture.count` and both form the preprocess-counts upper bound (so deleting
+  or inflating `fixture.count` cannot bypass the bound). Older schema payloads
+  (including schema v3 without counts) are rejected and must be **regenerated**;
+  offline backfilling of counts is not supported or documented as a migration
+  path.
+  Threshold checks compare inference >= 70 %, preprocess +
+  postprocess <= 15 % (second indicator + postprocess exclusive ratio), and
+  preprocess alone <= 25 % / <= 20 % (S1 after) against the second indicator.
+  Measurements also carry the condition and fixture fingerprints, environment
+  summary, `batch_distribution` (same shape as `batch_hist`), `queue_depth_max`,
+  `head_blocked_s`, and `failed_attempts` (calls, failed calls, item failures
+  and failed-stage attribution). The representative iteration rule is recorded
+  as `representative_definition`: 1 iteration uses that run; 2 use the larger
+  wall; 3 or more use the iteration closest to the median wall value (for an
+  even iteration count the median is the average of the two middle wall values,
+  and ties choose the earliest index). Ratio values are computed from the same
+  6-decimal rounded state and wall values used by the schema, so a ~0.2 ms
+  interval cannot fail validation from independent rounding. Result payloads
+  are schema validated before execution on `run --resume` targets, on CLI
+  `run` output, and on the `compare --current` input: missing/invalid keys
+  (including requested/applied conditions, `condition_clamped`,
+  `applied_condition_model`, `run.contract.condition` with matching provider,
+  `fixture.count`, `files` counts, `interval_closed`,
+  `other_ratio_check_applies` as a non-null boolean, and accepted unmeasured
+  reasons only with their preconditions: `interval_incomplete` requires an
+  open interval, `no_submission` requires an open zero-wall interval,
+  `other_ratio` requires the other rule to apply with ratio > 5 % (checked on
+  both stored and rounded recomputed ratio, consistency tolerance 2e-6),
+  `residual` requires an interval sum mismatch beyond tolerance,
+  `missing_stage_stats` requires zero stage counts, zero stage times and zero
+  `infer_calls` / `infer_failed_calls` / `inference_errors` / `failed_items`,
+  and `raw_scores_fallback_uninstrumented` requires zero inference/postprocess
+  stage counts and times), non-finite
+  numbers, inconsistent ratios or stage/residual accounting, canonical
+  representative definition/index, top/representative measurement mismatch,
+  iteration wall vs measurement wall, threshold mismatches, missing contract
+  fingerprints, or an interval state sum differing from `wall_s` by more than
+  `max(1 %, 100 µs)` exit non-zero (direct Python `compare()` /
+  `resume_check()` keep their primitive contract checks).
+  Top `effective.batch` / `effective.workers` are generated from the selected
+  representative iteration (so iterations with different effective values do
+  not conflict); `measurement.workers` must match the effective workers
+  recorded in the corresponding iteration (`iteration.effective_workers`, and
+  top `effective.workers` for the representative); effective workers must satisfy
+  `1 <= effective <= min(applied_condition.workers, 16)` (unsupported models
+  use 1). Effective batch must equal a non-null model fixed dimension (which
+  overrides applied/64 limits and is shared by all iterations) or, for dynamic
+  models, satisfy `1 <= effective.batch <= min(applied_condition.batch, 64)`
+  and match the representative iteration's `effective_batch`.
+  `effective.provider` must
+  match the mandatory `run.effective_provider` and
+  `environment.effective_provider`; the `effective.cell` key and
+  `run.contract.cell` are mandatory and must match. Generated payloads record
+  `provider_state` (`known` / `mixed` / `unknown`) at top level, in `run`, and
+  in `run.contract`; validation derives it from provider/cell when the
+  top-level key is absent, requires and matches `run.provider_state` when the
+  top-level key is present, and requires/matches `run.contract.provider_state`
+  when the top-level key is present or the contract includes
+  `node_assignment` (duplicates must agree; deleting both
+  `node_assignment` and `contract.provider_state` from a generated payload is
+  rejected). `node_assignment`, when present, must have a `providers` string
+  list and its `classes` / `effective_class` / `has_cpu_fallback` /
+  `gpu_classes` / `unknown_classes` / `mixed` fields must match a fresh
+  `node_assignment(providers)` recomputation; `unknown_classes` entries must
+  be unknown provider strings (non-strings and known classes are rejected).
+  Deleting only `node_assignment` is accepted when `contract.provider_state`
+  remains (documented limitation: the assignment evidence check applies when
+  the field is present). `known` requires a known effective provider and a
+  non-null cell matching its class; `mixed` requires a known effective
+  provider, a null cell, non-empty string `run.contract.provider_issues`, and
+  (when `node_assignment` is present) mixed/unknown-class/effective-class-
+  mismatch evidence; `unknown` requires an unknown effective provider, a null
+  cell, and non-empty string issues. Known payloads cannot carry
+  `node_assignment.mixed=true`, non-empty `unknown_classes`, or a
+  `mixed execution` issue. Provider issue entries must be non-empty strings.
+  Mixed/unknown-provider payloads are schema-valid even when
+  `measurement.unmeasured=false` (the run-success gate still rejects provider
+  issues separately). When both the condition provider and effective provider
+  name known classes, they must match, except that an exact recorded
+  `expected <condition-class> but effective is <effective-class>` issue (a
+  provider failure rejected by the success gate) is accepted for a known
+  provider mismatch as well; `auto` and unknown classes are skipped.
+  A condition mismatch without that recorded issue is rejected.
+  `condition_model` and `applied_condition_model` must agree with the
+  requested/applied batch/workers and the contract provider. A run marked
+  unmeasured must have a non-empty reason from the generated reason set, and
+  `interval_closed=false` requires `unmeasured=true`. Stage identities are
+  checked with rounding-derived and counts-bounded tolerances: inference and
+  postprocess equality and state-vs-stage use rounding tolerance, while
+  `preprocess_worker_s` vs `resize_s + normalize_s` allows 0.1 ms per validated
+  resize count plus 0.05 ms, and is still checked when a run is unmeasured
+  (except the explicitly uninstrumented raw_scores fallback). Iteration
+  `wall_s` is the measurement-interval wall (used for representative selection
+  and throughput), while the whole collect call wall is recorded as
+  `raw_wall_s`; `raw_wall_s` must be at least the interval wall (within 1 µs
+  rounding), at least the full-run `coordinator_total_s` from
+  `stats_per_iteration` when available, and at most that full-run wall +
+  `max(2 s, 50 %)` (falling back to interval wall + `max(2 s, 50 %)` when full
+  stats are absent). When `stats_per_iteration` is present, its length must
+  match `iterations`; if the key is omitted, validation falls back to the
+  interval-only anchors (per-iteration coordinator checks are skipped and
+  `raw_wall_s` uses the interval-wall upper bound). Each
+  `stats_per_iteration` entry must be an object with finite non-negative
+  `coordinator_total_s` >= interval wall that matches the sum of the
+  `coordinator_<state>_s` keys plus the recorded
+  `full_accounting.residual_s` (within unified tolerance). `full_accounting`
+  must be internally consistent in wall/state/residual, and its
+  `state_s.<state>` values are cross-checked state-by-state against
+  `coordinator_<state>_s`. A large legitimate teardown residual is accepted
+  while inflating `coordinator_total_s` alone is still rejected. The stored
+  `residual_s` must match `max(0, wall_s - state sum)` within the 6-decimal
+  rounding upper bound (`5.5e-6`), preventing boundary tampering such as
+  lowering `residual_s` by `1e-5` to push a 5.01 % `other` ratio to 4.99 %.
+  `fixed_batch_dim` is recorded at top level, `run.fixed_batch_dim`, every
+  iteration, and each `stats_per_iteration` entry; when the model has a fixed
+  dimension (`fixed_batch_dim` is non-null), those anchors are mandatory and
+  must match (for dynamic models the keys may be omitted, and are checked if
+  present). Using the full-run wall
+  as the upper-bound anchor allows legitimate slow teardown/GC/shutdown while
+  still rejecting arbitrary values. Sweep conditions are
+  clamped to the fixture: `batch <= image count` and
+  `workers <= floor(image count / batch)`; requested and applied batch/workers
+  are both recorded (`condition_clamped`), and `plan` deduplicates collapsed
+  conditions and reports them as duplicates. Invalid batch / workers /
+  fixture-count values are rejected with an error.
+  For stats-less collection shims (external/fake `collect_tag_results`
+  implementations that omit coordinator or measurement stats), `bench.py`
+  records explicit fallback anchors: a missing `coordinator_total_s` is filled
+  with the rounded iteration wall and all wall time attributed to
+  `coordinator_other_s` (other states 0), and any supplied
+  `full_accounting` / `coordinator_full` is dropped so the synthetic
+  allocation cannot conflict with the original full accounting. If a
+  `measurement` block already exists, its own `unmeasured` flag and stage data
+  are preserved unchanged (coordinator fallback alone does not mark a measured
+  interval unmeasured). A missing `measurement` is synthesized with
+  `state_s.other = wall_s`, zero residual and zero stage stats/errors, marked
+  `unmeasured=true` with reason `missing_stage_stats`; only this
+  missing-measurement fallback is marked unmeasured. Real pipeline stats are
+  used unchanged.
 - **Histograms**: `batch_hist` = `{"ok": {"4": n}, "failed": {...}}` and
   `shape_hist` = `{"real": {"Bx3xHxW": n}, "padded": {...}}` (padded rows are
   counted separately from real rows). `infer_calls` counts attempts including
@@ -1424,14 +1747,20 @@ Fixed definitions:
   `postprocess_s` = activate + select; the coordinator does not add them again
   (no double counting). Each stage is timed with `try/finally`, so the time a
   stage spent before failing is kept too (a slow `session.run` that raises still
-  shows up in `session_run_s`).
+  shows up in `session_run_s`). Preprocessing records `decode_*`, `resize_*`
+  and `normalize_*` in the worker (`decode` = open/EXIF/load, `resize` = RGB /
+  alpha conversion, resize and canvas paste, `normalize` = channel order,
+  scaling, mean/std, layout and batch stack). Failed inference attempts are
+  attributed to the failing stage in `infer_failed_by_stage` and summarised in
+  `failed_attempts`.
 - **Environment metadata** records OS / Python / NumPy / Pillow / ORT / logical
   CPUs / affinity / RAM / GPU identification, plus `physical_cpu` with the
   method that produced it. Physical cores are never derived from half the
   logical CPUs: when the OS API is unavailable the value is `null` and the
   source says `unavailable`. Session creation and warm-up are separate,
   out-of-interval keys and are **measured** by the bench (`session_create_s`
-  around tagger construction, `warmup_s` around the warm-up loop);
+  around tagger construction, `warmup_s` around the warm-up loop,
+  `startup_s` before construction);
   `environment.providers` holds the session's provider list, and the payload
   records the model-config **content** fingerprint plus the fingerprint of the
   tag CSV that `build_tagger` actually uses (the file named by
