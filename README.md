@@ -1504,7 +1504,7 @@ Fixed definitions:
   `full_accounting` (also aliased as `coordinator_full`) with its own
   `unmeasured` flag; `measurement.unmeasured` depends only on the interval
   accounting. If `other` exceeds 5 % of the interval or the interval states do
-  not close to the interval wall (within `max(1 % of wall, 10 µs)` rounding
+  not close to the interval wall (within `max(1 % of wall, 100 µs)` rounding
   allowance), the measurement is marked unmeasured with a reason and the stage
   thresholds are not judged (`threshold_checks.judged = false`). The ratio
   tests (`other` / residual) apply when the interval wall is at least 50 ms;
@@ -1537,7 +1537,7 @@ Fixed definitions:
   CLI `run` output, the `run --resume` target and the `compare --current`
   input: missing/invalid keys, non-finite numbers, inconsistent ratios,
   thresholds or fingerprints, or an interval state sum differing from `wall_s`
-  by more than `max(1 %, 10 µs)` exit non-zero (direct Python `compare()` /
+  by more than `max(1 %, 100 µs)` exit non-zero (direct Python `compare()` /
   `resume_check()` keep their primitive contract checks). Sweep conditions are
   clamped to the fixture: `batch <= image count` and
   `workers <= floor(image count / batch)`; requested and applied batch/workers

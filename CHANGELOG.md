@@ -19,7 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   reused stats dicts diff every stage key; the second indicator includes decode;
   exclusive inference excludes delivery/finalisation/log/progress; the 50 ms
   ratio boundary and even-count representative rule are documented and tested;
-  interval tolerance is unified to `max(1 %, 10 µs)`; reclassification overflow
+  interval tolerance is unified to `max(1 %, 100 µs)`; reclassification overflow
   becomes unmeasured; unmeasured runs keep observed subset/queue values; and
   invalid batch/workers/fixture counts are rejected.
 - 段別計測のレビュー修正: ストリーミングは最後の配送で区間を閉じ、区間の未計測判定が
@@ -29,7 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   適用。要求値と適用値の batch/workers を両方記録し、plan は縮小で重複した条件を
   排除して明示。stats dict 再利用時は全段別キーを差分化し、第二指標に decode を
   含め、排他 inference から配送・最終処分・ログ・進捗を除外。50ms 境界と偶数反復の
-  代表値規則を文書化・テスト化し、区間許容を `max(1%, 10µs)` に統一。付け替え量が
+  代表値規則を文書化・テスト化し、区間許容を `max(1%, 100µs)` に統一。付け替え量が
   実測を超えた場合は未計測とし、未計測でも観測済みの内数・キュー深度を保持。
   不正な batch/workers/fixture 件数はエラーにする。
 - Stage measurement for M1 fixed: coordinator states now include postprocess as
