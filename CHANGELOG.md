@@ -8,6 +8,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Stage measurement round-eight fixes: fixture must be an object with a
+  mandatory non-negative integer `count`; every iteration's `files` count must
+  match it and both form the counts upper bound so deleting or inflating the
+  count cannot widen it; counts are cross-checked with `batch_distribution`
+  (`stack_n` total, `session_run_n`, activate/select vs ok batches, and
+  `stack_n <= decode_n`); per-run reset keys now include
+  `effective_batch`/`effective_workers`/`final_cap`/`failed_items`/`stream*`
+  across serial, `collect_tag_results`, unsupported and entry-error paths;
+  `raw_wall_s` upper bound uses the full-run `coordinator_total_s` so slow
+  teardown remains valid; reason preconditions (`interval_incomplete`,
+  `no_submission`, `other_ratio`, `residual`) and effective batch/provider/cell
+  consistency are validated; and mutation tests cover top/iteration/
+  representative positions independently with direct cancelled/dropped asserts.
+- 段別計測の第8回レビュー修正: fixture を必須オブジェクトとし `count` を必須の
+  非負整数化。各反復の `files` 件数と一致させ、双方を counts 上限として削除・
+  水増しによる上限回避を防止。counts と `batch_distribution` の件数恒等式
+  （stack 合計、session_run、activate/select と成功バッチ、stack <= decode）を
+  照合。stats リセット対象に effective_batch/effective_workers/final_cap/
+  failed_items/stream 系を追加し、直列・collect_tag_results・非対応モデル・
+  入口エラー経路まで統一。`raw_wall_s` 上限は全体 `coordinator_total_s` 基準に
+  して遅い teardown を許容。未計測理由ごとの前提と effective の batch／
+  provider／cell 整合を検証。トップ／反復／代表の位置別変異テストと、停止掃引の
+  cancelled 未生成・未配送件数の直接検証を追加。
 - Stage measurement round-seven fixes: `measurement.workers` is validated
   against effective workers (`iteration.effective_workers` / top
   `effective.workers`) with the `1 <= effective <= min(applied, 16)` relation
