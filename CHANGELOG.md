@@ -8,6 +8,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Stage measurement round-eleven fixes: mixed and unknown provider payloads are
+  representable with a mandatory `provider_state` anchor (mixed/unknown allow a
+  null cell with non-empty `provider_issues` without forcing `unmeasured`);
+  `stats_per_iteration.coordinator_total_s` reconciles state totals plus
+  `full_accounting.residual_s` while single-field inflation stays rejected; the
+  stored residual rounding tolerance is tightened to `1e-5` to close
+  `other_ratio` boundary tampering; oversized `batch_distribution` keys are
+  rejected without integer-conversion crashes; broken `stats_per_iteration`
+  entries are reported; condition and effective provider classes must agree;
+  `missing_stage_stats` also requires `infer_calls=0`; `fixed_batch_dim`
+  anchors cover run and stats entries; isolated mutation tests cover remaining
+  validation sub-branches; and stale stats cleanup plus README now list
+  `preprocess_total_s` and the enumerated preprocessing keys consistently.
+- 段別計測の第11回レビュー修正: 混成・未知 provider payload を必須
+  `provider_state` アンカーで表現可能にし（mixed／unknown は null cell と
+  非空 `provider_issues` を許容し、未計測を強制しない）、
+  `stats_per_iteration.coordinator_total_s` を状態合計＋
+  `full_accounting.residual_s` で照合しつつ単独水増しを拒否。保存 residual の
+  丸め許容を `1e-5` に絞り other_ratio 境界の改ざんを遮断。巨大な
+  batch_distribution キーを整数変換例外なしで拒否し、壊れた
+  stats_per_iteration entry を problems 化。条件 provider と実効 provider の
+  クラス一致を検証し、`missing_stage_stats` に `infer_calls=0` を追加。
+  `fixed_batch_dim` アンカーを run・stats entry まで拡張し、残る検証
+  サブ分岐の孤立変異テストを追加。stale stats 全消去と README に
+  `preprocess_total_s` と列挙キーを反映。
 - Stage measurement round-ten fixes: `fixed_batch_dim` is recorded per
   payload/iteration and fixed-batch models validate effective batch against
   that fixed dimension instead of applied/64 limits (including >64 and

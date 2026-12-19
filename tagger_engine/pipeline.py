@@ -1571,7 +1571,7 @@ def _reset_per_run_stats(stats: dict | None) -> None:
         "measurement", "full_accounting", "head_blocked_s",
         "budget_wait_s", "queue_depth_max", "stopped_at", "stream",
         "halved", "onnx_threads_setting", "onnx_threads_session",
-        "load_s", "preprocess_worker_s", "preprocess_s",
+        "load_s", "preprocess_worker_s", "preprocess_s", "preprocess_total_s",
         "inference_s", "postprocess_s", "write_s", "eligibility_s",
         "infer_calls", "infer_failed_calls", "inference_errors",
         "batch_hist", "shape_hist", "infer_failed_by_stage",

@@ -1970,30 +1970,37 @@ def validate_result_payload(payload: Any) -> list[str]:
         eff_cell = effective_block.get("cell")
         if eff_cell is not None and eff_cell not in ("cpu", "cuda", "directml"):
             problems.append("effective.cell must be cpu/cuda/directml or null")
-        if eff_provider_class is not None:
+        provider_state = payload.get("provider_state")
+        if "provider_state" in payload:
+            if provider_state not in ("known", "mixed", "unknown"):
+                problems.append("provider_state must be known/mixed/unknown")
+        else:
+            if eff_provider_class is None:
+                provider_state = "unknown"
+            elif eff_cell is None:
+                provider_state = "mixed"
+            else:
+                provider_state = "known"
+        if provider_state == "known":
+            if eff_provider_class is None:
+                problems.append("provider_state known requires a known effective.provider")
             if eff_cell is None:
                 problems.append("effective.cell must be non-null for a known provider")
-            elif eff_cell != eff_provider_class:
+            elif eff_provider_class is not None and eff_cell != eff_provider_class:
                 problems.append("effective.cell does not match effective.provider")
-        elif eff_cell is not None:
-            problems.append("unknown effective.provider requires null effective.cell")
+        elif provider_state == "mixed":
+            if eff_cell is not None:
+                problems.append("provider_state mixed requires null effective.cell")
+        elif provider_state == "unknown":
+            if eff_provider_class is not None:
+                problems.append("provider_state unknown requires an unknown effective.provider")
+            if eff_cell is not None:
+                problems.append("provider_state unknown requires null effective.cell")
 
     measurement = payload.get("measurement")
     problems.extend(_validate_measurement(
         measurement, prefix="measurement", fixture_count=fixture_count,
         effective_batch=top_effective_batch))
-    if isinstance(effective_block, dict):
-        eff_provider_for_state = effective_block.get("provider")
-        eff_cell_for_state = effective_block.get("cell")
-        provider_class_for_state = (
-            classify_provider_tristate(eff_provider_for_state)
-            if isinstance(eff_provider_for_state, str) else None)
-        requires_unmeasured = (
-            provider_class_for_state is None or eff_cell_for_state is None)
-        if (requires_unmeasured and isinstance(measurement, dict)
-                and measurement.get("unmeasured") is not True):
-            problems.append(
-                "unknown effective.provider or null effective.cell requires unmeasured=true")
     if isinstance(measurement, dict):
         if measurement.get("condition_fingerprint") != top_condition_fp:
             problems.append("measurement.condition_fingerprint differs from top-level")
@@ -2012,6 +2019,19 @@ def validate_result_payload(payload: Any) -> list[str]:
         if not isinstance(contract, dict):
             problems.append("run.contract must be an object")
             contract = None
+        if "fixed_batch_dim" not in run:
+            if top_fixed_batch_dim is not None:
+                problems.append("run.fixed_batch_dim is required")
+        else:
+            run_fixed_raw = run.get("fixed_batch_dim")
+            if run_fixed_raw is None:
+                if top_fixed_batch_dim is not None:
+                    problems.append("run.fixed_batch_dim differs from top-level")
+            elif (isinstance(run_fixed_raw, bool) or not isinstance(run_fixed_raw, int)
+                  or run_fixed_raw <= 0):
+                problems.append("run.fixed_batch_dim must be a positive integer or null")
+            elif run_fixed_raw != top_fixed_batch_dim:
+                problems.append("run.fixed_batch_dim differs from top-level")
     iterations: list[Any] = []
     if isinstance(effective_block, dict):
         eff_provider = effective_block.get("provider")
@@ -2033,11 +2053,37 @@ def validate_result_payload(payload: Any) -> list[str]:
             elif (isinstance(eff_provider, str) and eff_provider
                     and eff_provider != env_provider):
                 problems.append("effective.provider does not match environment.effective_provider")
+        if provider_state in ("mixed", "unknown") and contract is not None:
+            issues_raw = contract.get("provider_issues")
+            if not isinstance(issues_raw, list) or not issues_raw:
+                problems.append(
+                    "provider_state mixed/unknown requires non-empty run.contract.provider_issues")
         if contract is not None:
             if "cell" not in contract:
                 problems.append("run.contract.cell is required")
             elif eff_cell != contract.get("cell"):
                 problems.append("effective.cell does not match run.contract.cell")
+            cond = contract.get("condition")
+            if isinstance(cond, dict):
+                cond_class = classify_provider_tristate(cond.get("provider"))
+                eff_provider_raw = (
+                    effective_block.get("provider") if isinstance(effective_block, dict) else None)
+                eff_class = (classify_provider_tristate(eff_provider_raw)
+                             if isinstance(eff_provider_raw, str) else None)
+                if (cond_class is not None and eff_class is not None
+                        and cond_class != eff_class):
+                    mixed_mismatch_recorded = False
+                    if provider_state == "mixed":
+                        issues_list = contract.get("provider_issues")
+                        expected_issue = (
+                            f"expected {cond_class} but effective is {eff_class}")
+                        mixed_mismatch_recorded = (
+                            isinstance(issues_list, list)
+                            and any(isinstance(issue, str) and issue == expected_issue
+                                    for issue in issues_list))
+                    if not mixed_mismatch_recorded:
+                        problems.append(
+                            "condition provider class does not match effective provider class")
     if contract is not None:
         cond_fp = contract.get("condition_fingerprint")
         if not isinstance(cond_fp, str) or not cond_fp:
@@ -2083,34 +2129,112 @@ def validate_result_payload(payload: Any) -> list[str]:
                 entry_stats: Any = None
                 if isinstance(stats_per_iteration, list) and index < len(stats_per_iteration):
                     entry_stats = stats_per_iteration[index]
-                    if isinstance(entry_stats, dict):
-                        iter_full_wall = _number_value(entry_stats.get("coordinator_total_s"))
-                if iter_full_wall is not None:
-                    if iter_full_wall < 0:
+                    if not isinstance(entry_stats, dict):
                         problems.append(
-                            f"{prefix}.stats_per_iteration.coordinator_total_s must be non-negative")
+                            f"{prefix}.stats_per_iteration entry must be an object")
                     else:
-                        if wall_num is not None and iter_full_wall < wall_num - 1e-6:
+                        if "coordinator_total_s" not in entry_stats:
                             problems.append(
-                                f"{prefix}.coordinator_total_s is smaller than wall_s")
-                        coord_total = 0.0
-                        coord_ok = True
-                        if isinstance(entry_stats, dict):
-                            for state in COORDINATOR_STATES:
-                                state_value = _number_value(
-                                    entry_stats.get(stats_totals_key(state)))
-                                if state_value is None or state_value < 0:
+                                f"{prefix}.stats_per_iteration.coordinator_total_s is required")
+                        else:
+                            iter_full_wall = _number_value(
+                                entry_stats.get("coordinator_total_s"))
+                            if iter_full_wall is None or iter_full_wall < 0:
+                                problems.append(
+                                    f"{prefix}.stats_per_iteration.coordinator_total_s "
+                                    "must be a finite non-negative number")
+                                iter_full_wall = None
+                        if "fixed_batch_dim" not in entry_stats:
+                            if top_fixed_batch_dim is not None:
+                                problems.append(
+                                    f"{prefix}.stats_per_iteration.fixed_batch_dim is required")
+                        else:
+                            stats_fixed_raw = entry_stats.get("fixed_batch_dim")
+                            if stats_fixed_raw is not None:
+                                if (isinstance(stats_fixed_raw, bool)
+                                        or not isinstance(stats_fixed_raw, int)
+                                        or stats_fixed_raw <= 0):
                                     problems.append(
-                                        f"{prefix}.stats_per_iteration."
-                                        f"{stats_totals_key(state)} is required")
-                                    coord_ok = False
-                                else:
-                                    coord_total += state_value
-                        if coord_ok and abs(coord_total - iter_full_wall) > interval_sum_tolerance_s(
-                                iter_full_wall):
+                                        f"{prefix}.stats_per_iteration.fixed_batch_dim "
+                                        "must be a positive integer or null")
+                                elif stats_fixed_raw != top_fixed_batch_dim:
+                                    problems.append(
+                                        f"{prefix}.stats_per_iteration.fixed_batch_dim "
+                                        "differs from top-level")
+                            elif top_fixed_batch_dim is not None:
+                                problems.append(
+                                    f"{prefix}.stats_per_iteration.fixed_batch_dim "
+                                    "differs from top-level")
+                if iter_full_wall is not None:
+                    if wall_num is not None and iter_full_wall < wall_num - 1e-6:
+                        problems.append(
+                            f"{prefix}.coordinator_total_s is smaller than wall_s")
+                    coord_total = 0.0
+                    coord_ok = True
+                    if isinstance(entry_stats, dict):
+                        for state in COORDINATOR_STATES:
+                            state_value = _number_value(
+                                entry_stats.get(stats_totals_key(state)))
+                            if state_value is None or state_value < 0:
+                                problems.append(
+                                    f"{prefix}.stats_per_iteration."
+                                    f"{stats_totals_key(state)} is required")
+                                coord_ok = False
+                            else:
+                                coord_total += state_value
+                    residual_for_anchor = 0.0
+                    if isinstance(entry_stats, dict) and "full_accounting" in entry_stats:
+                        full_acct = entry_stats.get("full_accounting")
+                        if not isinstance(full_acct, dict):
                             problems.append(
-                                f"{prefix}.coordinator_total_s does not match "
-                                "coordinator state sum")
+                                f"{prefix}.stats_per_iteration.full_accounting must be an object")
+                        else:
+                            full_wall = _number_value(full_acct.get("wall_s"))
+                            full_res = _number_value(full_acct.get("residual_s"))
+                            full_states = full_acct.get("state_s")
+                            if full_wall is None or full_wall < 0:
+                                problems.append(
+                                    f"{prefix}.stats_per_iteration.full_accounting.wall_s "
+                                    "must be a finite non-negative number")
+                            elif abs(full_wall - iter_full_wall) > max(
+                                    1e-6, abs(iter_full_wall) * 1e-6):
+                                problems.append(
+                                    f"{prefix}.stats_per_iteration.full_accounting.wall_s "
+                                    "differs from coordinator_total_s")
+                            if full_res is None or full_res < 0:
+                                problems.append(
+                                    f"{prefix}.stats_per_iteration.full_accounting.residual_s "
+                                    "must be a finite non-negative number")
+                            else:
+                                residual_for_anchor = full_res
+                                full_sum = 0.0
+                                full_ok = isinstance(full_states, dict)
+                                if not isinstance(full_states, dict):
+                                    problems.append(
+                                        f"{prefix}.stats_per_iteration.full_accounting.state_s "
+                                        "must be an object")
+                                else:
+                                    for state in COORDINATOR_STATES:
+                                        sv = _number_value(full_states.get(state))
+                                        if sv is None or sv < 0:
+                                            problems.append(
+                                                f"{prefix}.stats_per_iteration.full_accounting."
+                                                f"state_s.{state} is required")
+                                            full_ok = False
+                                        else:
+                                            full_sum += sv
+                                if (full_ok and full_wall is not None
+                                        and abs(full_sum + full_res - full_wall)
+                                        > interval_sum_tolerance_s(full_wall)):
+                                    problems.append(
+                                        f"{prefix}.stats_per_iteration.full_accounting "
+                                        "state sum + residual does not match wall_s")
+                    if coord_ok and abs(
+                            coord_total + residual_for_anchor - iter_full_wall
+                    ) > interval_sum_tolerance_s(iter_full_wall):
+                        problems.append(
+                            f"{prefix}.coordinator_total_s does not match "
+                            "coordinator state sum + residual")
                 raw_wall_num = _number_value(iteration.get("raw_wall_s"))
                 if raw_wall_num is None or raw_wall_num < 0:
                     problems.append(f"{prefix}.raw_wall_s must be a finite non-negative number")
@@ -2355,7 +2479,8 @@ def _validate_measurement(measurement: Any, *, prefix: str,
         problems.append(f"{prefix}.residual_s must be a finite non-negative number")
     elif wall_value is not None and state_ok:
         expected_residual = round(max(0.0, wall_value - state_total), 6)
-        residual_tol = max(1e-4, abs(wall_value) * 1e-4)
+        # 6 桁丸め（8 状態で最大約 4e-6）だけを許す。
+        residual_tol = 1e-5
         if abs(residual_value - expected_residual) > residual_tol:
             problems.append(
                 f"{prefix}.residual_s does not match wall_s - state_s total")
@@ -2534,12 +2659,18 @@ def _validate_measurement(measurement: Any, *, prefix: str,
                         "must be a positive decimal integer string")
                     batch_valid = False
                     continue
-                batch_size = int(key)
-                if effective_batch is not None and batch_size > effective_batch:
+                batch_bound = (
+                    effective_batch if effective_batch is not None and effective_batch > 0
+                    else MAX_EFFECTIVE_BATCH)
+                bound_text = str(batch_bound)
+                if (len(key) > len(bound_text)
+                        or (len(key) == len(bound_text) and key > bound_text)):
                     problems.append(
-                        f"{prefix}.batch_distribution.{bucket} key {key} "
-                        "exceeds effective batch")
+                        f"{prefix}.batch_distribution.{bucket} key "
+                        f"exceeds effective batch {batch_bound}")
                     batch_valid = False
+                    continue
+                batch_size = int(key)
                 if isinstance(count, bool) or not isinstance(count, int) or count < 0:
                     problems.append(
                         f"{prefix}.batch_distribution.{bucket}.{key} "
@@ -2641,6 +2772,12 @@ def _validate_measurement(measurement: Any, *, prefix: str,
                         problems.append(
                             f"{prefix}.unmeasured_reason missing_stage_stats requires "
                             "zero stage counts")
+                    if (unmeasured is True and reason == "missing_stage_stats"
+                            and failed_valid and isinstance(failed, dict)
+                            and failed.get("infer_calls") != 0):
+                        problems.append(
+                            f"{prefix}.unmeasured_reason missing_stage_stats requires "
+                            "infer_calls=0")
                     if (unmeasured is True and reason == "raw_scores_fallback_uninstrumented"
                             and (any(counts[key] != 0 for key in
                                      ("stack_n", "session_run_n", "activate_n", "select_n"))
@@ -2683,10 +2820,6 @@ def _validate_measurement(measurement: Any, *, prefix: str,
                             problems.append(
                                 f"{prefix}.stage_breakdown.counts activate/select "
                                 "do not match batch_distribution ok total")
-                        if batch_weighted < stack_n:
-                            problems.append(
-                                f"{prefix}.batch_distribution weighted sum is smaller "
-                                "than batch call count")
                         if failed_valid and infer_failed_value is not None:
                             if infer_failed_value == 0:
                                 if batch_weighted > decode_n:

@@ -382,6 +382,12 @@ def run_condition(condition: Condition, *, model_id: str, models_root: Path,
             f"tagger effective_provider is {effective_class} but the session's first "
             f"provider is {session_class}")
     cell = measure.provider_cell(effective, mixed=mixed)
+    if effective_class is None:
+        provider_state = "unknown"
+    elif mixed:
+        provider_state = "mixed"
+    else:
+        provider_state = "known"
 
     warmup_start = time.perf_counter()
     for _ in range(max(0, int(condition.warmup))):
@@ -427,7 +433,6 @@ def run_condition(condition: Condition, *, model_id: str, models_root: Path,
             )
         wall_s = time.perf_counter() - started
         per_file = _serialize_results(collected, images, root=images_root)
-        stats_per_iteration.append(json.loads(json.dumps(stats)))
         iteration_wall_s = round(wall_s, 6)
         measurement_block = stats.get("measurement") if isinstance(stats, dict) else None
         if isinstance(measurement_block, dict) and isinstance(
@@ -441,6 +446,19 @@ def run_condition(condition: Condition, *, model_id: str, models_root: Path,
                 or not isinstance(iteration_fixed_dim, int)
                 or iteration_fixed_dim <= 0):
             iteration_fixed_dim = None
+        stats_copy = (
+            json.loads(json.dumps(stats)) if isinstance(stats, dict) else {})
+        if "fixed_batch_dim" not in stats_copy:
+            stats_copy["fixed_batch_dim"] = iteration_fixed_dim
+        if "coordinator_total_s" not in stats_copy:
+            # 外部計測入口のフォールバック: 区間 wall と整合する全体会計を置く
+            # （measurement は missing_stage_stats で未計測のまま）。
+            fallback_total = round(iteration_wall_s, 6)
+            stats_copy["coordinator_total_s"] = fallback_total
+            for state in measure.COORDINATOR_STATES:
+                stats_copy[measure.stats_totals_key(state)] = (
+                    fallback_total if state == "other" else 0.0)
+        stats_per_iteration.append(stats_copy)
         iteration = {
             "wall_s": iteration_wall_s,
             "raw_wall_s": round(wall_s, 6),
@@ -503,6 +521,7 @@ def run_condition(condition: Condition, *, model_id: str, models_root: Path,
         "cell": cell,
         "provider_issues": issues,
         "node_assignment": assignment,
+        "provider_state": provider_state,
         "condition": {
             "provider": condition.provider,
             "batch": applied_condition.batch,
@@ -556,9 +575,9 @@ def run_condition(condition: Condition, *, model_id: str, models_root: Path,
             }
             base = measure.complete_measurement(
                 base,
-                stage_stats=iteration_stats if isinstance(iteration_stats, dict) else {},
+                stage_stats={},
                 workers=iteration.get("effective_workers") or condition.workers or 1,
-                preprocess_worker_s=float((iteration_stats or {}).get("preprocess_worker_s", 0.0) or 0.0),
+                preprocess_worker_s=0.0,
                 queue_depth_max=int((iteration_stats or {}).get("queue_depth_max", 0) or 0),
                 head_blocked_s=float((iteration_stats or {}).get("head_blocked_s", 0.0) or 0.0),
             )
@@ -602,6 +621,7 @@ def run_condition(condition: Condition, *, model_id: str, models_root: Path,
         "provider": condition.provider,
         "mode": mode,
         "effective_provider": effective,
+        "provider_state": provider_state,
         "effective_batch": representative_iteration.get("effective_batch"),
         "effective_workers": representative_iteration.get("effective_workers"),
         "fixed_batch_dim": representative_iteration.get("fixed_batch_dim"),
@@ -658,6 +678,7 @@ def build_payload(condition: Condition, run: dict[str, Any], *, images: list,
         "model_id": model_id,
         "condition_model": condition.key,
         "fixed_batch_dim": run.get("fixed_batch_dim"),
+        "provider_state": run.get("provider_state"),
         "condition_fingerprint": condition_fp or str(
             (run.get("contract") or {}).get("condition_fingerprint") or ""),
         "requested_condition": requested_condition_block,

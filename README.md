@@ -1550,7 +1550,8 @@ Fixed definitions:
   `onnx_threads_session`, coordinator/measurement keys, `stream` / `stream_*`
   keys, `pixel_budget*` keys, and all stage/detail accumulators (`decode_*`,
   `resize_*`, `normalize_*`, `stack_*`, `session_run_*`, `activate_*`,
-  `select_*`, `load_s`, `preprocess_*_s`, `inference_s`, `postprocess_s`,
+  `select_*`, `load_s`, `preprocess_worker_s`, `preprocess_s`,
+  `preprocess_total_s`, `inference_s`, `postprocess_s`,
   `write_s`, `eligibility_s`, `infer_calls`, `infer_failed_calls`,
   `inference_errors`, `batch_hist`, `shape_hist`, `infer_failed_by_stage`).
   Serial fallbacks write their current values (`effective_batch=1`,
@@ -1592,8 +1593,9 @@ Fixed definitions:
   `batch_distribution` keys must be canonical positive decimal integer strings
   (no `0`, leading zero, sign or text) not exceeding effective batch, buckets
   must be exactly `ok`/`failed`, `batch_distribution` must equal `batch_hist`,
-  and the weighted batch-size sum must be >= batch calls and, without
-  failures, <= `decode_n` (with failures bounded by
+  and, because keys are positive, the weighted batch-size sum is automatically
+  at least the batch call count; its upper bound is `decode_n` without
+  failures (with failures bounded by
   `decode_n + infer_failed_calls * effective_batch`). The fixture object and its
   `count` are mandatory; every iteration's `files` count must equal
   `fixture.count` and both form the preprocess-counts upper bound (so deleting
@@ -1625,7 +1627,7 @@ Fixed definitions:
   `other_ratio` requires the other rule to apply with ratio > 5 % (checked on
   both stored and rounded recomputed ratio, consistency tolerance 2e-6),
   `residual` requires an interval sum mismatch beyond tolerance,
-  `missing_stage_stats` requires zero stage counts, and
+  `missing_stage_stats` requires zero stage counts and `infer_calls=0`, and
   `raw_scores_fallback_uninstrumented` requires zero inference/postprocess
   stage counts and times), non-finite
   numbers, inconsistent ratios or stage/residual accounting, canonical
@@ -1648,9 +1650,15 @@ Fixed definitions:
   representative iteration's `effective_batch`. `effective.provider` must
   match the mandatory `run.effective_provider` and
   `environment.effective_provider`; the `effective.cell` key and
-  `run.contract.cell` are mandatory and must match; known providers require a
-  non-null cell matching the provider class, while unknown provider or null
-  cell requires the measurement to be unmeasured.
+  `run.contract.cell` are mandatory and must match. Generated payloads record
+  the top-level `provider_state` (`known` / `mixed` / `unknown`; validation
+  derives it from the provider/cell when absent): `known` requires a known
+  provider and a non-null cell matching its class; `mixed` and `unknown`
+  require a null cell and non-empty `run.contract.provider_issues`.
+  Mixed/unknown-provider payloads are schema-valid even when
+  `measurement.unmeasured=false` (the run-success gate still rejects provider
+  issues separately). When both the condition provider and effective provider
+  name known classes, they must match (`auto` and unknown classes are skipped).
   `condition_model` and `applied_condition_model` must agree with the
   requested/applied batch/workers and the contract provider. A run marked
   unmeasured must have a non-empty reason from the generated reason set, and
@@ -1667,9 +1675,20 @@ Fixed definitions:
   `stats_per_iteration` when available, and at most that full-run wall +
   `max(2 s, 50 %)` (falling back to interval wall + `max(2 s, 50 %)` when full
   stats are absent). `stats_per_iteration` length must match iterations; when
-  `coordinator_total_s` is present it must be >= interval wall and match the
-  sum of the `coordinator_<state>_s` keys in that stats entry (within unified
-  tolerance), so the anchor itself cannot be inflated. Using the full-run wall
+  `stats_per_iteration` entries are objects with finite non-negative
+  `coordinator_total_s`; it must be >= interval wall and match the sum of the
+  `coordinator_<state>_s` keys plus the recorded
+  `full_accounting.residual_s` (within unified tolerance), with internal
+  `full_accounting` wall/state/residual consistency. A large legitimate
+  teardown residual is accepted while inflating `coordinator_total_s` alone is
+  still rejected. The stored `residual_s` must match
+  `max(0, wall_s - state sum)` within rounding of its 6-decimal fields
+  (`1e-5`), preventing boundary tampering such as lowering `residual_s` to
+  push a 5.2 % `other` ratio to 5.0 %. `fixed_batch_dim` is recorded at top
+  level, `run.fixed_batch_dim`, every iteration, and each
+  `stats_per_iteration` entry; when the model has a fixed dimension
+  (`fixed_batch_dim` is non-null), those anchors are mandatory and must match.
+  Using the full-run wall
   as the upper-bound anchor allows legitimate slow teardown/GC/shutdown while
   still rejecting arbitrary values. Sweep conditions are
   clamped to the fixture: `batch <= image count` and

@@ -760,3 +760,43 @@ def test_stream_collected_statuses_use_the_batch_vocabulary(tmp_path, monkeypatc
     assert comparison["ok"] is True
     assert comparison["comparison"]["status_diff"] == 0
     assert comparison["comparison"]["agreement"] == 1.0
+
+
+def test_generated_mixed_and_unknown_provider_payloads_validate(tmp_path, monkeypatch):
+    """混成・未知 provider の実生成 payload がスキーマ検証を通る。"""
+    images = _write_images(tmp_path / "imgs", 1)
+    _fake_run(monkeypatch)
+    cases = [
+        (
+            SimpleNamespace(
+                session=SimpleNamespace(
+                    get_providers=lambda: ["DmlExecutionProvider", "CPUExecutionProvider"]),
+                effective_provider="CPUExecutionProvider",
+                model_path=Path("model.onnx"),
+            ),
+            bench.Condition(provider="directml", iterations=1),
+        ),
+        (
+            SimpleNamespace(
+                session=SimpleNamespace(get_providers=lambda: ["WeirdEP"]),
+                effective_provider="WeirdEP",
+                model_path=Path("model.onnx"),
+            ),
+            bench.Condition(provider="cpu", iterations=1),
+        ),
+    ]
+    for tagger, condition in cases:
+        monkeypatch.setattr(
+            bench.tagger_engine, "build_tagger",
+            lambda *a, _tagger=tagger, **k: SimpleNamespace(
+                kind="ok", tagger=_tagger, model_path=Path("model.onnx")),
+        )
+        run = bench.run_condition(
+            condition, model_id="m", models_root=tmp_path, images=images)
+        payload = bench.build_payload(
+            condition, run, images=images, models_root=tmp_path, model_id="m",
+            env_summary=measure.env_summary(run["environment"]),
+            order=[condition.key], grouping={condition.key: condition.key})
+        assert payload["provider_state"] in ("mixed", "unknown")
+        assert payload["effective"]["cell"] is None
+        assert measure.validate_result_payload(payload) == []
