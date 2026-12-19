@@ -8,6 +8,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Stage measurement round-six fixes: streaming close/break/islice completion
+  paths finalize a fully delivered interval as normal (and preserve stop/error
+  reasons when cancelled/error items were actually produced); stop with all
+  remaining results ready as success is normal while pre-submission stop/error
+  stays `no_submission`; `measurement.workers` is checked against
+  `applied_condition.workers`; the 50 ms boundary uses rounded wall
+  consistently; reused stats reset `preprocess_wall_s` and stale
+  `pixel_budget*` keys; schema validation requires `condition_model` requested
+  match, `run.contract.condition`, `interval_closed` and
+  `other_ratio_check_applies`, enforces unmeasured when the interval is not
+  closed, tightens stage tolerances and applies them to unmeasured payloads;
+  `raw_wall_s` is recorded and validated while representative selection uses
+  the interval wall; `coordinator_postprocess_s` is documented as the
+  whole-run postprocess total.
+- 段別計測の第6回レビュー修正: ストリーミングの close／break／islice 完了経路でも
+  全件配送済みなら正常完了として区間を閉じ、停止・errorize は実際に
+  cancelled／error を生成した場合のみ理由を保持。残件が全て success で配送待ちの
+  停止は正常完了、投入前の停止・error は `no_submission` を維持。
+  `measurement.workers` を `applied_condition.workers` と照合。50ms 境界は
+  丸め後 wall で統一。stats 再利用時に `preprocess_wall_s` と古い
+  `pixel_budget*` をリセット。スキーマ検証で `condition_model` の要求値一致、
+  `run.contract.condition`、`interval_closed`、`other_ratio_check_applies` を
+  必須化し、未閉区間の未計測整合、段許容差の厳格化と未計測時の照合を追加。
+  `raw_wall_s` を記録・検証し、代表選択は区間 wall 基準と文書化。
+  `coordinator_postprocess_s` は全体会計であることを明記。
 - Stage measurement round-five fixes: streaming stop/errorize sweeps close the
   interval as unmeasured with explicit reasons while normal completion stays
   judged; consumer time between streaming yields is documented as included in
