@@ -21,6 +21,7 @@ from __future__ import annotations
 import hashlib
 import importlib.metadata
 import json
+import math
 import os
 import platform
 import re
@@ -33,7 +34,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-S0_SCHEMA_VERSION = 2
+S0_SCHEMA_VERSION = 3
 
 # --- コーディネータの排他的状態 ---------------------------------------------
 # 時間はこの 8 状態のどれか 1 つに必ず属する（後処理も独立した排他状態）。
@@ -84,13 +85,21 @@ EVENT_STATES: dict[str, str] = {
 
 # other の上限比率。超えたら合計を「未計測」にする（内訳が信用できない）。
 OTHER_MAX_RATIO = 0.05
-# 排他会計の許容残差（秒）。丸め誤差だけを許す。
-RESIDUAL_TOLERANCE_S = 0.005
-# 結果 JSON の区間合計不一致の許容誤差（壁時計に対する比率）。
+# 区間合計の許容差は「区間壁時計の 1%」と「6 桁丸めの余裕」の大きい方に統一する。
 INTERVAL_SUM_TOLERANCE_RATIO = 0.01
-# 比率判定を始める最小の合計時間。秒未満の練習・単体テストでは other が支配的に
-# 見えてしまうため、計測として意味を持つ長さ（既定 50ms）以上でだけ比率を見る。
+ROUNDING_ALLOWANCE_S = 0.00001
+# 全体会計の旧来の残差許容（後方互換の表示用。区間計測とスキーマは
+# interval_sum_tolerance_s を使う）。
+RESIDUAL_TOLERANCE_S = 0.005
+# 比率判定を始める最小の合計時間。境界（ちょうど 50ms）から判定する。
 MIN_TOTAL_FOR_RATIO = 0.05
+# 第二指標の異常値（負値・巨大値）を弾く上限。
+MAX_SECOND_INDICATOR = 10.0
+
+
+def interval_sum_tolerance_s(wall_s: float) -> float:
+    """区間合計の許容差（壁時計の 1% と 6 桁丸め余裕の大きい方）。"""
+    return max(abs(float(wall_s)) * INTERVAL_SUM_TOLERANCE_RATIO, ROUNDING_ALLOWANCE_S)
 
 # 支配段判定の閾値（前処理は第二指標、推論・後処理は排他比で判定する）。
 STAGE_THRESHOLDS = {
@@ -104,7 +113,8 @@ REPRESENTATIVE_DEFINITION = {
     "rule": "median_if_ge_3_else_larger",
     "iterations_1": "only",
     "iterations_2": "larger_wall_s",
-    "iterations_ge_3": "median_wall_s",
+    "iterations_ge_3": "closest_to_median_wall_s",
+    "even_median": "average_of_two_middle_wall_values_then_closest_index",
     "tie_break": "earliest_index",
     "stage_source": "selected_representative_iteration",
 }
@@ -157,6 +167,7 @@ class CoordinatorClock:
         self.measurement_ended_at: float | None = None
         self.measurement_end_reason: str | None = None
         self._measurement_active = False
+        self.reclassify_overflow = False
 
     # -- 基本操作 ---------------------------------------------------------
     def start(self) -> None:
@@ -237,7 +248,9 @@ class CoordinatorClock:
         """排他状態間で時間を付け替える（合計は変えない）。
 
         core が計測した postprocess 時間を inference 状態から postprocess 状態へ
-        移すために使う。戻り値は実際に動かせた秒数。
+        移すために使う。要求量が移動元の実測時間を超えた場合は黙って切り捨てず
+        ``reclassify_overflow`` を立て、計測を未計測として扱う。戻り値は実際に
+        動かせた秒数（最大値）。
         """
         if from_state not in COORDINATOR_STATES or to_state not in COORDINATOR_STATES:
             raise ValueError("unknown coordinator state")
@@ -247,6 +260,9 @@ class CoordinatorClock:
         moved = 0.0
         for totals in (self.totals, self.measure_totals):
             available = float(totals.get(from_state, 0.0))
+            if (amount > available + 1e-9
+                    and (totals is self.totals or self.measurement_started_at is not None)):
+                self.reclassify_overflow = True
             take = min(amount, available)
             if take <= 0:
                 continue
@@ -312,66 +328,98 @@ class CoordinatorClock:
             "other_ratio": round(other_ratio, 6),
             "residual_s": round(max(0.0, residual), 6),
             "interval_closed": bool(closed),
+            "other_ratio_check_applies": bool(wall >= MIN_TOTAL_FOR_RATIO),
             "unmeasured": bool(unmeasured),
             "unmeasured_reason": reason,
         }
 
     def as_stats(self) -> dict[str, Any]:
-        """stats へ足し込める形（未計測なら数値を出さず理由だけ残す）。"""
+        """stats へ足し込める形。
+
+        全体会計（起動〜終了）は ``full_accounting`` に別キーで常に公開し、
+        ``measurement`` の未計測判定は計測区間（最初の投入〜最後の結果確定）
+        だけで決める。投入が一度も無い場合は区間を作らず ``no_submission`` と
+        して未計測にする。
+        """
         now = float(self._clock())
         while self._stack:
             self._pop_at(now)
         total = max(0.0, now - self.started_at) if self.started_at is not None else 0.0
         measured = sum(self.totals.values())
         residual = max(0.0, total - measured)
+        full_mismatch = abs(total - measured)
+        full_reason = self.unmeasured_reason
+        if full_reason is None:
+            if full_mismatch > max(interval_sum_tolerance_s(total), RESIDUAL_TOLERANCE_S):
+                full_reason = "residual"
+            elif (total >= MIN_TOTAL_FOR_RATIO
+                  and (self.totals["other"] + residual) / total > OTHER_MAX_RATIO):
+                full_reason = "other_ratio"
+            elif self.reclassify_overflow:
+                full_reason = "reclassify_overflow"
+        full_block = self._measurement_dict(
+            self.totals, total, residual,
+            unmeasured=full_reason is not None, reason=full_reason, closed=True)
+        full_block["threshold_checks"] = evaluate_stage_thresholds(full_block)
+
         if self.measurement_started_at is None:
-            measure_wall = total
-            measure_state = dict(self.totals)
-            measure_residual = residual
-            closed = True
+            measure_wall = 0.0
+            measure_state = {state: 0.0 for state in COORDINATOR_STATES}
+            measure_residual = 0.0
+            closed = False
+            measurement_reason: str | None = "no_submission"
         else:
             end = self.measurement_ended_at if self.measurement_ended_at is not None else now
             measure_wall = max(0.0, end - self.measurement_started_at)
             measure_state = dict(self.measure_totals)
-            measure_residual = max(0.0, measure_wall - sum(measure_state.values()))
+            measure_sum = sum(measure_state.values())
+            measure_residual = max(0.0, measure_wall - measure_sum)
+            measure_mismatch = abs(measure_wall - measure_sum)
             closed = self.measurement_ended_at is not None
-        reason = self.unmeasured_reason
-        if reason is None:
-            if residual > RESIDUAL_TOLERANCE_S:
-                reason = "residual"
-            elif total > MIN_TOTAL_FOR_RATIO and (self.totals["other"] + residual) / total > OTHER_MAX_RATIO:
-                reason = "other_ratio"
-        measurement_reason: str | None = None
-        if self.measurement_started_at is not None:
+            measurement_reason = None
             if not closed:
                 measurement_reason = "interval_incomplete"
             elif self.measurement_end_reason:
                 measurement_reason = self.measurement_end_reason
-            elif measure_residual > RESIDUAL_TOLERANCE_S:
+            elif self.reclassify_overflow:
+                measurement_reason = "reclassify_overflow"
+            elif measure_mismatch > interval_sum_tolerance_s(measure_wall):
                 measurement_reason = "residual"
-            elif (measure_wall > MIN_TOTAL_FOR_RATIO
-                  and (measure_state["other"] + measure_residual) / measure_wall > OTHER_MAX_RATIO):
+            elif (measure_wall >= MIN_TOTAL_FOR_RATIO
+                  and (measure_state["other"] + measure_residual) / measure_wall
+                  > OTHER_MAX_RATIO):
                 measurement_reason = "other_ratio"
-        if reason is not None and measurement_reason is None:
-            measurement_reason = reason
         base_measurement = self._measurement_dict(
             measure_state, measure_wall, measure_residual,
             unmeasured=measurement_reason is not None,
-            reason=measurement_reason, closed=closed,
-        )
+            reason=measurement_reason, closed=closed)
         base_measurement["threshold_checks"] = evaluate_stage_thresholds(base_measurement)
-        if reason is not None:
-            return {"coordinator_unmeasured": True,
-                    "coordinator_unmeasured_reason": reason,
-                    "measurement": base_measurement}
-        stats: dict[str, Any] = {stats_totals_key(state): round(self.totals[state], 6)
-                                 for state in COORDINATOR_STATES}
-        stats["coordinator_total_s"] = round(total, 6)
-        stats["head_blocked_s"] = round(self.head_blocked_s, 6)
-        stats["budget_wait_s"] = round(self.budget_wait_s, 6)
-        stats["coordinator_other_s"] = round(self.totals["other"], 6)
-        stats["coordinator_unmeasured"] = False
-        stats["measurement"] = base_measurement
+
+        # 旧 coordinator_unmeasured は、区間がある実行では区間判定に従う。
+        # 区間開始前の単体利用（mark_measure_start 未呼び出し）だけは全体判定を返す。
+        top_reason = (measurement_reason if self.measurement_started_at is not None
+                      else full_reason)
+        stats: dict[str, Any] = {
+            "coordinator_total_s": round(total, 6),
+            "head_blocked_s": round(self.head_blocked_s, 6),
+            "budget_wait_s": round(self.budget_wait_s, 6),
+            "coordinator_other_s": round(self.totals["other"], 6),
+            "coordinator_postprocess_s": round(
+                base_measurement["state_s"]["postprocess"]
+                if self.measurement_started_at is not None
+                else self.totals["postprocess"], 6),
+            "coordinator_unmeasured": top_reason is not None,
+            "measurement": base_measurement,
+            "full_accounting": full_block,
+            "coordinator_full": full_block,
+            "coordinator_full_unmeasured": full_reason is not None,
+            "coordinator_full_unmeasured_reason": full_reason,
+        }
+        if top_reason is not None:
+            stats["coordinator_unmeasured_reason"] = top_reason
+            return stats
+        stats.update({stats_totals_key(state): round(self.totals[state], 6)
+                      for state in COORDINATOR_STATES})
         return stats
 
 
@@ -1376,6 +1424,7 @@ MEASUREMENT_REQUIRED_KEYS = (
     "exclusive_ratio",
     "second_indicator",
     "preprocess_worker_s",
+    "preprocess_total_s",
     "workers",
     "stage_breakdown",
     "condition_fingerprint",
@@ -1400,6 +1449,7 @@ RESULT_REQUIRED_KEYS = (
     "fixture_fingerprint",
     "environment_summary",
     "representative_definition",
+    "representative",
     "measurement",
     "fixture",
     "environment",
@@ -1485,7 +1535,7 @@ def _is_number(value: Any) -> bool:
 
 
 def _number_value(value: Any) -> float | None:
-    return float(value) if _is_number(value) else None
+    return float(value) if _finite_number(value) else None
 
 
 def complete_measurement(
@@ -1510,15 +1560,17 @@ def complete_measurement(
         preprocess_worker_s if preprocess_worker_s is not None
         else stages.get("preprocess_worker_s", 0.0) or 0.0
     )
-    worker_count = int(workers if workers is not None else stages.get("effective_workers", 0) or 0)
-    second_indicator: float | None = None
-    if wall > 0 and worker_count > 0:
-        second_indicator = round((pre_worker / worker_count) / wall, 6)
     stage_seconds: dict[str, float] = {}
     for name in STAGE_NAMES:
         key = f"{name}_s"
         value = stages.get(key, 0.0)
         stage_seconds[key] = round(float(value), 6) if _is_number(value) else 0.0
+    # 前処理の第二指標は decode を含む（decode + resize/normalize）。
+    preprocess_total = round(stage_seconds.get("decode_s", 0.0) + pre_worker, 6)
+    worker_count = int(workers if workers is not None else stages.get("effective_workers", 0) or 0)
+    second_indicator: float | None = None
+    if wall > 0 and worker_count > 0:
+        second_indicator = round((preprocess_total / worker_count) / wall, 6)
     stage_ratios = {
         key: (round(value / wall, 6) if wall > 0 else 0.0)
         for key, value in stage_seconds.items()
@@ -1526,11 +1578,13 @@ def complete_measurement(
     stage_breakdown = {
         **stage_seconds,
         "preprocess_worker_s": round(pre_worker, 6),
+        "preprocess_total_s": round(preprocess_total, 6),
         "inference_s": round(float(stages.get("inference_s", 0.0) or 0.0), 6),
         "postprocess_s": round(float(stages.get("postprocess_s", 0.0) or 0.0), 6),
         "ratio_to_wall": {
             **stage_ratios,
             "preprocess_worker_s": (round(pre_worker / wall, 6) if wall > 0 else 0.0),
+            "preprocess_total_s": (round(preprocess_total / wall, 6) if wall > 0 else 0.0),
             "inference_s": (round(float(stages.get("inference_s", 0.0) or 0.0) / wall, 6) if wall > 0 else 0.0),
             "postprocess_s": (round(float(stages.get("postprocess_s", 0.0) or 0.0) / wall, 6) if wall > 0 else 0.0),
         },
@@ -1551,6 +1605,7 @@ def complete_measurement(
         "second_indicator": second_indicator,
         "second_metric": second_indicator,
         "preprocess_worker_s": round(pre_worker, 6),
+        "preprocess_total_s": round(preprocess_total, 6),
         "workers": worker_count,
         "stage_breakdown": stage_breakdown,
         "batch_distribution": batch_distribution,
@@ -1563,6 +1618,8 @@ def complete_measurement(
         "failed_attempts": failed,
         "outside_interval": {},
     }
+    if "other_ratio_check_applies" not in result:
+        result["other_ratio_check_applies"] = bool(wall >= MIN_TOTAL_FOR_RATIO)
     result["threshold_checks"] = evaluate_stage_thresholds(result)
     if result.get("unmeasured") is None:
         result["unmeasured"] = False
@@ -1616,12 +1673,16 @@ def representative_index(walls: list[float]) -> int:
     return min(range(len(values)), key=lambda index: (abs(values[index] - median), index))
 
 
+def _positive_int(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer")
+    return int(value)
+
+
 def sweep_shape_limits(*, fixture_count: int, batch: int) -> tuple[int, int]:
     """掃引縮小規則: batch <= 枚数、worker上限 <= floor(枚数 / batch)。"""
-    count = int(fixture_count)
-    if count <= 0:
-        return 0, 0
-    requested = max(1, int(batch))
+    count = _positive_int(fixture_count, "fixture_count")
+    requested = _positive_int(batch, "batch")
     batch_value = min(requested, count)
     worker_limit = max(1, count // batch_value)
     return batch_value, worker_limit
@@ -1629,18 +1690,47 @@ def sweep_shape_limits(*, fixture_count: int, batch: int) -> tuple[int, int]:
 
 def clamp_sweep_values(*, fixture_count: int, batch: int, workers: int) -> tuple[int, int]:
     """要求 batch/workers を枚数に基づく掃引上限へ収める。"""
+    requested_workers = _positive_int(workers, "workers")
     batch_value, worker_limit = sweep_shape_limits(fixture_count=fixture_count, batch=batch)
-    if batch_value <= 0:
-        return 0, 0
-    worker_value = max(1, min(max(1, int(workers)), worker_limit))
+    worker_value = min(requested_workers, worker_limit)
     return batch_value, worker_value
 
 
+def _finite_number(value: Any) -> bool:
+    return _is_number(value) and math.isfinite(float(value))
+
+
+def _iter_nonfinite(value: Any, path: str = "payload", depth: int = 0):
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            yield path
+        return
+    if depth > 24:
+        return
+    if isinstance(value, dict):
+        for key, item in value.items():
+            yield from _iter_nonfinite(item, f"{path}.{key}", depth + 1)
+    elif isinstance(value, (list, tuple)):
+        for index, item in enumerate(value):
+            yield from _iter_nonfinite(item, f"{path}[{index}]", depth + 1)
+
+
+def _compare_check_value(left: Any, right: Any) -> bool:
+    if left is None or right is None:
+        return left is None and right is None
+    if _finite_number(left) and _finite_number(right):
+        return abs(float(left) - float(right)) <= 1e-6
+    return left == right
+
+
 def validate_result_payload(payload: Any) -> list[str]:
-    """結果 JSON の必須キー・区間合計（許容誤差 1%）を検証する。"""
+    """結果 JSON の必須キー・形状・数値・区間整合・閾値整合を検証する。"""
     problems: list[str] = []
     if not isinstance(payload, dict):
         return ["payload is not an object"]
+    nonfinite = list(_iter_nonfinite(payload))
+    if nonfinite:
+        problems.append("non-finite number at " + ", ".join(nonfinite[:5]))
     for key in RESULT_REQUIRED_KEYS:
         if key not in payload:
             problems.append(f"missing top-level key: {key}")
@@ -1650,25 +1740,104 @@ def validate_result_payload(payload: Any) -> list[str]:
         value = payload.get(key)
         if not isinstance(value, str) or not value:
             problems.append(f"{key} must be a non-empty string")
+    top_condition_fp = payload.get("condition_fingerprint")
+    top_fixture_fp = payload.get("fixture_fingerprint")
     if not isinstance(payload.get("environment_summary"), dict):
         problems.append("environment_summary must be an object")
-    if not isinstance(payload.get("representative_definition"), dict):
+    rep_def = payload.get("representative_definition")
+    if not isinstance(rep_def, dict):
         problems.append("representative_definition must be an object")
+    elif not isinstance(rep_def.get("rule"), str) or not rep_def.get("rule"):
+        problems.append("representative_definition.rule must be a non-empty string")
+
     measurement = payload.get("measurement")
     problems.extend(_validate_measurement(measurement, prefix="measurement"))
-    # 各反復の計測ブロックも同じスキーマで検証する。
+    if isinstance(measurement, dict):
+        if measurement.get("condition_fingerprint") != top_condition_fp:
+            problems.append("measurement.condition_fingerprint differs from top-level")
+        if measurement.get("fixture_fingerprint") != top_fixture_fp:
+            problems.append("measurement.fixture_fingerprint differs from top-level")
+
     run = payload.get("run")
-    if isinstance(run, dict):
+    if not isinstance(run, dict):
+        problems.append("run must be an object")
+        contract = None
+    else:
         contract = run.get("contract")
-        if isinstance(contract, dict):
-            iterations = contract.get("iterations")
-            if isinstance(iterations, list):
-                for index, iteration in enumerate(iterations):
-                    if not isinstance(iteration, dict) or "measurement" not in iteration:
-                        problems.append(f"iterations[{index}] missing measurement")
-                        continue
-                    problems.extend(_validate_measurement(
-                        iteration.get("measurement"), prefix=f"iterations[{index}].measurement"))
+        if not isinstance(contract, dict):
+            problems.append("run.contract must be an object")
+            contract = None
+    iterations: list[Any] = []
+    if contract is not None:
+        cond_fp = contract.get("condition_fingerprint")
+        if cond_fp is not None and cond_fp != top_condition_fp:
+            problems.append("run.contract.condition_fingerprint differs from top-level")
+        fix_fp = contract.get("fixture_fingerprint")
+        if fix_fp is not None and fix_fp != top_fixture_fp:
+            problems.append("run.contract.fixture_fingerprint differs from top-level")
+        raw_iterations = contract.get("iterations")
+        if not isinstance(raw_iterations, list):
+            problems.append("run.contract.iterations must be a list")
+        elif not raw_iterations:
+            problems.append("run.contract.iterations must not be empty")
+        else:
+            iterations = raw_iterations
+            for index, iteration in enumerate(iterations):
+                prefix = f"iterations[{index}]"
+                if not isinstance(iteration, dict):
+                    problems.append(f"{prefix} must be an object")
+                    continue
+                wall_num = _number_value(iteration.get("wall_s"))
+                if wall_num is None or wall_num < 0:
+                    problems.append(f"{prefix}.wall_s must be a finite non-negative number")
+                if "measurement" not in iteration:
+                    problems.append(f"{prefix} missing measurement")
+                    continue
+                iter_measurement = iteration.get("measurement")
+                problems.extend(_validate_measurement(
+                    iter_measurement, prefix=f"{prefix}.measurement"))
+                if isinstance(iter_measurement, dict):
+                    if iter_measurement.get("condition_fingerprint") != top_condition_fp:
+                        problems.append(f"{prefix}.measurement.condition_fingerprint differs")
+                    if iter_measurement.get("fixture_fingerprint") != top_fixture_fp:
+                        problems.append(f"{prefix}.measurement.fixture_fingerprint differs")
+
+    representative = payload.get("representative")
+    if not isinstance(representative, dict):
+        problems.append("representative must be an object")
+    else:
+        rep_index = representative.get("index")
+        if (isinstance(rep_index, bool) or not isinstance(rep_index, int)
+                or rep_index < 0 or (iterations and rep_index >= len(iterations))):
+            problems.append("representative.index must be a valid iteration index")
+            rep_iteration = None
+        else:
+            rep_iteration = iterations[rep_index] if iterations and rep_index < len(iterations) else None
+        rep_wall_num = _number_value(representative.get("wall_s"))
+        if rep_wall_num is None or rep_wall_num < 0:
+            problems.append("representative.wall_s must be a finite non-negative number")
+        elif isinstance(rep_iteration, dict):
+            expected_wall = _number_value(rep_iteration.get("wall_s"))
+            if (expected_wall is not None
+                    and abs(rep_wall_num - expected_wall) > max(1e-6, abs(expected_wall) * 1e-6)):
+                problems.append("representative.wall_s does not match selected iteration")
+        if not isinstance(representative.get("definition"), dict):
+            problems.append("representative.definition must be an object")
+        if "measurement" not in representative:
+            problems.append("representative missing measurement")
+        else:
+            rep_measurement = representative.get("measurement")
+            problems.extend(_validate_measurement(
+                rep_measurement, prefix="representative.measurement"))
+            if isinstance(rep_measurement, dict):
+                if rep_measurement.get("condition_fingerprint") != top_condition_fp:
+                    problems.append("representative.measurement.condition_fingerprint differs")
+                if rep_measurement.get("fixture_fingerprint") != top_fixture_fp:
+                    problems.append("representative.measurement.fixture_fingerprint differs")
+                if (isinstance(rep_iteration, dict)
+                        and isinstance(rep_iteration.get("measurement"), dict)
+                        and rep_measurement != rep_iteration.get("measurement")):
+                    problems.append("representative.measurement differs from selected iteration")
     return problems
 
 
@@ -1681,66 +1850,218 @@ def _validate_measurement(measurement: Any, *, prefix: str) -> list[str]:
             problems.append(f"{prefix} missing required key: {key}")
     wall = measurement.get("wall_s")
     state_s = measurement.get("state_s")
-    wall_value = _number_value(wall)
+    wall_value = _number_value(wall) if _finite_number(wall) else None
     if wall_value is None or wall_value < 0:
-        problems.append(f"{prefix}.wall_s must be a non-negative number")
+        problems.append(f"{prefix}.wall_s must be a finite non-negative number")
         wall_value = None
+    state_total = 0.0
+    state_ok = True
     if not isinstance(state_s, dict):
         problems.append(f"{prefix}.state_s must be an object")
+        state_ok = False
     else:
-        total = 0.0
         for state in COORDINATOR_STATES:
-            value_num = _number_value(state_s.get(state))
+            value_num = _number_value(state_s.get(state)) if _finite_number(state_s.get(state)) else None
             if value_num is None or value_num < 0:
-                problems.append(f"{prefix}.state_s.{state} must be a non-negative number")
+                problems.append(f"{prefix}.state_s.{state} must be a finite non-negative number")
+                state_ok = False
             else:
-                total += value_num
+                state_total += value_num
         if wall_value is not None:
-            tolerance = max(wall_value * INTERVAL_SUM_TOLERANCE_RATIO, 1e-9)
-            if abs(total - wall_value) > tolerance:
+            tolerance = interval_sum_tolerance_s(wall_value)
+            if abs(state_total - wall_value) > tolerance:
                 problems.append(
-                    f"{prefix} interval sum mismatch: state_s total {total:.6f} "
+                    f"{prefix} interval sum mismatch: state_s total {state_total:.6f} "
                     f"!= wall_s {wall_value:.6f} (tolerance {tolerance:.6f})")
     ratios = measurement.get("exclusive_ratio")
     if not isinstance(ratios, dict):
         problems.append(f"{prefix}.exclusive_ratio must be an object")
     else:
+        ratio_sum = 0.0
+        ratio_ok = True
         for state in COORDINATOR_STATES:
-            if not _is_number(ratios.get(state)):
-                problems.append(f"{prefix}.exclusive_ratio.{state} must be a number")
-    if "second_indicator" not in measurement:
-        pass
-    elif measurement.get("second_indicator") is not None and not _is_number(measurement.get("second_indicator")):
-        problems.append(f"{prefix}.second_indicator must be a number or null")
+            ratio_num = _number_value(ratios.get(state)) if _finite_number(ratios.get(state)) else None
+            if ratio_num is None:
+                problems.append(f"{prefix}.exclusive_ratio.{state} must be a finite number")
+                ratio_ok = False
+                continue
+            ratio_sum += ratio_num
+            if wall_value is not None and wall_value > 0:
+                if ratio_num < -1e-9 or ratio_num > 1.0 + 1e-4:
+                    problems.append(f"{prefix}.exclusive_ratio.{state} out of range")
+                if state_ok and isinstance(state_s, dict):
+                    state_value = _number_value(state_s.get(state, 0.0)) or 0.0
+                    expected_ratio = state_value / wall_value
+                    if abs(ratio_num - expected_ratio) > max(1e-4, abs(expected_ratio) * 1e-4):
+                        problems.append(
+                            f"{prefix}.exclusive_ratio.{state} does not match state_s/wall_s")
+            elif ratio_num != 0.0:
+                problems.append(f"{prefix}.exclusive_ratio.{state} must be 0 when wall_s is 0")
+        if ratio_ok and wall_value is not None and wall_value > 0:
+            ratio_tol = max(0.01, interval_sum_tolerance_s(wall_value) / wall_value)
+            if abs(ratio_sum - 1.0) > ratio_tol:
+                problems.append(f"{prefix}.exclusive_ratio total {ratio_sum:.6f} != 1")
+    residual = measurement.get("residual_s")
+    residual_value = _number_value(residual) if _finite_number(residual) else None
+    if residual_value is None or residual_value < 0:
+        problems.append(f"{prefix}.residual_s must be a finite non-negative number")
+    other_ratio = measurement.get("other_ratio")
+    other_value = _number_value(other_ratio) if _finite_number(other_ratio) else None
+    if other_value is None or other_value < 0:
+        problems.append(f"{prefix}.other_ratio must be a finite non-negative number")
+    elif (wall_value is not None and wall_value > 0 and state_ok
+          and residual_value is not None and isinstance(state_s, dict)):
+        other_state = _number_value(state_s.get("other", 0.0)) or 0.0
+        expected_other = (other_state + residual_value) / wall_value
+        if abs(other_value - expected_other) > max(1e-4, abs(expected_other) * 1e-4):
+            problems.append(f"{prefix}.other_ratio does not match (other + residual) / wall_s")
+    unmeasured = measurement.get("unmeasured")
+    if not isinstance(unmeasured, bool):
+        problems.append(f"{prefix}.unmeasured must be a boolean")
+        unmeasured = None
+    reason = measurement.get("unmeasured_reason")
+    if reason is not None and not isinstance(reason, str):
+        problems.append(f"{prefix}.unmeasured_reason must be a string or null")
+    if unmeasured is False and reason is not None:
+        problems.append(f"{prefix}.unmeasured_reason must be null when unmeasured is false")
+    other_rule_applies = measurement.get("other_ratio_check_applies", True) is not False
+    if not isinstance(measurement.get("other_ratio_check_applies", True), bool):
+        problems.append(f"{prefix}.other_ratio_check_applies must be a boolean")
+    if (other_rule_applies and other_value is not None and other_value > OTHER_MAX_RATIO
+            and unmeasured is False):
+        problems.append(
+            f"{prefix}.other_ratio {other_value:.6f} > {OTHER_MAX_RATIO} requires unmeasured=true")
+    if (other_rule_applies and unmeasured is True and reason == "other_ratio"
+            and other_value is not None and other_value <= OTHER_MAX_RATIO):
+        problems.append(f"{prefix}.other_ratio <= {OTHER_MAX_RATIO} but reason is other_ratio")
+
+    second = measurement.get("second_indicator")
+    second_value: float | None = None
+    if second is not None:
+        if not _finite_number(second):
+            problems.append(f"{prefix}.second_indicator must be a finite number or null")
+        else:
+            second_value = float(second)
+            if second_value < 0 or second_value > MAX_SECOND_INDICATOR:
+                problems.append(f"{prefix}.second_indicator out of range")
+    workers = measurement.get("workers")
+    workers_value: int | None = None
+    if isinstance(workers, bool) or not isinstance(workers, int) or workers < 0:
+        problems.append(f"{prefix}.workers must be a non-negative integer")
+    else:
+        workers_value = workers
+    pre_total = measurement.get("preprocess_total_s")
+    pre_total_value = _number_value(pre_total) if _finite_number(pre_total) else None
+    if pre_total_value is None or pre_total_value < 0:
+        problems.append(f"{prefix}.preprocess_total_s must be a finite non-negative number")
+    if wall_value is not None and wall_value > 0 and workers_value and pre_total_value is not None:
+        expected_second = (pre_total_value / workers_value) / wall_value
+        if second_value is None:
+            problems.append(f"{prefix}.second_indicator must be numeric for a measured interval")
+        elif abs(second_value - expected_second) > max(1e-4, abs(expected_second) * 1e-4):
+            problems.append(f"{prefix}.second_indicator does not match preprocess_total/workers/wall")
+    elif (wall_value is not None and (wall_value == 0 or not workers_value)
+          and second_value is not None):
+        problems.append(f"{prefix}.second_indicator must be null without wall/workers")
     stage = measurement.get("stage_breakdown")
     if not isinstance(stage, dict):
         problems.append(f"{prefix}.stage_breakdown must be an object")
     else:
+        stage_ok = True
         for name in STAGE_NAMES:
             key = f"{name}_s"
-            if key not in stage or not _is_number(stage.get(key)):
-                problems.append(f"{prefix}.stage_breakdown.{key} must be a number")
+            value_num = _number_value(stage.get(key))
+            if value_num is None or value_num < 0:
+                problems.append(f"{prefix}.stage_breakdown.{key} must be a finite non-negative number")
+                stage_ok = False
+        for key in ("preprocess_worker_s", "preprocess_total_s", "inference_s", "postprocess_s"):
+            value_num = _number_value(stage.get(key))
+            if value_num is None or value_num < 0:
+                problems.append(f"{prefix}.stage_breakdown.{key} must be a finite non-negative number")
+                stage_ok = False
+        decode_value = _number_value(stage.get("decode_s"))
+        worker_value = _number_value(stage.get("preprocess_worker_s"))
+        if (stage_ok and pre_total_value is not None
+                and decode_value is not None and worker_value is not None):
+            expected_total = decode_value + worker_value
+            if abs(pre_total_value - expected_total) > 1e-4:
+                problems.append(
+                    f"{prefix}.preprocess_total_s does not equal decode_s + preprocess_worker_s")
     if not isinstance(measurement.get("batch_distribution"), dict):
         problems.append(f"{prefix}.batch_distribution must be an object")
-    if not _is_number(measurement.get("queue_depth_max")):
-        problems.append(f"{prefix}.queue_depth_max must be a number")
-    if not _is_number(measurement.get("head_blocked_s")):
-        problems.append(f"{prefix}.head_blocked_s must be a number")
-    if not isinstance(measurement.get("failed_attempts"), dict):
+    else:
+        dist = measurement.get("batch_distribution")
+        assert isinstance(dist, dict)
+        for bucket in BATCH_HIST_BUCKETS:
+            bucket_hist = dist.get(bucket)
+            if not isinstance(bucket_hist, dict):
+                problems.append(f"{prefix}.batch_distribution.{bucket} must be an object")
+            else:
+                for key, count in bucket_hist.items():
+                    if (isinstance(count, bool) or not isinstance(count, int) or count < 0):
+                        problems.append(
+                            f"{prefix}.batch_distribution.{bucket}.{key} must be a non-negative integer")
+    queue_depth_value = _number_value(measurement.get("queue_depth_max"))
+    if queue_depth_value is None or queue_depth_value < 0:
+        problems.append(f"{prefix}.queue_depth_max must be a finite non-negative number")
+    head_blocked_value = _number_value(measurement.get("head_blocked_s"))
+    if head_blocked_value is None or head_blocked_value < 0:
+        problems.append(f"{prefix}.head_blocked_s must be a finite non-negative number")
+    failed = measurement.get("failed_attempts")
+    if not isinstance(failed, dict):
         problems.append(f"{prefix}.failed_attempts must be an object")
+    else:
+        for key in ("infer_calls", "infer_failed_calls", "inference_errors", "failed_items"):
+            value = failed.get(key)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                problems.append(f"{prefix}.failed_attempts.{key} must be a non-negative integer")
+        by_stage = failed.get("by_stage")
+        if not isinstance(by_stage, dict):
+            problems.append(f"{prefix}.failed_attempts.by_stage must be an object")
+        else:
+            for key, value in by_stage.items():
+                if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                    problems.append(f"{prefix}.failed_attempts.by_stage.{key} must be non-negative")
     checks = measurement.get("threshold_checks")
     if not isinstance(checks, dict):
         problems.append(f"{prefix}.threshold_checks must be an object")
-    if not isinstance(measurement.get("condition_fingerprint"), str) or not measurement.get("condition_fingerprint"):
-        problems.append(f"{prefix}.condition_fingerprint must be a non-empty string")
-    if not isinstance(measurement.get("fixture_fingerprint"), str) or not measurement.get("fixture_fingerprint"):
-        problems.append(f"{prefix}.fixture_fingerprint must be a non-empty string")
+    else:
+        expected_checks = evaluate_stage_thresholds(measurement)
+        if checks.get("judged") != expected_checks["judged"]:
+            problems.append(f"{prefix}.threshold_checks.judged is inconsistent")
+        got_checks = checks.get("checks")
+        if not isinstance(got_checks, dict):
+            problems.append(f"{prefix}.threshold_checks.checks must be an object")
+        else:
+            for name, expected in expected_checks["checks"].items():
+                got = got_checks.get(name)
+                if not isinstance(got, dict):
+                    problems.append(f"{prefix}.threshold_checks.checks.{name} missing")
+                    continue
+                for check_field in ("metric", "operator"):
+                    if got.get(check_field) != expected.get(check_field):
+                        problems.append(
+                            f"{prefix}.threshold_checks.checks.{name}.{check_field} is inconsistent")
+                if not _compare_check_value(got.get("value"), expected.get("value")):
+                    problems.append(
+                        f"{prefix}.threshold_checks.checks.{name}.value is inconsistent")
+                if got.get("threshold") != expected.get("threshold"):
+                    problems.append(
+                        f"{prefix}.threshold_checks.checks.{name}.threshold is inconsistent")
+                if got.get("pass") != expected.get("pass"):
+                    problems.append(
+                        f"{prefix}.threshold_checks.checks.{name}.pass is inconsistent")
+        if unmeasured is False and not expected_checks["judged"]:
+            problems.append(f"{prefix} is measured but thresholds are not judged")
+        if unmeasured is True and expected_checks["judged"]:
+            problems.append(f"{prefix} is unmeasured but thresholds are judged")
+    for key in ("condition_fingerprint", "fixture_fingerprint"):
+        if not isinstance(measurement.get(key), str) or not measurement.get(key):
+            problems.append(f"{prefix}.{key} must be a non-empty string")
     if not isinstance(measurement.get("environment_summary"), dict):
         problems.append(f"{prefix}.environment_summary must be an object")
     if not isinstance(measurement.get("representative_definition"), dict):
         problems.append(f"{prefix}.representative_definition must be an object")
-    if not isinstance(measurement.get("unmeasured"), bool):
-        problems.append(f"{prefix}.unmeasured must be a boolean")
     return problems
 
 
@@ -1759,6 +2080,9 @@ def stats_schema() -> dict[str, Any]:
             "states": COORDINATOR_STATES,
             "other_max_ratio": OTHER_MAX_RATIO,
             "residual_tolerance_s": RESIDUAL_TOLERANCE_S,
+            "interval_sum_tolerance_ratio": INTERVAL_SUM_TOLERANCE_RATIO,
+            "rounding_allowance_s": ROUNDING_ALLOWANCE_S,
+            "min_total_for_ratio": MIN_TOTAL_FOR_RATIO,
         },
         "stage_prefixes": tuple(f"{name}_" for name in STAGE_NAMES),
         "preprocess_stages": PREPROCESS_STAGES,
@@ -1769,6 +2093,9 @@ def stats_schema() -> dict[str, Any]:
             "states": COORDINATOR_STATES,
             "other_max_ratio": OTHER_MAX_RATIO,
             "interval_sum_tolerance_ratio": INTERVAL_SUM_TOLERANCE_RATIO,
+            "rounding_allowance_s": ROUNDING_ALLOWANCE_S,
+            "min_total_for_ratio": MIN_TOTAL_FOR_RATIO,
+            "max_second_indicator": MAX_SECOND_INDICATOR,
             "thresholds": STAGE_THRESHOLDS,
             "representative_definition": REPRESENTATIVE_DEFINITION,
         },

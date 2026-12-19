@@ -294,7 +294,7 @@ def measure_stats(clock, budget, queue_depth_max: int,
     stage_source = stage_stats if isinstance(stage_stats, dict) else stats
     base_measurement = stats.get("measurement")
     if isinstance(base_measurement, dict):
-        stats["measurement"] = _measure.complete_measurement(
+        completed = _measure.complete_measurement(
             base_measurement,
             stage_stats=stage_source,
             workers=workers,
@@ -302,6 +302,10 @@ def measure_stats(clock, budget, queue_depth_max: int,
             queue_depth_max=int(queue_depth_max),
             head_blocked_s=float(stats.get("head_blocked_s", 0.0) or 0.0),
         )
+        stats["measurement"] = completed
+        if completed.get("unmeasured_reason") == "no_submission":
+            stats["coordinator_unmeasured"] = True
+            stats["coordinator_unmeasured_reason"] = "no_submission"
     return stats
 
 
@@ -379,7 +383,16 @@ class _TaggingPipeline:
         self._budget_leaked: int | None = None
         # stats を使い回す呼び出しでも内数が前 run 分を含まないよう、開始時の
         # core 記録を控える。
-        self._stats_at_start = dict(stats) if isinstance(stats, dict) else {}
+        if isinstance(stats, dict):
+            self._stats_at_start = {
+                key: ({inner_key: (dict(inner_value)
+                                  if isinstance(inner_value, dict) else inner_value)
+                       for inner_key, inner_value in value.items()}
+                      if isinstance(value, dict) else value)
+                for key, value in stats.items()
+            }
+        else:
+            self._stats_at_start = {}
         self.fixed_dim = getattr(tagger, "input_batch_dim", None)
         if not isinstance(self.fixed_dim, int) or isinstance(self.fixed_dim, bool) or self.fixed_dim <= 0:
             self.fixed_dim = None
@@ -501,11 +514,73 @@ class _TaggingPipeline:
             decode_s = float(item.load_s)
         resize_s = float(getattr(item, 'resize_s', 0.0) or 0.0)
         normalize_s = float(getattr(item, 'normalize_s', 0.0) or 0.0)
-        if resize_s + normalize_s <= 0.0 and item.preprocess_s > 0.0:
-            normalize_s = float(item.preprocess_s)
+        # 内訳が無い旧フェイク等で preprocess_s を resize/normalize に捏造しない。
         _measure.record_stage_stat(self.stats, 'decode', decode_s)
         _measure.record_stage_stat(self.stats, 'resize', resize_s)
         _measure.record_stage_stat(self.stats, 'normalize', normalize_s)
+
+    def _run_local_stats(self) -> dict[str, Any]:
+        """今回 run の増分だけの段別 stats（使い回し dict の前 run 分を除く）。"""
+        current = self.stats if isinstance(self.stats, dict) else {}
+        previous = self._stats_at_start if isinstance(self._stats_at_start, dict) else {}
+
+        def _num(source: dict[str, Any], key: str) -> float:
+            value = source.get(key, 0.0)
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                return 0.0
+            return float(value)
+
+        local: dict[str, Any] = {}
+        for stage in _measure.STAGE_NAMES:
+            key = f"{stage}_s"
+            local[key] = max(0.0, _num(current, key) - _num(previous, key))
+            nkey = f"{stage}_n"
+            current_n = int(max(0.0, _num(current, nkey)))
+            previous_n = int(max(0.0, _num(previous, nkey)))
+            local[nkey] = max(0, current_n - previous_n)
+        for key in ("load_s", "preprocess_worker_s", "preprocess_s",
+                    "inference_s", "postprocess_s", "write_s", "eligibility_s",
+                    "infer_calls", "infer_failed_calls", "inference_errors"):
+            local[key] = max(0.0, _num(current, key) - _num(previous, key))
+        current_hist = current.get("batch_hist")
+        previous_hist = previous.get("batch_hist")
+        hist: dict[str, dict[str, int]] = {}
+        for bucket in _measure.BATCH_HIST_BUCKETS:
+            bucket_data = current_hist.get(bucket) if isinstance(current_hist, dict) else None
+            prev_data = previous_hist.get(bucket) if isinstance(previous_hist, dict) else None
+            out_bucket: dict[str, int] = {}
+            keys = set()
+            if isinstance(bucket_data, dict):
+                keys.update(str(k) for k in bucket_data)
+            if isinstance(prev_data, dict):
+                keys.update(str(k) for k in prev_data)
+            for key in sorted(keys):
+                cur_count = 0
+                prev_count = 0
+                if isinstance(bucket_data, dict):
+                    cur_count = int(max(0.0, _num(bucket_data, key)))
+                if isinstance(prev_data, dict):
+                    prev_count = int(max(0.0, _num(prev_data, key)))
+                diff = cur_count - prev_count
+                if diff > 0:
+                    out_bucket[key] = diff
+            hist[bucket] = out_bucket
+        local["batch_hist"] = hist
+        current_fail = current.get("infer_failed_by_stage")
+        previous_fail = previous.get("infer_failed_by_stage")
+        failed_by_stage: dict[str, int] = {}
+        if isinstance(current_fail, dict):
+            for key in current_fail:
+                cur_val = int(max(0.0, _num(current_fail, str(key))))
+                prev_val = 0
+                if isinstance(previous_fail, dict):
+                    prev_val = int(max(0.0, _num(previous_fail, str(key))))
+                diff = cur_val - prev_val
+                if diff > 0:
+                    failed_by_stage[str(key)] = diff
+        local["infer_failed_by_stage"] = failed_by_stage
+        local["failed_items"] = int(self.result.errors)
+        return local
 
     def _release_reservation(self, idx: int) -> None:
         amount = self.reservations.pop(idx, 0)
@@ -943,7 +1018,8 @@ class _TaggingPipeline:
         retry: tuple[list[int], bool] | None = None
         retry_discard_memory = False
         try:
-            results, scores = self._run_inference(items)
+            with self.clock.state("inference"):
+                results, scores = self._run_inference(items)
             if len(results) != len(items):
                 raise ValueError(f"infer_prepared returned {len(results)} results for {len(items)} items")
         except Exception as e:
@@ -1211,19 +1287,26 @@ class _TaggingPipeline:
                     self.last_collect_at - self.first_submit_at,
                 )
         if self.stats is not None:
+            local_stats = self._run_local_stats()
+            self.stats["failed_items"] = int(self.result.errors)
+            local_stats["failed_items"] = int(self.result.errors)
             # 後処理は排他状態 postprocess へ付け替える（core が測った
-            # postprocess_s のこの run の増分。stats dict の使い回しで前 run 分を
-            # 混ぜない）。合計は変えない。
-            postprocess_delta = max(
-                0.0, float(self.stats.get("postprocess_s", 0.0))
-                - float(self._stats_at_start.get("postprocess_s", 0.0)))
+            # postprocess_s のこの run の増分）。合計は変えない。
+            postprocess_delta = max(0.0, float(local_stats.get("postprocess_s", 0.0) or 0.0))
             if postprocess_delta > 0.0:
                 self.clock.reclassify(from_state="inference", to_state="postprocess",
                                       seconds=postprocess_delta)
-            self.stats["failed_items"] = int(self.result.errors)
+            # exclusive inference は core の stack + session.run に揃える。
+            core_inference = max(0.0, float(local_stats.get("inference_s", 0.0) or 0.0))
+            if core_inference > 0.0:
+                current_inference = float(self.clock.totals.get("inference", 0.0))
+                excess = max(0.0, current_inference - core_inference)
+                if excess > 1e-9:
+                    self.clock.reclassify(from_state="inference", to_state="other",
+                                          seconds=excess)
             merged = measure_stats(self.clock, self.budget, self.queue_depth_max,
                                    leaked_bytes=getattr(self, "_budget_leaked", None),
-                                   workers=self.workers, stage_stats=self.stats)
+                                   workers=self.workers, stage_stats=local_stats)
             merged["coordinator_postprocess_s"] = round(
                 float(merged.get("coordinator_postprocess_s", 0.0)), 6)
             self.stats.update(merged)
@@ -1295,8 +1378,7 @@ class _TaggingPipeline:
                 continue
             batch = self._collect_batch()
             if batch and self._flush_allowed(batch):
-                with self.clock.state("inference"):
-                    self._attempt_infer(batch, force=batch[0] in self.answered_single)
+                self._attempt_infer(batch, force=batch[0] in self.answered_single)
                 continue
             if self.futures:
                 self._wait_some_checked()
@@ -1305,8 +1387,7 @@ class _TaggingPipeline:
                 continue  # 次周の投入フェーズへ（停止チェックを経由する）
             if batch:
                 # flush 条件に当たらないが前進手段がない場合は部分flushで進める。
-                with self.clock.state("inference"):
-                    self._attempt_infer(batch, force=batch[0] in self.answered_single)
+                self._attempt_infer(batch, force=batch[0] in self.answered_single)
                 continue
             if self.elig_ptr < self.total and not self.futures and not self.prepared:
                 # ウィンドウが塞がれて前進できない異常系。保持分を処分して先へ進める。
@@ -1864,8 +1945,7 @@ class _StreamingPipeline(_TaggingPipeline):
             return
         batch = self._collect_batch()
         if batch and self._flush_allowed(batch):
-            with self.clock.state("inference"):
-                self._attempt_infer(batch)
+            self._attempt_infer(batch)
             self._drain_dispositions()
             return
         if self.futures:
@@ -1893,35 +1973,36 @@ class _StreamingPipeline(_TaggingPipeline):
         _fatal = False
         self.clock.start()
         try:
-            while True:
-                try:
-                    if self._ready:
-                        # 停止が立っていれば、配送待ちを出す前に掃引へ入る
-                        # （待ちの前処理を起動しない）。掃引後は配送待ちをそのまま返す。
-                        if self._sweep_status is None and self._stopped():
-                            raise _PipelineStop()
-                        yield self._emit(self._ready.popleft())
-                        continue
-                    if self._sweep_status is not None:
-                        item = self._next_sweep_item()
-                        if item is None:
-                            self._sweep_status = None
+            with self.clock.state("other"):
+                while True:
+                    try:
+                        if self._ready:
+                            # 停止が立っていれば、配送待ちを出す前に掃引へ入る
+                            # （待ちの前処理を起動しない）。掃引後は配送待ちをそのまま返す。
+                            if self._sweep_status is None and self._stopped():
+                                raise _PipelineStop()
+                            yield self._emit(self._ready.popleft())
                             continue
-                        yield self._emit(item)
-                        continue
-                    if self._complete():
-                        break
-                    self._advance()
-                except _PipelineStop:
-                    self._emit_stop_once()
-                    with self.clock.state("other"):
-                        self._stop_and_sweep()
-                except (_PipelineFixedFailure, _PipelineUnsupportedNow) as stalled:
-                    cause = getattr(stalled, "cause", None) or stalled
-                    reason = getattr(stalled, "reason", None) or str(cause)
-                    with self.clock.state("other"):
-                        self._errorize_remaining(
-                            getattr(stalled, "batch_indices", []), cause, reason)
+                        if self._sweep_status is not None:
+                            item = self._next_sweep_item()
+                            if item is None:
+                                self._sweep_status = None
+                                continue
+                            yield self._emit(item)
+                            continue
+                        if self._complete():
+                            break
+                        self._advance()
+                    except _PipelineStop:
+                        self._emit_stop_once()
+                        with self.clock.state("other"):
+                            self._stop_and_sweep()
+                    except (_PipelineFixedFailure, _PipelineUnsupportedNow) as stalled:
+                        cause = getattr(stalled, "cause", None) or stalled
+                        reason = getattr(stalled, "reason", None) or str(cause)
+                        with self.clock.state("other"):
+                            self._errorize_remaining(
+                                getattr(stalled, "batch_indices", []), cause, reason)
         except BaseException:
             _fatal = True
             raise
@@ -1950,6 +2031,12 @@ class _StreamingPipeline(_TaggingPipeline):
             self._error_items += 1
         elif item.status == "cancelled":
             self._cancelled_items += 1
+        if (self._delivered_count >= self.total and self.first_submit_at is not None
+                and self.last_result_at is None):
+            now = perf_counter()
+            self.last_result_at = now
+            if self.clock.measurement_active():
+                self.clock.mark_measure_end(now=now)
         return item
 
 

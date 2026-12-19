@@ -1490,35 +1490,60 @@ Fixed definitions:
   are subsets of the wait time, measured over the wait window itself (never
   before it, never including inference or writes), and they are never added to
   the total. The **measurement interval** is from the first item submission to
-  the last result being fixed; its wall clock (`measurement.wall_s`) is the
-  denominator. Session creation, warm-up and startup are recorded separately
-  (`session_create_s`, `warmup_s`, `startup_s`) and stay outside the interval.
-  Post-processing activation + selection is reclassified from the coordinator
-  inference state into the independent `postprocess` state (from the core's
-  `postprocess_s` increment), so state time still closes to the interval wall.
-  If `other` exceeds 5 % of the interval or the interval states do not close to
-  the interval wall, the measurement is marked unmeasured with a reason and the
-  stage thresholds are not judged (`threshold_checks.judged = false`) instead
-  of publishing a verdict.
+  the last result being fixed (streaming closes on its last delivered item);
+  its wall clock (`measurement.wall_s`) is the denominator. Session creation,
+  warm-up and startup are recorded separately (`session_create_s`,
+  `warmup_s`, `startup_s`) and stay outside the interval. Delivery,
+  finalisation, logging and progress callbacks are outside the `inference`
+  state; the exclusive `inference` state is aligned with the core's
+  stack + session.run time (activation + selection are reclassified into
+  `postprocess`; other call overhead is moved to `other`). If a reclassification
+  would move more time than the source state actually has, the measurement is
+  marked unmeasured (`reclassify_overflow`) instead of silently truncating.
+  The whole-run accounting is always published separately in
+  `full_accounting` (also aliased as `coordinator_full`) with its own
+  `unmeasured` flag; `measurement.unmeasured` depends only on the interval
+  accounting. If `other` exceeds 5 % of the interval or the interval states do
+  not close to the interval wall (within `max(1 % of wall, 10 µs)` rounding
+  allowance), the measurement is marked unmeasured with a reason and the stage
+  thresholds are not judged (`threshold_checks.judged = false`). The ratio
+  tests (`other` / residual) apply when the interval wall is at least 50 ms;
+  exactly 50 ms is judged and shorter practice runs are exempt. A run that
+  never submits an item has no interval and is unmeasured with
+  `no_submission`. Even when a run is unmeasured, observed fields such as
+  `head_blocked_s`, `budget_wait_s`, `coordinator_postprocess_s` and
+  `queue_depth_max` are retained.
 - **Stage judgement (double numerator)**: each interval measurement records
   both `exclusive_ratio` (each exclusive state's seconds / interval wall) and
-  `second_indicator` = `(sum of worker preprocess seconds / workers) / interval
-  wall`. `stage_breakdown` records `decode_s` / `resize_s` / `normalize_s`,
-  `stack_s` / `session_run_s`, and `activate_s` / `select_s` (plus `_n`,
-  `_avg_s`, `_max_s`, and ratios to the interval wall). Threshold checks compare
-  inference >= 70 %, preprocess + postprocess <= 15 % (second indicator +
-  postprocess exclusive ratio), and preprocess alone <= 25 % / <= 20 % (S1
-  after) against the second indicator. Measurements also carry the condition
-  and fixture fingerprints, environment summary, `batch_distribution` (same
-  shape as `batch_hist`), `queue_depth_max`, `head_blocked_s`, and
-  `failed_attempts` (calls, failed calls, item failures and failed-stage
-  attribution). The representative iteration rule is recorded as
-  `representative_definition` (1 iteration: only; 2: larger wall; 3 or more:
-  median wall value, earliest index on ties). Result payloads are schema
-  validated when `run` finishes: missing required keys or an interval state sum
-  differing from `wall_s` by more than 1 % exit non-zero. Sweep conditions are
+  `second_indicator` = `(preprocess_total_s / workers) / interval wall`, where
+  `preprocess_total_s = decode_s + preprocess_worker_s` (decode is part of
+  preprocessing) and `preprocess_worker_s` is the summed resize + normalize
+  worker time. `stage_breakdown` records the `_s` values for `decode_s` /
+  `resize_s` / `normalize_s`, `stack_s` / `session_run_s`, and `activate_s` /
+  `select_s`, plus `preprocess_worker_s`, `preprocess_total_s`, `inference_s`,
+  `postprocess_s` and their `ratio_to_wall` map; the `_n` / `_avg_s` / `_max_s`
+  timers remain in `stats` / `stats_per_iteration`, not inside
+  `stage_breakdown`. Threshold checks compare inference >= 70 %, preprocess +
+  postprocess <= 15 % (second indicator + postprocess exclusive ratio), and
+  preprocess alone <= 25 % / <= 20 % (S1 after) against the second indicator.
+  Measurements also carry the condition and fixture fingerprints, environment
+  summary, `batch_distribution` (same shape as `batch_hist`), `queue_depth_max`,
+  `head_blocked_s`, and `failed_attempts` (calls, failed calls, item failures
+  and failed-stage attribution). The representative iteration rule is recorded
+  as `representative_definition`: 1 iteration uses that run; 2 use the larger
+  wall; 3 or more use the iteration closest to the median wall value (for an
+  even iteration count the median is the average of the two middle wall values,
+  and ties choose the earliest index). Result payloads are schema validated on
+  CLI `run` output, the `run --resume` target and the `compare --current`
+  input: missing/invalid keys, non-finite numbers, inconsistent ratios,
+  thresholds or fingerprints, or an interval state sum differing from `wall_s`
+  by more than `max(1 %, 10 µs)` exit non-zero (direct Python `compare()` /
+  `resume_check()` keep their primitive contract checks). Sweep conditions are
   clamped to the fixture: `batch <= image count` and
-  `workers <= floor(image count / batch)`.
+  `workers <= floor(image count / batch)`; requested and applied batch/workers
+  are both recorded (`condition_clamped`), and `plan` deduplicates collapsed
+  conditions and reports them as duplicates. Invalid batch / workers /
+  fixture-count values are rejected with an error.
 - **Histograms**: `batch_hist` = `{"ok": {"4": n}, "failed": {...}}` and
   `shape_hist` = `{"real": {"Bx3xHxW": n}, "padded": {...}}` (padded rows are
   counted separately from real rows). `infer_calls` counts attempts including
