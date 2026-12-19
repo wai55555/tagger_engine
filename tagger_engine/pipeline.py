@@ -492,6 +492,10 @@ class _TaggingPipeline:
         if self.progress_cb and (done % self.step == 0 or done == self.total):
             self.progress_cb(done, self.total)
 
+    def _has_unemitted_cancelled_sweep(self) -> bool:
+        """順序保証版は掃引 cancelled を持たないため常に False。"""
+        return False
+
     def _note_result_fixed(self) -> None:
         """最後の結果が確定した時点で計測区間を閉じる。"""
         if self.head >= self.total and self.first_submit_at is not None:
@@ -1253,8 +1257,11 @@ class _TaggingPipeline:
             # 最後の結果確定まで到達しなかった（停止・致命的失敗）。区間は閉じるが
             # 未計測として扱う。
             force_reason = (getattr(self, "_stream_incomplete_reason", None)
-                            or getattr(self, "_measurement_force_unmeasured_reason", None)
-                            or "teardown_before_last_result")
+                            or getattr(self, "_measurement_force_unmeasured_reason", None))
+            if force_reason is None and self._has_unemitted_cancelled_sweep():
+                force_reason = self._pending_sweep_reason
+            if force_reason is None:
+                force_reason = "teardown_before_last_result"
             self.clock.mark_measure_end(reason=force_reason)
         with self.clock.state("teardown"):
             if self.executor is not None:
@@ -1282,13 +1289,18 @@ class _TaggingPipeline:
                 # 台帳が合わない分はもう追えないので、run 終了時に残量を捨てる。
                 self.budget.reserved_bytes = 0
         if self.stats is not None:
-            if self.first_submit_at is not None and self.last_collect_at is not None:
+            if self.first_submit_at is not None:
+                end_at = (self.last_collect_at
+                          if self.last_collect_at is not None
+                          else perf_counter())
                 self.stats['preprocess_wall_s'] = max(
-                    0.0, self.last_collect_at - self.first_submit_at)
+                    0.0, end_at - self.first_submit_at)
             else:
                 self.stats['preprocess_wall_s'] = 0.0
             if self.budget is None:
-                for budget_key in [key for key in self.stats if key.startswith("pixel_budget")]:
+                for budget_key in [
+                        key for key in self.stats
+                        if isinstance(key, str) and key.startswith("pixel_budget")]:
                     self.stats.pop(budget_key, None)
             local_stats = self._run_local_stats()
             self.stats["failed_items"] = int(self.result.errors)
@@ -1478,6 +1490,7 @@ def run_tagging(
     推論せず、適格判定（重複・既存・ASKの分類）だけを行って残りを
     error 化する。コールバックはコーディネータスレッドから呼ばれる。
     """
+    _reset_per_run_stats(stats)
     reason = unsupported_reason or getattr(tagger, "unsupported_reason", None)
     if reason or _pipeline_compatible(tagger):
         pipeline = _TaggingPipeline(
@@ -1533,6 +1546,26 @@ def run_tagging(
         hooks=hooks, progress_cb=progress_cb, stop_checker=stop_checker,
         failed_paths=failed_paths, stats=stats,
     )
+
+
+def _reset_per_run_stats(stats: dict | None) -> None:
+    """前 run の集計・予算・measurement を持ち越さないよう初期化する。
+
+    非文字列キーは安全に素通しする。ステージ累計キーは再利用時の差分化のため
+    ここでは消さない（measurement 計算側が開始時スナップショットとの差分を取る）。
+    """
+    if not isinstance(stats, dict):
+        return
+    stats["preprocess_wall_s"] = 0.0
+    removable = {
+        "measurement", "full_accounting", "head_blocked_s",
+        "budget_wait_s", "queue_depth_max",
+    }
+    for key in list(stats):
+        if not isinstance(key, str):
+            continue
+        if key in removable or key.startswith(("coordinator_", "pixel_budget")):
+            stats.pop(key, None)
 
 
 def _reset_stream_stats(stats: dict, *, raw_scores: bool) -> None:
@@ -2050,6 +2083,15 @@ class _StreamingPipeline(_TaggingPipeline):
             self._cancelled_items += 1
         return item
 
+    def _has_unemitted_cancelled_sweep(self) -> bool:
+        """停止後、まだ生成していない cancelled 掃引項目が残っているか。"""
+        if self._pending_sweep_reason != "stream_stopped":
+            return False
+        for index in range(self.total):
+            if not self._delivered[index] and index not in self._sweep_skip:
+                return True
+        return False
+
     def _finalize_stream_interval_if_complete(self) -> None:
         """全件配送済みなら区間を閉じる（next 再開でも close 経路でも同じ）。"""
         if (self._delivered_count < self.total or self.first_submit_at is None
@@ -2083,6 +2125,7 @@ def _iter_serial_results(tagger, paths, *, thresholds, max_tags, stop_checker, s
     """
     total = len(paths)
     if stats is not None:
+        _reset_per_run_stats(stats)
         _reset_stream_stats(stats, raw_scores=False)
         stats["effective_batch"] = 1
         stats["effective_workers"] = 1
@@ -2161,6 +2204,7 @@ def iter_tag_results(
     既存の公開 API 契約どおり保証外。
     """
     if stats is not None:
+        _reset_per_run_stats(stats)
         _reset_stream_stats(stats, raw_scores=raw_scores)
         stats["effective_batch"] = 0
         stats["effective_workers"] = 0
@@ -2321,6 +2365,7 @@ def _run_serial(tagger, image_paths, *, thresholds, max_tags, hooks,
     モード判定とASK解決、write_fnの例外はその1件のerror（MemoryErrorは伝播）、
     未知kindはerror、account/on_accountedは1件1回まで。
     """
+    _reset_per_run_stats(stats)
     paths = list(image_paths)
     total = len(paths)
     result = PipelineResult(total=total, effective_batch=1, effective_workers=1)
