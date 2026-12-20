@@ -1,5 +1,7 @@
 # tagger_engine
 
+[English](README.md) | [日本語](README_ja.md)
+
 ONNX tagger and Florence-2 captioner engine extracted from
 [ImageTaggerGUI](https://github.com/wai55555/ImageTaggerGUI): model registry,
 inference-config validation, preprocessing, batched inference pipeline, ONNX
@@ -13,25 +15,36 @@ generation.
 
 ## Install
 
+The package is not currently published on PyPI (`pip install tagger_engine`
+does not resolve); install it from this Git repository with the required
+extra in a PEP 508 direct reference. The current release is `0.4.0` (tag
+`v0.4.0`, commit `166457f80e9aef08079c08ba5d56f3a494eb618d`):
+
 ```bash
-pip install "tagger_engine[cpu]"       # onnxruntime
-pip install "tagger_engine[gpu]"       # onnxruntime-gpu
-pip install "tagger_engine[directml]"  # onnxruntime-directml (Windows only)
-pip install "tagger_engine[cpu,captioner]"  # + tokenizers for the captioner
+pip install "tagger_engine[cpu] @ git+https://github.com/wai55555/tagger_engine.git@v0.4.0"
+pip install "tagger_engine[gpu] @ git+https://github.com/wai55555/tagger_engine.git@v0.4.0"
+pip install "tagger_engine[directml] @ git+https://github.com/wai55555/tagger_engine.git@v0.4.0"
+pip install "tagger_engine[cpu,captioner] @ git+https://github.com/wai55555/tagger_engine.git@v0.4.0"
 ```
 
-The `cpu` / `gpu` / `directml` extras pin ONNX Runtime to `1.23.0`; the
-separate `captioner` extra adds `tokenizers==0.23.1` for `build_captioner` and
-is not part of the base install. `requires-python = ">=3.10"`.
+The `cpu` / `gpu` / `directml` extras pin ONNX Runtime to `1.23.0`; choose
+exactly **one** ONNX Runtime provider extra (the optional `captioner` extra adds
+`tokenizers==0.23.1` for `build_captioner` and can be combined with the chosen
+provider extra, e.g. `[cpu,captioner]`; it is not a second ORT extra and is not
+part of the base install). `requires-python = ">=3.10"` with no declared
+upper bound (CI verifies Python 3.10 on Ubuntu and Windows, plus extra
+resolution there; DirectML is Windows-only). The `gpu` extra requires a
+compatible `onnxruntime-gpu==1.23.0` wheel for the target OS/Python, and model
+assets/extra runtime DLLs are not bundled.
 
 Consumers pin the release tag **and** the commit it points at (see
 [Versioning and compatibility policy](#versioning-and-compatibility-policy)):
 
 ```bash
-# tag pin
-pip install "git+https://github.com/wai55555/tagger_engine.git@v0.2.1"
+# tag pin with an extra
+pip install "tagger_engine[cpu] @ git+https://github.com/wai55555/tagger_engine.git@v0.4.0"
 # commit pin (same release, immune to a moved tag)
-pip install "git+https://github.com/wai55555/tagger_engine.git@a19556f7cb0a195e93b62749a37da46b273705b8"
+pip install "tagger_engine[cpu] @ git+https://github.com/wai55555/tagger_engine.git@166457f80e9aef08079c08ba5d56f3a494eb618d"
 ```
 
 ## Usage
@@ -43,7 +56,7 @@ import tagger_engine
 
 models = Path("models")
 built = tagger_engine.build_tagger(
-    "wd-eva02-large-tagger-v3", models, device="auto",
+    "wd_eva02_large_v3", models, device="auto",
 )
 if built.kind != "ok":
     # kind is a machine-readable vocabulary, reason is human-readable.
@@ -108,6 +121,13 @@ path — they belong to the model-config helpers. To get the model's own values,
 pass them explicitly, for example the seed produced by
 `seed_thresholds_limits(ui_cfg, as_enum=True)` (per-category thresholds and
 caps, including the `1.1` / `0` blocked defaults for unconfigured categories).
+The engine does not read `ui` from a manifest automatically: the caller obtains
+`raw_ui = entry.config.get("ui")` from the `ModelEntry.config` returned by
+`discover_models`/`get_model_entry`, checks it is a dict (`ui_cfg = raw_ui if
+isinstance(raw_ui, dict) else {}`), and passes it to `seed_thresholds_limits` /
+`thresholds_limits_for_tagger`. If no thresholds are passed to
+`run_tagging`/`collect_tag_results`, they use the `0.0` threshold behavior
+described above regardless of `ui`.
 
 `build_tagger` returns a `BuildResult` (`tagger`, `entry`, `reason`,
 `model_path`, `kind`) whose `kind` is `ok` / `missing` / `unknown_model` /
@@ -152,7 +172,7 @@ by the consumer (model assets are **not** bundled and downloading them is the
 consumer's responsibility):
 
 ```bash
-pip install "tagger_engine[cpu,captioner]"
+pip install "tagger_engine[cpu,captioner] @ git+https://github.com/wai55555/tagger_engine.git@v0.4.0"
 ```
 
 ```python
@@ -426,234 +446,6 @@ if not cancelled:
   orientation, resampling selection) are included there. There is **no
   real-model golden gate** in CI.
 
-### キャプショナー（Florence-2、日本語）
-
-`tagger_engine` は captioner モデル種別（`model_config.json` の
-`model_type: "captioner"`）も受け入れます。API は追加型で、`build_tagger` の
-契約は変わりません（captioner エントリは従来どおり `unsupported`、
-`model_type=captioner is not a tagger` を返します）。
-
-`tokenizers` は optional extra です。モデル資産は同梱せず、利用側が配置した
-モデルディレクトリを読みます（ダウンロードは利用側の責務）。
-
-```bash
-pip install "tagger_engine[cpu,captioner]"
-```
-
-```python
-from pathlib import Path
-
-from PIL import Image
-
-import tagger_engine
-
-models = Path("models")
-image_path = Path("image.png")
-built = tagger_engine.build_captioner("florence2_base_ft", models)
-if built.kind != "ok":
-    raise SystemExit(f"{built.kind}: {built.reason}")
-captioner = built.captioner
-cfg = captioner.config
-task_key = cfg.default_task
-prompt = cfg.tasks.get(task_key, "Describe with a paragraph what is shown in the image.")
-with Image.open(image_path) as opened:
-    image = opened.copy()
-text, cancelled = captioner.generate(image, prompt, stop_checker=None)
-if not cancelled:
-    ...  # 画像列の反復・書き込み・停止 UI は利用側
-```
-
-- **provider は CPU のみ**: `build_captioner` に `device` 引数は無く、全セッションを
-  `CPUExecutionProvider` だけで構築します。CUDA での実測は対応表のとおりです
-  （動作はするが CPU より約 1.6 倍遅い、VRAM が約 1.7 GB 増える、caption の内容が
-  CPU と異なる、Memcpy 警告が多数出る）。DirectML は**未検証**です。他の provider
-  へのフォールバックは行いません。
-- **ランタイム準備と DirectML**: ONNX Runtime が未ロードのとき、captioner は
-  import の前にランタイムを準備します。CUDA/DirectML 向けの準備が GPU
-  コンポーネント未整備のためだけに false（コア復元済み、または差し替えなし）と
-  なった場合はコア安全な再利用可状態として扱い、captioner は `prepare_runtime` を
-  再実行せず、利用側の device 選択（記録済みの device と種別）と GPU 未整備の
-  失敗理由を保持します。プロセス内で準備が未実行か、保留アンインストールや
-  コア復元失敗、mirror/capi 失敗などコア状態が不明な失敗があった場合のみ
-  `prepare_runtime(base_dir, device="cpu")` を呼び、前回起動で差し替えた DirectML
-  コアが残っていれば元の CPU コアへ復元します（`base_dir` は tagger と同じ既定に
-  従う `gpu_runtime/` の基準ディレクトリ）。GPU 向けの device/種別選択があった
-  失敗では、CPU 再準備の前後でその device/種別と失敗理由を退避・復元するため、
-  コア復元で利用側の選択や GUI の失敗理由を消しません。`device` 省略（暗黙 auto）
-  の場合は captioner の CPU 準備で `cpu` を利用側の device 選択として記録せず、
-  省略のまま保持するため、後続の device 省略 `prepare_runtime`/`preload_gpu_dlls`
-  も auto/manifest 順で解決します。コアが安全な状態に戻る準備（成功または GPU
-  未整備の復元）では ORT の import 失敗キャッシュも解除し、コア復元後の再 import を
-  可能にします。ONNX Runtime ローダーは必須属性が callable な完成モジュールだけを
-  `sys.modules` から採用し、部分初期化モジュールは採用せず通常 import（import
-  lock 待ち）に倒してキャッシュせず、外部修復後は import 失敗を恒久的にキャッシュ
-  せず再試行します。完成判定は必須属性が callable な完成オブジェクト（必須属性を
-  持つ非モジュールのダックタイピングも含む）だけを採用し、属性取得の例外は外へ
-  漏らさず不完全扱いにします。CPU 準備が false を返した場合は不明なコア状態のまま ONNX
-  Runtime を import せず、`prepare_failure_reason()` を含む `RuntimeError` で
-  構築を失敗させます。コア状態不明の失敗は再利用せず再試行します。
-  DirectML/CUDA/CPU のいずれかで準備が成功済みなら、その状態を再利用して
-  `prepare_runtime` を再実行しません（別の `base_dir` で再判定せず、準備状態も
-  上書きしません）。同じプロセスでタガーに DirectML を使う場合——
-  `build_tagger(device="directml")` または `device="auto"` が DirectML に
-  解決される場合——は、captioner を構築する**前に**タガーと同じ device
-  （`"auto"` または明示 `"directml"`）で `prepare_runtime(base_dir, device=...)`
-  を呼んでください。captioner の構築時に ONNX Runtime が import され、それ以降の
-  コア差し替えは効かないため、後から `build_tagger` を呼ぶと CPU へ
-  フォールバックします。
-- **モデルファイルと manifest 解決**: レジストリの captioner エントリから
-  `network.files` を解決します。役割候補は basename が `.onnx` で終わり、役割名を
-  ちょうど 1 つだけ含むものに限定します。`.onnx.data` や `*_config.json` は役割名を
-  含んでいても無視し、役割名を 2 つ以上含む basename（統合版の
-  `encoder_model_decoder_model_merged.onnx` 等）も役割候補にしません。必要な 4 つの
-  ONNX は役割名 `vision_encoder` / `embed_tokens` / `encoder_model` /
-  `decoder_model_merged`（basename に役割名を含むもので判定）で、同一役割に候補が
-  複数ある場合は既定名 `<role>_quantized.onnx` がちょうど 1 件ならそれを選び、
-  それ以外は曖昧として error にします。manifest に無い役割は従来の
-  `onnx/<role>_quantized.onnx` へフォールバックします。同じファイルが 2 役割に
-  選ばれた場合も error です。tokenizer は basename が `tokenizer.json` の候補から
-  モデル直下（パス区切りなし）の 1 件を優先し、複数候補が残る場合は曖昧として
-  error、候補が無ければモデル直下の `tokenizer.json` へフォールバックします。
-  安全でない役割・tokenizer 候補パス（絶対パス・`..`・バックスラッシュ・
-  ドライブ/コロン）は `error` にします。設定検証は manifest の `captioner` 節
-  （ある場合は dict 必須）と `preprocessor_config.json` を読み、`max_new_tokens`
-  は manifest を正本とし、resampling はファイルが無い・読めない・未知のとき
-  `bilinear` にフォールバックします。消費される値は `ValueError`（`unsupported`
-  として報告）で検証します: manifest の `captioner` 節の未知キー（typo 等）は
-  拒否し、`decoder_layers` / `decoder_attention_heads` / `decoder_head_dim` /
-  `image_size` / `max_new_tokens` は正の整数（bool・float は切り捨てず拒否）で
-  実用上限（`decoder_layers <= 1000000`、`decoder_attention_heads <= 4096`、
-  `decoder_head_dim <= 4096`、`image_size <= 2048`（float32 CHW で約 48 MiB）、
-  `max_new_tokens <= 4096`）以下、組合せ上限
-  （`decoder_attention_heads * decoder_head_dim <= 16384`、
-  `decoder_layers * decoder_attention_heads * decoder_head_dim <= 4194304`）、
-  `d_model` を指定する場合は `decoder_head_dim` 併記時も正の整数で
-  `decoder_attention_heads` で割り切れることを検証し、両方ある場合は
-  `decoder_head_dim == d_model // decoder_attention_heads` も照合する。
-  `d_model` / `decoder_head_dim` の明示 `null` は拒否、`normalize_mean` /
-  `normalize_std` は長さ 3 の有限数で float32 変換後も有限（std は float32 で
-  0 以外）かつ x∈[0,1] で `(x - mean) / std` の float32 結果が有限であること
-  （subnormal std や商がオーバーフローする組は拒否）、`eos_token_id` /
-  `decoder_start_token_id` は非負の符号付き 64-bit 整数（語彙範囲は構築時に
-  解析済み tokenizer のサイズと照合）、`tasks` はある場合に文字列から空でない
-  文字列への dict（`null` は拒否、無指定か `{}` が空）で、読み取り専用として
-  公開し `CaptionerConfig` はハッシュ可能（hash は検証済みフィールドだけを対象と
-  するため未検証フィールドに任意値が入っても壊れない）、`default_task` は
-  文字列。未使用の `image_seq_length` / `bos_token_id` / `pad_token_id` は
-  検証しません。`preprocessor_config.json` は `O_NONBLOCK` で開いて `fstat` で
-  開いた実体が通常ファイルであることを確認し（stat→open の差し替え競合を閉じる）、
-  実読込上限 64 KiB（最大 64 KiB + 1 バイトだけ読み、FIFO・デバイス symlink・
-  stat 後の差し替え・成長ファイルも含めて上限超過は `bilinear`）、欠落・過大・
-  解析不能（深いネストの `RecursionError` や桁数超過の `ValueError` を含む）も
-  `bilinear` にフォールバックします。resampling の許容名は core の単一表を
-  import します。役割ファイル重複は解決パスと既存通常ファイルの
-  `(st_dev, st_ino)` の両方で検出し（hardlink も拒否。`st_ino` が 0 の FS では
-  inode 判定を行わない）、役割ファイルと同じ解決パスまたは inode を指す
-  tokenizer パスも同様に拒否します。全構築・検証診断は単一行かつ有界（表示名
-  100 文字は上限までの先頭だけを走査して切り詰め、パス 200 文字、例外型名
-  100 文字、例外詳細 500 文字、制御文字を escape、一覧は先頭 5 件＋残件数。
-  unknown `model_id`/model type、欠落パス、安全でない/曖昧な名前、不正 KV 名、
-  manifest/`model_files` 未知キー、tokenizer/ONNX Runtime 例外文、`get_string`
-  由来文字列を含む）です。型名取得や例外文字列化が失敗しても既定の有界名へ
-  倒します。tokenizer の語彙サイズは 10,000,000 を上限とし、超過は有界な
-  `ImportError` にします。
-- **引数と直接構築**: `build_captioner(model_id, models_root, *, onnx_threads=0,
-  resource_root=None, get_string=None, base_dir=None)` の `onnx_threads` は 4
-  セッションの `intra_op_num_threads` 上限（0 は ORT 既定）、`resource_root` は
-  `models_root` の後に検索する同梱設定ルート、`get_string` はメッセージ差し替え、
-  `base_dir` はランタイム準備へ渡す基準ディレクトリです。
-  `Florence2Captioner(config, get_string=None, intra_op_num_threads=0, *,
-  model_files=None, tokenizer_path=None, base_dir=None)` は `CaptionerConfig` から
-  直接構築します（duck-typed config は `ValueError`、`CaptionerConfig.model_dir`
-  は `pathlib.Path` 必須。`build_captioner_config(model_dir, model_config)` も
-  `pathlib.Path` と dict manifest 必須で、それ以外は `ValueError`）。
-  `model_files` は役割ごとの ONNX パス、`tokenizer_path` は tokenizer パスの上書きで、
-  省略時は `config.model_dir` 配下の固定配置）。直接渡すモデルファイルと
-  tokenizer パスは FIFO・デバイスファイルを拒否し（既存の非通常ファイルは
-  `ValueError`）、`model_files` は 4 役割名をキーとするマッピングで値はパス必須、
-  `tokenizer_path` と `base_dir` はパス必須（bytes を返す PathLike は拒否）、
-  `get_string` は指定時に callable 必須（`__bool__` が False の callable も保持し、
-  不正は `ValueError`）。引数型検証は依存確認より前に実行するため extra 未導入でも
-  不正引数は `ValueError`、依存不足は従来どおり `ImportError` です。空文字の
-  ルートや不正型のルートは cwd を検索せず `build_captioner` の有界な `error`
-  結果で返します。直接指定の `intra_op_num_threads` も `build_captioner` の
-  `onnx_threads` と同様に正規化・クランプします。`CaptionerConfig` は構築時に
-  同じ消費フィールドを検証し（`max_new_tokens <= 0`、`image_size <= 0`、dict でない
-  `tasks`、空の task prompt、未知の `resampling` 名、範囲外の token id 等は
-  `ValueError`）、直接構築でも manifest 経路と同じ不正値を拒否します。resampling は
-  `resampling_filter` が受け付ける 6 名のいずれか必須です（タイポは拒否、manifest の
-  `preprocessor_config.json` 読み込みは従来どおり無い・読めない・未知なら
-  `bilinear` フォールバック）。`model_files` のキーは 4 役割名のみを受け付け
-  （未知キーは無言で無視せず `ValueError`）、同じ解決パスまたは同じ
-  `(st_dev, st_ino)` inode を 2 役割に割り当てることも拒否します。4 セッションは
-  `tokenizer.json` を解析した後に構築するため、破損・欠落した tokenizer は
-  セッション構築前に失敗します。tokenizer ファイルは非ブロッキングで開いて
-  `fstat` で実体を確認しバイト列を読み、`from_buffer` が使える実装
-  （固定版 `tokenizers` 0.23.1）ではそのバイト列から解析して stat→open の
-  FIFO 差し替えを閉じます。`from_file` の例外と不正な戻り値（callable な
-  `encode`/`decode`/`get_vocab_size` の欠落、正の整数でない・上限超過の語彙
-  サイズ）は元のエラーを保持して `ImportError` に正規化し、`Tokenizer` /
-  `from_file` の遅延属性失敗も同様です。続いて `eos_token_id` /
-  `decoder_start_token_id` を tokenizer の語彙サイズと照合します。decoder は必須の
-  基本入力名と `logits` 出力の存在を照合し、KV 層番号は正規表記（ASCII 数字・`0`
-  以外の先行ゼロなし・6 桁以下）で `decoder_layers` と両方向完全一致することを
-  要求します（余剰 KV 層は拒否）。残り 3 セッション（vision encoder は
-  `pixel_values`、embedding は `input_ids`、encoder は `inputs_embeds` と
-  `attention_mask`）は必須入力名と 3 出力（image features / token embeddings /
-  encoder hidden state）を構築時に照合します。可変長の sequence 次元は入力では
-  symbolic/動的必須（固定値・0 は拒否）、出力では symbolic または正の静的値
-  （0 は拒否）とし、静的 logits は `(1, 1, vocab)`、present KV の系列次元は
-  動的必須です。さらに比較可能な静的 int 次元と宣言 tensor 型を固定契約に
-  照らして照合します
-  （`pixel_values` は `[1, 3, image_size, image_size]` の float32、int64 の
-  token/attention id、encoder/decoder の embedding と encoder hidden states の
-  最終次元は `decoder_attention_heads * decoder_head_dim`、bool の
-  `use_cache_branch`、静的なら KV の batch/heads/head_dim と past 長 0、静的なら
-  `logits` 最終次元は解析済み tokenizer の語彙サイズ、float の
-  `logits`/`present.*`）。静的な負次元（制約の無い位置も含む）と空 shape リスト
-  （rank 0）は期待 rank・次元不一致として拒否し、symbolic/`None`/動的次元と
-  未知の型は照合しません。
-  ONNX Runtime の Python API は余剰グラフ入力が任意入力かを区別できないため、
-  その他の余剰入力名（decoder の非 KV 入力を含む）は拒否しません。不一致は
-  `ValueError`（`build_captioner` では `kind="error"`、診断は短い一覧に上限）です。
-  `generate` は非文字列・空・空白のみの task prompt を画像前処理前に拒否し、
-  トークン 0 件に符号化される prompt も vision encoder 実行前に拒否します。
-  tokenizer の encode 戻り値（`.ids` が `[0, vocab_size)` の int の list/tuple）、
-  生成 id（デコードで再利用する前に検証）、logits の実行時形状
-  `(1, 1, vocab_size)`（batch 1・seq 1・語彙次元完全一致。小さい側も拒否）、
-  decode 戻り値（`str` 必須）も検証し、破損・例外は `ImportError` に正規化します。
-  ONNX Runtime の import も任意例外を欠落依存の `ImportError` に
-  正規化します。
-  `CaptionerConfig` のフィールド名と既定値は層A の保証対象です
-  （Public API contract を参照）。
-- **1 枚単位の入口**: `Florence2Captioner.generate(image, task_prompt,
-  stop_checker=None)` が 4 セッションを KV-cache 契約どおりに実行し
-  `(text, cancelled)` を返します。`stop_checker` は 1 トークンごとに 1 回呼ばれ、
-  `cancelled=True` の `text` は途中断片なので既存 caption へ上書きしてはなりません。
-  画像列の反復・既存ファイル判定・書き込み/配置・進捗/停止 UI は利用側に残ります。
-  同一 captioner インスタンスの並行 `generate` 呼び出しは保証外で、利用側が直列化
-  します（タガーと同じ）。
-- **結果**: `build_captioner` は `CaptionerBuildResult`（`captioner` / `entry` /
-  `reason` / `model_dir` / `kind`）を返します。`kind` は `BuildResult` と同じ
-  `ok` / `missing` / `unknown_model` / `unsupported` / `error` で、`captioner` を
-  使えるのは `ok` のときだけです。`unknown_model` は `entry`/`model_dir` が `None`。
-  非 captioner モデルと不正設定は `unsupported`（前者は `captioner`/`model_dir` が
-  `None`、後者は `entry`/`model_dir` 設定）、captioner エントリ確定後の
-  ファイル欠落・依存不足・安全でない/曖昧なファイル名・構築時例外（破損 ONNX /
-  tokenizer 等）は `missing` または `error` として `entry`/`model_dir` を保持します。
-  不足依存は `error` として `reason` に `ImportError` と不足依存名を返します:
-  `tokenizers` は `tagger_engine[captioner]` extra、`onnxruntime` は固定版の
-  provider extra（`tagger_engine[cpu]` / `tagger_engine[gpu]` /
-  `tagger_engine[directml]`、例 `tagger_engine[cpu,captioner]`）を案内します。
-  `onnxruntime` または `tokenizers` が導入済みで import に失敗した場合
-  （`tokenizers` の `Tokenizer` 属性欠落を含む）は、extra 再導入ではなく
-  元の例外内容を残します。
-- **ゲート**: 実モデル資産は同梱しないため CI に**実モデル golden ゲートは
-  ありません**。captioner の構築・実行経路は合成 4 ONNX＋極小 tokenizer の
-  fixture（`tests/test_captioner.py`）で検証し、ライブラリ責務分のアプリ側
-  caption テスト（設定検証・resampling フォールバック・alpha 合成・EXIF 回転・
-  resampling 選択）もここへ移しました。
-
 ## Model configuration (`model_config.json`)
 
 Each model directory carries a `model_config.json`; `build_inference_config`
@@ -662,12 +454,27 @@ manifests that use only documented values keep working unchanged; the
 resampling validation below is a breaking change for a manifest that relied on
 an unrecognised value being silently accepted.
 
+Only keys documented below are read. Unknown keys at the manifest block level
+(top-level, `network`, `inference`, `tags_csv`, and `ui`) are silently ignored
+(no typo detection; the captioner block is different and rejects unknown keys).
+This exception is the contents of a validated mapping such as
+`inference.max_batch`: unknown keys inside the `max_batch` object are rejected
+as invalid (it sets `unsupported_reason`), not silently ignored.
+When `build_inference_config` records a reason, only the **first** reason is
+kept (`unsupported_reason`), and any non-empty `unsupported_reason` makes
+`build_tagger` return `kind="unsupported"` (the tagger object may still exist
+but must not be used for inference). Validation errors raised as `ValueError`
+(`layout`, `channel_order`, `output_activation`, wrong normalize vector
+type/length) make `build_tagger` return `kind="error"`.
+
 - `inference.max_batch` (optional) declares the model's batch upper bound:
   - a positive integer applies to every provider class;
   - an object maps provider classes to positive integers: `"gpu"` (the GPU
-    execution providers: CUDA, DirectML and TensorRT) and `"cpu"`
-    (`CPUExecutionProvider`). Per-EP keys are not supported: one cap covers
-    the whole `gpu` class.
+    execution providers: `CUDAExecutionProvider`, `DmlExecutionProvider`,
+    `TensorRTExecutionProvider`/`TensorrtExecutionProvider`) and `"cpu"`
+    (everything else, including `CPUExecutionProvider` and any unknown/
+    unlisted EP). Per-EP keys are not supported: one cap covers the whole
+    `gpu` class.
   - Omitting the key means no cap. The key's presence is what is validated: an
     explicit `null`, unknown keys, and non-positive or non-integer values
     (booleans included) are invalid and reported through `unsupported_reason`.
@@ -710,13 +517,287 @@ an unrecognised value being silently accepted.
   `inference.resampling` to one of the six allowed names or remove the key.
   Valid values and manifests without the key are unaffected.
 
+### Adding a tagger model
+
+A new tagger model does not need engine code changes when it fits the
+preprocessing and output contract below. Put a directory directly under a
+models root with `model_config.json`, the ONNX file and the tag file:
+
+```
+<models_root>/<directory>/
+    model_config.json
+    model.onnx                 # or the single .onnx file named in network.files
+    selected_tags.csv          # or tags_csv.file_name / selected_tags*.csv fallback
+```
+
+How `discover_models(models_roots, pixai_model_dir, *, include_missing_pixai=True)`
+finds entries (`models_roots` is a sequence of root paths in priority order;
+there is no `resource_root` keyword—`build_tagger` passes `[models_root,
+resource_root]` when a resource root is supplied):
+
+- `include_missing_pixai` (keyword-only, default `True`) controls whether the
+  synthesized PixAI v0.9 pseudo-entry is included even when
+  `<models_root>/pixai-tagger-v0.9/model.onnx` is absent; with `False` the
+  pseudo-entry is included only when that file exists. Regardless of this
+  flag, `pixai-tagger-v0.9` is always pre-reserved as a seen `model_id`, so a
+  manifest using that ID is always skipped as a duplicate.
+- Roots are scanned in order (`models_root`, then optional `resource_root`).
+  Only **immediate child directories** containing a regular `model_config.json`
+  are considered, in directory-name order within each root. A directory name is
+  reserved as seen as soon as the first root has a directory containing a
+  regular `model_config.json`, **before** that JSON is parsed. Therefore an
+  unreadable/invalid JSON file or non-object in the first root still hides a
+  same-named valid directory in a later root (a directory without
+  `model_config.json` does not reserve the name). `model_dir` is always
+  `<models_root>/<directory>` (the first/user-writable root), even when the
+  config itself was read from `resource_root` (a config-only bundled root).
+- `model_config.json` must be a UTF-8 JSON object without a BOM (a BOM makes
+  parsing fail). An unreadable/invalid JSON file, non-object, invalid
+  `model_id`, unknown `model_type`, or duplicate `model_id` is skipped. Skips
+  are reported only through the debug logger injected by `set_log_fn`; with no
+  logger injected they are silent.
+- `model_id` (optional): defaults to the directory name; must be a non-empty
+  string after trimming; duplicate checking uses the set of already accepted
+  (listed) IDs. `pixai-tagger-v0.9` is reserved by the synthesized pseudo-entry
+  (no `model_config.json` on disk); a manifest using that ID is skipped as a
+  duplicate. Entries skipped for an unknown `model_type` or hidden by an
+  incomplete `manual_download` are **not** added to the seen ID set, so a later
+  entry with the same `model_id` can still be accepted.
+- `model_type` (optional): defaults to `"tagger"` and accepts only `"tagger"` /
+  `"captioner"`. Set `"tagger"` (or omit) for a tagger; a captioner entry is
+  rejected by `build_tagger` as `unsupported`.
+- `model_name` (optional): display name string; defaults to `model_id` when
+  omitted, non-string, or blank.
+- **Display order**: listed IDs use the curated order in
+  `_MODEL_DISPLAY_ORDER`: `pixai-tagger-v1.0`, `pixai-tagger-v0.9`,
+  `wd_eva02_large_v3`, `oppaioracle_v1_1`, `camie_tagger_v2`,
+  `cl_tagger_1_02`, `cl_tagger_v2_01a`, `wd14_convnextv2`,
+  `wd_eva02_2026_canary`, `florence2_base_ft`. Any `model_id` not in that list
+  is accepted and sorted **after all listed IDs, alphabetically by
+  `model_id`** (`order.get(id, len(order)), id`). The relative order among
+  unlisted IDs can therefore change when another unlisted ID is added; adding a
+  model does not change the position of listed IDs.
+- `manual_download` (optional, truthy): hides the entry until all files declared
+  in `network.files` are present. When truthy, `network.files` must be a
+  non-empty object and every key must exist as a file under the resolved model
+  directory (`<models_root>/<directory>/<filename>`); otherwise the model is
+  omitted from `discover_models` (debug log). Discovery itself joins each key
+  directly as `model_dir / name` and does not apply the safe-single-component
+  check: a subdirectory/separator key, a `../` traversal key, or an absolute
+  path can satisfy discovery if that path exists (possibly outside the model
+  directory), then building the tagger fails with `kind="error"` when that name
+  is selected as the ONNX or tags file. Once complete it behaves like any other
+  model.
+
+Manifest keys read by the tagger engine (only these keys have read sites in
+`tagger_engine`; consumer-only metadata such as `license`, `ui.*`, or
+`tags_csv.default_category` is not read by this package):
+
+- **`network` / `network.files`** (object mapping filename to URL string): the
+  engine reads the mapping keys as the declared download/required file names;
+  values are used by the consumer/downloader. For ONNX resolution
+  (`primary_onnx_file_name`): exactly one key whose lowercased name ends in
+  `.onnx` (case-insensitive suffix) is used; if there are zero or multiple such
+  keys, `"model.onnx"` is used when present, otherwise the fallback is
+  `"model.onnx"` (with a debug log). ONNX and
+  `tags_csv.file_name` must be safe single path components: non-empty string,
+  not `.` or `..`, and containing no `/`, `\`, or `:`; unsafe names make
+  `build_tagger` return `kind="error"`.
+- **`inference`** (object; missing/non-object means all defaults):
+
+  | Key | Type / allowed values | Default | Behavior on invalid value |
+  |---|---|---|---|
+  | `input_size` | positive integer (not bool) | `448` | falls back to 448 and records `unsupported_reason` |
+  | `layout` | `"nchw"` or `"nhwc"` | `"nchw"` | raises `ValueError` (build result `error`) |
+  | `channel_order` | `"rgb"` or `"bgr"` | `"rgb"` | raises `ValueError` (build result `error`) |
+  | `rescale_to_unit` | boolean | `true` | falls back to `true` and records `unsupported_reason` |
+  | `pad_color_rgb` | list/tuple of 3 integers 0–255; `null` is accepted and is equivalent to omitting the key | `[0, 0, 0]` | falls back to default and records `unsupported_reason` |
+  | `alpha_background_rgb` | list/tuple of 3 integers 0–255, or `null` | `[255, 255, 255]` | falls back to white and records `unsupported_reason`; `null` disables alpha flattening and uses `convert("RGB")` (different from `pad_color_rgb`) |
+  | `normalize_mean`, `normalize_std` | each `null` or list/tuple of exactly 3 non-bool numbers | `[0.485, 0.456, 0.406]`, `[0.229, 0.224, 0.225]` | wrong type/length raises `ValueError` (`error`); non-finite values or `std <= 0` disable both (set `null`) and record `unsupported_reason`; if either is `null`, normalization is skipped |
+  | `extra_inputs` | list/tuple of strings | `[]` | falls back to `[]` and records `unsupported_reason`; the only generated extra input is `padding_mask`; any other declared name makes the session `unsupported` (see the extra-input rules below) |
+  | `output_name` | string or `null` (stored as `InferenceConfig.output_name_hint`) | `null` | non-string falls back to `null` and records `unsupported_reason` |
+  | `output_activation` | `"sigmoid"` or `"none"` | `"sigmoid"` | raises `ValueError` (`error`) |
+  | `resampling` | `nearest`, `bilinear`, `bicubic`, `lanczos`, `box`, `hamming` (case/outer whitespace ignored for validation; original string kept) | `"lanczos"` | unknown/invalid falls back to `lanczos` and records `unsupported_reason` |
+  | `max_batch` | omitted = no cap; positive integer (all classes); or object with only `"gpu"`/`"cpu"` keys and positive integer values; `"cpu"` means all non-GPU classes including unknown EP; `{}` = no cap | omitted (no cap) | explicit `null`, unknown keys, non-positive/non-integer/bool values disable the cap and record `unsupported_reason` |
+
+  `max_batch` caps automatic and explicit batch settings in the pipeline entry
+  points (`run_tagging`, `collect_tag_results`, `iter_tag_results`); direct
+  low-level calls (`infer_prepared`, `infer_prepared_scores`, `infer_batch`) are
+  not clamped. A fixed ONNX batch dimension takes precedence over the declared
+  cap in the pipeline (see the example in the `max_batch` bullet above).
+  `output_name` resolution order: use the hint if it is present in session
+  outputs; otherwise if there is exactly one output use it; otherwise try
+  `"prediction"` then `"logits"`; if still ambiguous the tagger is
+  `unsupported` (the output tensor cannot be identified).
+
+  Extra-input/session-shape rules (construction and first inference):
+  - The primary image input must be the **first** session input (`inputs[0]`);
+    its name must not be `padding_mask`; it must be 4D `tensor(float)` with
+    fixed channel dimension 3 (if fixed), fixed spatial dimensions equal to
+    `input_size` (if fixed), and a fixed batch dimension of at most 64. Any
+    violation makes the tagger `unsupported`.
+  - If `extra_inputs` lists `padding_mask`, the session must contain an input
+    named `padding_mask` (missing -> unsupported with
+    `生成する追加入力がセッション入力にありません`). Its shape rank must be
+    exactly 3 unconditionally (`len(shape) == 3`); if its metadata is declared,
+    its dtype must be `tensor(bool)`, any fixed spatial dimension must equal
+    `input_size`, and any fixed batch dimension must equal the main input's
+    fixed batch dimension (mismatch -> unsupported). The engine generates this
+    bool mask with `False` on the pasted image region and `True` on padding.
+  - If `extra_inputs` lists any name other than `padding_mask`, construction
+    returns `unsupported` (`コードが生成できない追加入力が指定されています`).
+  - If the session has an extra input not listed in `extra_inputs` (after the
+    first input), construction can still return `ok`; if inference then fails
+    before any successful inference (single-item/fixed-batch failure, or the
+    final split retry), the pipeline marks the tagger `unsupported_reason`
+    `生成対象外の必須セッション入力があり推論できません` (an ungenerated required
+    session input prevents inference), sets `stats["final_cap"] = 0`, and
+    stops; the undeclared input is never fed.
+- **`tags_csv`** (object; missing/non-object means defaults):
+  - `file_name` (optional string): safe single path component resolved relative
+    to the model directory. Unsafe truthy name -> `kind="error"`; missing file
+    -> `kind="missing"`. `null`, `false`, or any other falsey value is treated
+    as omitted and falls through to the search below. If omitted/empty, the
+    engine searches the model directory in order: `selected_tags.csv`,
+    `selected_tags_v3.csv`, `selected_tags_v3c.csv`, then sorted
+    `selected_tags*.csv`; the first existing file is used.
+  - `format` (default `"pixai6col"`): exact case-sensitive match against one of
+    `pixai6col`, `simple3col`, `wd4col`, `idx_json`, `pixai_v1_config`,
+    `camie_metadata_json` (no trimming or case folding). The builder does not
+    validate this value; an unknown format fails in `load_selected_tags` with
+    `ValueError` (build result `error`). Loader shapes:
+    - `pixai6col`: CSV with header skipped; columns by zero-based index: name
+      at 2, category at 3, count at 4 (non-integer/blank -> `None`), IPS JSON
+      list at 5.
+    - `simple3col`: header skipped; name at 1, category at 2.
+    - `wd4col`: header skipped; name at 1, category at 2, count at 3.
+    - `idx_json`: JSON index mapping in v1 form (`{"<idx>": {"tag": ..., "category": ...}}`),
+      v2 form (`idx_to_tag` / `tag_to_category` / optional `idx_to_category`),
+      a list of `{"tag"|"name": ..., "category": ...}`, or a dict with a `tags`
+      list; numeric index keys must be contiguous from 0 and duplicates are
+      rejected.
+    - `pixai_v1_config`: JSON object with ordered `tags` list and
+      `tags_split` list of `[category_name, count]` pairs covering all tags.
+    - `camie_metadata_json`: JSON with
+      `dataset_info.tag_mapping.idx_to_tag` and `tag_to_category` (contiguous
+      numeric indices).
+    Category names are trimmed and lowercased before matching; numeric codes
+    are `0`=general, `1`=artist, `2`=rating, `3`=copyright, `4`=character,
+    `5`=meta, `6`=model, `7`=quality, `8`=year, and `9`=rating for
+    wd-14/wd-eva02 manifests (`9` is **not** style; style is only the string
+    `"style"`). An unrecognized category is mapped to `general` so tag rows are
+    never dropped.
+- **Consumer-side `ui` seed metadata (not read by `tagger_engine`)**: the
+  engine does not read a manifest's `ui` key during discovery or build. These
+  keys are consumed only when the caller extracts `ui_cfg =
+  entry.config.get("ui", {})` from the `ModelEntry` and passes it to
+  `seed_thresholds_limits` / `thresholds_limits_for_tagger` /
+  `model_default_threshold` / `model_default_limit`; without that wiring the
+  keys have no effect and inference thresholds default as described in Usage.
+  - `categories`: list of category name strings (default
+    `["general", "character"]`); recognized names are exactly lowercase
+    `general`, `character`, `rating`, `copyright`, `artist`, `meta`, `model`,
+    `quality`, `year`, `style` (matching is exact and case-sensitive here,
+    unlike tag-file category matching). These are the seed targets; in
+    enum-keyed seeding an unknown name is skipped.
+  - `default_threshold`: number; fallback threshold for categories without a
+    category-specific value; default `0.40` for `general`, otherwise `0.50`
+    (with the character rule below).
+  - `default_character_threshold`: number; character override; precedence is
+    `default_thresholds["character"]` (if present) -> this key ->
+    `default_threshold` -> `0.85`.
+  - `default_thresholds`: object mapping category name to number; highest
+    precedence per category (checked before `default_threshold` /
+    `default_character_threshold`).
+  - `default_limits`: object mapping category name to integer; highest
+    precedence per-category max-tag limit (fallbacks: `general` 55,
+    `character` 1, others 0).
+  - Category keys in `ui.categories` and in `default_thresholds` /
+    `default_limits` require the exact lowercase names above; mixed-case or
+    unknown keys are not matched (unlike tag-file categories, which are trimmed
+    and lowercased).
+  - The helper functions do not validate `ui_cfg` types: passing a non-object
+    `ui` (`null`, string, list) directly can raise `AttributeError` on `.get`;
+    `default_thresholds`/`default_limits` set to `null` or a non-object likewise
+    fail when `.get(category)` is called; `categories` is iterated as supplied,
+    so a string iterates characters (all unknown to enum-keyed seeding, leaving
+    every category blocked at threshold `1.1` / limit `0`), and non-string
+    entries are skipped. Extract a dict defensively as shown in Usage.
+- **Unknown keys** in the manifest blocks documented here are silently ignored
+  (no typo detection). Use the exact key names in this table; a typo falls back
+  to the default and does not set `unsupported_reason`.
+
+Example manifest for a manually downloaded tagger:
+
+```json
+{
+  "model_id": "my-tagger",
+  "model_name": "My Tagger",
+  "model_type": "tagger",
+  "manual_download": true,
+  "network": {
+    "files": {
+      "model.onnx": "https://example.invalid/my-tagger/model.onnx",
+      "selected_tags.csv": "https://example.invalid/my-tagger/selected_tags.csv"
+    }
+  },
+  "inference": {
+    "input_size": 448,
+    "layout": "nchw",
+    "channel_order": "rgb",
+    "rescale_to_unit": true,
+    "pad_color_rgb": [0, 0, 0],
+    "alpha_background_rgb": [255, 255, 255],
+    "normalize_mean": [0.485, 0.456, 0.406],
+    "normalize_std": [0.229, 0.224, 0.225],
+    "extra_inputs": [],
+    "output_name": null,
+    "output_activation": "sigmoid",
+    "resampling": "lanczos",
+    "max_batch": {"gpu": 2, "cpu": 1}
+  },
+  "tags_csv": {
+    "file_name": "selected_tags.csv",
+    "format": "pixai6col"
+  },
+  "ui": {
+    "categories": ["general", "character"],
+    "default_threshold": 0.40,
+    "default_character_threshold": 0.85,
+    "default_thresholds": {"general": 0.40},
+    "default_limits": {"general": 55, "character": 1}
+  }
+}
+```
+
+What configuration cannot express (these require code changes, not another
+manifest key): arbitrary preprocessing steps or image transforms (only the
+fixed Pillow decode/EXIF/alpha-flatten/aspect-fit resize/center-pad sequence
+above; normalization is a 3-element mean/std only); extra model inputs other
+than the generated `padding_mask` (an unknown extra input name makes the tagger
+unsupported); a different tag-file syntax (only the six formats above exist);
+a different output contract (the main input must be 4D `tensor(float)` with 3
+channels and fixed spatial dimensions matching `input_size`; fixed batch must
+be <= 64; the selected output must be a 2D score tensor whose runtime rows equal
+the batch and columns are at least the tag count, with float/float16/double/
+integer/bool metadata accepted; activations are only `sigmoid` and `none`;
+extra columns beyond the tag count are ignored); and changing the curated
+display-order position of an ID requires updating `_MODEL_DISPLAY_ORDER` in the
+engine. A model with special preprocessing or an incompatible output format
+needs a carefully reviewed engine extension rather than guessing new manifest
+fields.
+
 ## Public API contract
 
-This section is the contract. It is enforced by
+This section is the contract. The English `README.md` is the authoritative
+text; `README_ja.md` is the Japanese translation (its contract and bench
+sections are condensed summaries and the English text takes precedence), and
+the test suite pins that its contract subsection lists the same guaranteed
+names in the same layers. It is enforced by
 `tests/test_public_api_contract.py`, which pins the `__all__` name set, checks
 that every name listed below is importable, and checks that `__version__`
 matches `pyproject.toml`. Adding a guaranteed name means updating this section,
-`__all__` and that test together.
+`__all__`, `README_ja.md` and that test together.
 
 ### Layer A — guaranteed API
 
@@ -1246,7 +1327,9 @@ CHANGELOG entry.
   distribution artifacts is the application's job. Swapping must happen before
   ONNX Runtime is imported; swapping after the import is not guaranteed.
 - The ONNX Runtime version is owned by the engine: the `cpu`, `gpu` and
-  `directml` extras all pin `1.23.0`, and the caller selects exactly one extra.
+  `directml` extras all pin `1.23.0`, and the caller selects exactly one ONNX
+  Runtime provider extra (`cpu`, `gpu`, or `directml`); the optional `captioner`
+  extra can be combined with that chosen provider extra (`[cpu,captioner]`).
 - DirectML adapter selection. The candidate order is
   1. `("DmlExecutionProvider", {"performance_preference": "high_performance"})`
   2. `("DmlExecutionProvider", {"device_id": 0})`
@@ -1310,7 +1393,7 @@ hardware. Every successful run used the requested effective provider
 | cl_tagger_1_02 | measured, 1 image: pass, 1.64 s raw / 1.69 s post-processed, output `[1, 51213]` | measured, 1 image: pass, 0.17 s raw / 0.07 s post-processed, output `[1, 51213]` | **not verified** |
 | oppaioracle_v1_1 (requires a `padding_mask` input; CUDA model) | **build error**: ONNX Runtime CPU 1.23 cannot implement its `MemcpyToHost` node (`NotImplemented: … Memcpy_token_68`), no inference | measured, 1 image: pass, 0.13 s raw / 0.04 s post-processed, output `[1, 19294]` | **not verified** |
 | cl_tagger_v2_01a | **not confirmed — assets absent** (`manual_download`; in this measurement environment only `model_config.json` is present, build returns `unknown_model`) | **not confirmed — assets absent** (same) | **not verified** |
-| florence2_base_ft (captioner; CPU only through `build_captioner`) | measured, 1 image: pass, CPU session load 1.36 s, generate 1.65 s first / 1.52 s warmed, caption generated (`CPUExecutionProvider`) | **not supported by the captioner API (CPU only)**; measured through ONNX Runtime CUDA EP: runs without fallback, 2.57 s first / 2.39 s warmed (≈1.6× slower than CPU), VRAM increase ≈1.1–1.7 GB (≈1.7 GB), caption text differs from CPU, ONNX Runtime emits many Memcpy warnings (455/90/148/135 nodes across the 4 graphs) | **not verified** |
+| florence2_base_ft (captioner; CPU only through `build_captioner`) | measured, 1 image: pass, CPU session load 1.36 s, generate 1.65 s first / 1.52 s warmed, caption generated (`CPUExecutionProvider`) | **not supported by the captioner API (CPU only)**; measured through ONNX Runtime CUDA EP: runs without fallback, 2.57 s first / 2.39 s warmed (≈1.6× slower than CPU), VRAM increase ≈1.1–1.7 GB (≈1.7 GB), caption text differs from CPU, ONNX Runtime emits many Memcpy warnings (per-graph node counts 455/90/148/135 across the 4 graphs) | **not verified** |
 
 - DirectML is **unverified for every model** here, and small-VRAM behaviour is
   only known for the CUDA sample above. Do not assume a model fits a 4–8 GB
@@ -1331,53 +1414,6 @@ hardware. Every successful run used the requested effective provider
 - For the captioner, `build_captioner` exposes CPU only; its CUDA column is a
   reference measurement (not selectable through the API) and DirectML is
   unverified.
-
-#### モデル×provider 検証状況（日本語）
-
-検証はモデル×実行プロバイダ単位です。「実測」は下記環境での記録あり、「未検証」は
-結果を主張しないことを表します。モデル別の行は既存の検証画像 1 枚
-（`frame_f0025.png`、520×420）について、provider ごとに同じ画像で 2 回の呼び出しを
-この順で実行した結果です — 先に raw スコア呼び出し（`infer_prepared_scores`）、
-次に後処理込み呼び出し（`infer_prepared`）。2 回目は温まった状態（初期化・カーネル
-準備済み）で実行されるため、その時間を raw 呼び出しの時間と単純比較することは
-できません（初回呼び出しには初期化が含まれ得るのは全モデル共通です）。PixAI の
-バッチ数値は以前の 10 枚計測の値です。所要時間は WSL2・RTX 4070 12 GB・
-ONNX Runtime 1.23（20 論理 CPU）での単発値であり、他ハードウェアの保証では
-ありません。成功した実行はすべて要求どおりの実効 provider
-（`CPUExecutionProvider` / `CUDAExecutionProvider`）で、CPU へのセッション
-フォールバックは発生していません。
-
-| モデル | CPU | CUDA | DirectML |
-|---|---|---|---|
-| PixAI Tagger v1.0 ONNX（`pixai-tagger-v1.0`。nocturna によるコミュニティ変換。公式 pixai-labs 配布物ではない。fp16 重み、固定 batch 1、float32 入出力、manifest bilinear） | 実測・1 枚: 成功、raw 17.4 秒 / 後処理込み 19.0 秒、出力 `[1, 30877]` | 実測・1 枚: 成功、raw 0.53 秒 / 後処理込み 0.23 秒、出力 `[1, 30877]`。batch 1 pipeline（10 枚）≈ 4.4 枚/秒、VRAM 増加 ≈ 2.2 GB | **未検証** |
-| PixAI Tagger ONNX 0.9（`pixai-tagger-v0.9`、疑似エントリのモデル。deepghs による pixai-labs PixAI Tagger v0.9 のコミュニティ変換。448 px、manifest 既定 `lanczos`） | 実測・1 枚: 成功、raw 1.70 秒 / 後処理込み 1.78 秒、出力 `[1, 13461]` | 実測・1 枚: 成功、raw 0.17 秒 / 後処理込み 0.07 秒、出力 `[1, 13461]` | **未検証** |
-| PixAI Tagger v1.0（Mexes FP16 コミュニティ版、`pixai-tagger-v1.0-mexes-fp16`、bicubic） | 実測・batch 1（10 枚）: ≈ 0.05 枚/秒（≈ 17–19 秒/枚）、ピーク RSS ≈ 6.7–8.5 GB | 実測・batch 1（10 枚）: pipeline ≈ 4.7 枚/秒（raw ≈ 5.0）、VRAM 増加 ≈ 6.3 GB。batch 2: ≈ +10.4 GB で速度劣化なし、**batch 4 は 12 GB VRAM を使い切り失敗** | **未検証** |
-| wd14_convnextv2（wd-14、固定 batch 1） | 実測・1 枚: 成功、raw 0.41 秒 / 後処理込み 0.37 秒、出力 `[1, 9083]` | 実測・1 枚: 成功、raw 0.97 秒 / 後処理込み 0.02 秒、出力 `[1, 9083]` | **未検証** |
-| wd_eva02_large_v3 | 実測・1 枚: 成功、raw 1.59 秒 / 後処理込み 1.61 秒、出力 `[1, 10861]` | 実測・1 枚: 成功、raw 0.15 秒 / 後処理込み 0.06 秒、出力 `[1, 10861]` | **未検証** |
-| wd_eva02_2026_canary | 実測・1 枚: 成功、raw 1.60 秒 / 後処理込み 1.62 秒、出力 `[1, 16473]` | 実測・1 枚: 成功、raw 0.17 秒 / 後処理込み 0.07 秒、出力 `[1, 16473]` | **未検証** |
-| camie_tagger_v2 | 実測・1 枚: 成功、raw 0.54 秒 / 後処理込み 0.52 秒、出力 `[1, 70527]` | 実測・1 枚: 成功、raw 0.14 秒 / 後処理込み 0.02 秒、出力 `[1, 70527]` | **未検証** |
-| cl_tagger_1_02 | 実測・1 枚: 成功、raw 1.64 秒 / 後処理込み 1.69 秒、出力 `[1, 51213]` | 実測・1 枚: 成功、raw 0.17 秒 / 後処理込み 0.07 秒、出力 `[1, 51213]` | **未検証** |
-| oppaioracle_v1_1（`padding_mask` 入力必須の CUDA 向けモデル） | **構築エラー**: ONNX Runtime CPU 1.23 が `MemcpyToHost` ノードを実装しておらず（`NotImplemented: … Memcpy_token_68`）、推論不可 | 実測・1 枚: 成功、raw 0.13 秒 / 後処理込み 0.04 秒、出力 `[1, 19294]` | **未検証** |
-| cl_tagger_v2_01a | **未確認・資産なし**（`manual_download`。この計測環境には `model_config.json` のみ存在し、構築は `unknown_model`） | **未確認・資産なし**（同上） | **未検証** |
-| florence2_base_ft（キャプショナー。`build_captioner` では CPU のみ対応） | 実測・1 枚: 成功、CPU セッション読込 1.36 秒、生成 1.65 秒（初回）/ 1.52 秒（温）、caption 生成（`CPUExecutionProvider`） | **captioner API では非対応（CPU のみ）**; ONNX Runtime CUDA EP での実測: フォールバックなしで動作、2.57 秒（初回）/ 2.39 秒（温）で CPU より約 1.6 倍遅い、VRAM 増加 約 1.1–1.7 GB（約 1.7 GB）、caption の内容が CPU と異なる、ONNX Runtime が Memcpy 警告を多数出力（4 グラフ合計 455/90/148/135 ノード） | **未検証** |
-
-- DirectML は**全モデルで未検証**で、小容量 VRAM の挙動も上記 CUDA 標本の範囲だけ
-  が既知です。4–8 GB のカードに収まるとは仮定しないでください（上記 fp16 版は
-  CUDA で batch 1 に約 6.3 GB、batch 2 に 10.4 GB が必要で、これが宣言例の
-  `gpu` = 2 の根拠です）。
-- CPU フォールバック時の目安: CPU の数値が適用されます。Mexes FP16 版の 1008 px
-  では batch 1 で約 0.05 枚/秒（17–19 秒/枚）、20 論理 CPU でピーク RSS 約
-  6.7–8.5 GB（batch 4 ≈ 17 GB、batch 8 ≈ 30 GB — 32 GB 機では OOM の恐れ）なの
-  で `cpu` = 1 を宣言してください。`build_tagger` は `device` 起因では失敗しません
-  （上記フォールバック契約は不変）: GPU セッションに失敗すると CPU へフォールバック
-  し `last_runtime_fallback_reason()` に記録します。宣言した `cpu` 上限は
-  フォールバック後も効きます。
-- `oppaioracle_v1_1` は実測したタガーの中で唯一、検証に使った ONNX Runtime 1.23 の
-  CPU 実行プロバイダで構築に失敗するモデルです: ONNX グラフに CPU 実行プロバイダが
-  実装していない `MemcpyToHost` ノードを含み、CUDA では動作します。DirectML での
-  挙動は未検証です。
-- captioner は `build_captioner` では CPU のみ対応です。CUDA 列は参考計測であり
-  API からは選択できません。DirectML は未検証です。
 
 ### Versioning and compatibility policy
 
@@ -1451,7 +1487,12 @@ with the actual assets.
 `python -m tagger_engine.bench` (module `tagger_engine/bench.py`) measures the engine through the public API only
 (`build_tagger` + `collect_tag_results`) and writes a JSON payload. The
 measurement *definitions* live in `tagger_engine/measure.py` (not part of the
-guaranteed surface) so that later slices compare like with like.
+guaranteed surface) so that later slices compare like with like. The English
+`README.md` is authoritative for this section too (README_ja.md is a condensed
+Japanese summary). The bench module, CLI options, and output JSON schema are
+**not part of the guaranteed public API** (neither Layer A nor Layer B) and may
+change without notice; payloads carry a schema version and older schema payloads
+are rejected and must be regenerated.
 
 ```bash
 python -m tagger_engine.bench run \
@@ -1867,4 +1908,7 @@ behaviour. The gated path is the batched pipeline (`run_tagging` /
 ## License
 
 MIT. See [LICENSE](LICENSE). This project was extracted from ImageTaggerGUI;
-see [MIGRATION.md](MIGRATION.md) for provenance.
+see [MIGRATION.md](MIGRATION.md) for provenance. The MIT license applies to
+this engine's source code only. Model weights, tag CSVs, and other model assets
+are not bundled; verifying and complying with their licenses/terms is the
+consumer's responsibility.

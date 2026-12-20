@@ -5,23 +5,28 @@ config validation, preprocessing, batched inference pipeline, provider
 resolution, and tag postprocessing. Qt-free; no import-time side effects
 (no file writes, no config reads, no probes at import).
 
-## Installing (git dependency, pinned by commit)
+## Installing (Git dependency, pinned by tag/commit)
 
-The engine ships no model assets. Consumers depend on it by git subdirectory
-with an exact commit pin, and select the ONNX Runtime flavour via extras:
+The engine ships no model assets and is not currently published on PyPI.
+Consumers depend on this standalone repository with an exact release tag or
+commit pin and select the ONNX Runtime flavour via extras:
 
-```toml
-[project]
-dependencies = [
-    "tagger-engine[gpu] @ git+https://github.com/wai55555/ImageTaggerGUI.git@<commit-sha>#subdirectory=tagger_engine",
-]
+```bash
+pip install "tagger_engine[cpu] @ git+https://github.com/wai55555/tagger_engine.git@v0.4.0"
+pip install "tagger_engine[gpu] @ git+https://github.com/wai55555/tagger_engine.git@v0.4.0"
+pip install "tagger_engine[directml] @ git+https://github.com/wai55555/tagger_engine.git@v0.4.0"
+pip install "tagger_engine[cpu,captioner] @ git+https://github.com/wai55555/tagger_engine.git@v0.4.0"
 ```
 
 Extras: `cpu` (onnxruntime), `gpu` (onnxruntime-gpu), `directml`
-(onnxruntime-directml), all pinned to the same ORT version (1.23.0;
-onnxruntime-directml has no 1.23.2 on PyPI, measured 2026-12-13); plus the
-optional `captioner` extra (`tokenizers==0.23.1`) for `build_captioner` /
-`Florence2Captioner` (Florence-2 captioner support).
+(onnxruntime-directml; Windows only), all pinned to the same ORT version
+(1.23.0); choose exactly one ONNX Runtime provider extra. The optional
+`captioner` extra (`tokenizers==0.23.1`) for `build_captioner` /
+`Florence2Captioner` can be combined with the chosen provider extra
+(`[cpu,captioner]`). `requires-python = ">=3.10"` with no
+declared upper bound; CI verifies Python 3.10 on Ubuntu/Windows and resolves
+the extras there (DirectML on Windows only). The `gpu` extra requires a
+compatible `onnxruntime-gpu==1.23.0` wheel for the target platform/Python.
 
 ## Model layout (injected by the caller)
 
@@ -30,7 +35,8 @@ The engine never reads an application config file. Base paths are injected:
 ```
 <models_root>/<model_id>/
     model.onnx            (or the file named in model_config.json network.files)
-    model_config.json     (model_id, model_type, inference, tags_csv, ui, network.files)
+    model_config.json     (model_id, model_type, inference, tags_csv, network.files;
+                           ui is consumer-side seed metadata, not read by this engine)
     selected_tags.csv     (or the tags_csv.file_name from the manifest)
 ```
 
@@ -144,3 +150,9 @@ print(tagger_engine.tagger_identity(built.tagger))
   wheels in a source environment, or the downloadable `gpu_runtime/`
   components in the frozen app). Without a valid `gpu_runtime/`
   manifest, `auto` falls back to CPU.
+
+## License
+
+MIT. The MIT license applies to this engine's source code only. Model weights,
+tag CSVs, and other model assets are not bundled; verifying and complying with
+their licenses/terms is the consumer's responsibility.

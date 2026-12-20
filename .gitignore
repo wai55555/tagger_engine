@@ -10,6 +10,7 @@
 !/LICENSE
 !/MIGRATION.md
 !/README.md
+!/README_ja.md
 !/pyproject.toml
 !/pyrightconfig.json
 !/pytest.ini

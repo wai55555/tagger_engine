@@ -463,6 +463,49 @@ def test_runtime_preparation_state_helpers_are_private():
         assert not hasattr(tagger_engine, name), name
 
 
+def _japanese_contract_sections() -> tuple[str, dict[str, str]]:
+    text = (ROOT / "README_ja.md").read_text(encoding="utf-8")
+    start = text.index("## 公開API契約")
+    end = text.find("\n## ", start + 1)
+    contract = text[start:end if end != -1 else None]
+    sections: dict[str, str] = {}
+    current = ""
+    for line in contract.splitlines()[1:]:
+        if line.startswith("### "):
+            current = line[4:].strip()
+            sections[current] = ""
+        elif current:
+            sections[current] += line + "\n"
+    return contract, sections
+
+
+def _japanese_section(sections: dict[str, str], prefix: str) -> str:
+    for name, body in sections.items():
+        if name.startswith(prefix):
+            return body
+    raise AssertionError(f"Japanese README contract section {prefix!r} is missing")
+
+
+def test_japanese_readme_contract_section_matches_english_surface():
+    """JA 契約節が層ごとに英語版と同じ保証名・正本宣言を持つこと。"""
+    english = (ROOT / "README.md").read_text(encoding="utf-8")
+    japanese = (ROOT / "README_ja.md").read_text(encoding="utf-8")
+    assert "[日本語](README_ja.md)" in english
+    assert "[English](README.md)" in japanese
+    english_start = english.index(_CONTRACT_HEADING)
+    english_end = english.find("\n## ", english_start + 1)
+    english_contract = english[english_start:english_end if english_end != -1 else None]
+    assert "authoritative" in english_contract
+    japanese_contract, sections = _japanese_contract_sections()
+    assert "英語版 `README.md` を正本" in japanese_contract
+    layer_a = _code_spans(_japanese_section(sections, "Layer A"))
+    layer_b = _code_spans(_japanese_section(sections, "Layer B"))
+    not_guaranteed = _code_spans(_japanese_section(sections, "保証外"))
+    assert sorted(LAYER_A_SECTION_NAMES - layer_a) == []
+    assert sorted(LAYER_B_SECTION_NAMES - layer_b) == []
+    assert sorted(UNGUARANTEED_BUT_IMPORTABLE - not_guaranteed) == []
+
+
 def test_bundled_readme_documents_lazy_onnxruntime_import():
     text = (ROOT / "tagger_engine" / "README.md").read_text(encoding="utf-8")
     assert "imports onnxruntime at import time" not in text
