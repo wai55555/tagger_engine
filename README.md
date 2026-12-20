@@ -27,9 +27,11 @@ pip install "tagger_engine[directml] @ git+https://github.com/wai55555/tagger_en
 pip install "tagger_engine[cpu,captioner] @ git+https://github.com/wai55555/tagger_engine.git@v0.4.0"
 ```
 
-The `cpu` / `gpu` / `directml` extras pin ONNX Runtime to `1.23.0`; the
-separate `captioner` extra adds `tokenizers==0.23.1` for `build_captioner` and
-is not part of the base install. `requires-python = ">=3.10"` with no declared
+The `cpu` / `gpu` / `directml` extras pin ONNX Runtime to `1.23.0`; choose
+exactly **one** ONNX Runtime provider extra (the optional `captioner` extra adds
+`tokenizers==0.23.1` for `build_captioner` and can be combined with the chosen
+provider extra, e.g. `[cpu,captioner]`; it is not a second ORT extra and is not
+part of the base install). `requires-python = ">=3.10"` with no declared
 upper bound (CI verifies Python 3.10 on Ubuntu and Windows, plus extra
 resolution there; DirectML is Windows-only). The `gpu` extra requires a
 compatible `onnxruntime-gpu==1.23.0` wheel for the target OS/Python, and model
@@ -120,11 +122,12 @@ pass them explicitly, for example the seed produced by
 `seed_thresholds_limits(ui_cfg, as_enum=True)` (per-category thresholds and
 caps, including the `1.1` / `0` blocked defaults for unconfigured categories).
 The engine does not read `ui` from a manifest automatically: the caller obtains
-`ui_cfg = entry.config.get("ui", {})` from the `ModelEntry.config` returned by
-`discover_models`/`get_model_entry` (or supplies its own mapping) and passes it
-to `seed_thresholds_limits` / `thresholds_limits_for_tagger`. If no thresholds
-are passed to `run_tagging`/`collect_tag_results`, they use the `0.0`
-threshold behavior described above regardless of `ui`.
+`raw_ui = entry.config.get("ui")` from the `ModelEntry.config` returned by
+`discover_models`/`get_model_entry`, checks it is a dict (`ui_cfg = raw_ui if
+isinstance(raw_ui, dict) else {}`), and passes it to `seed_thresholds_limits` /
+`thresholds_limits_for_tagger`. If no thresholds are passed to
+`run_tagging`/`collect_tag_results`, they use the `0.0` threshold behavior
+described above regardless of `ui`.
 
 `build_tagger` returns a `BuildResult` (`tagger`, `entry`, `reason`,
 `model_path`, `kind`) whose `kind` is `ok` / `missing` / `unknown_model` /
@@ -169,7 +172,7 @@ by the consumer (model assets are **not** bundled and downloading them is the
 consumer's responsibility):
 
 ```bash
-pip install "tagger_engine[cpu,captioner]"
+pip install "tagger_engine[cpu,captioner] @ git+https://github.com/wai55555/tagger_engine.git@v0.4.0"
 ```
 
 ```python
@@ -451,9 +454,12 @@ manifests that use only documented values keep working unchanged; the
 resampling validation below is a breaking change for a manifest that relied on
 an unrecognised value being silently accepted.
 
-Only keys documented below are read. Unknown keys in the tagger manifest
+Only keys documented below are read. Unknown keys at the manifest block level
 (top-level, `network`, `inference`, `tags_csv`, and `ui`) are silently ignored
 (no typo detection; the captioner block is different and rejects unknown keys).
+This exception is the contents of a validated mapping such as
+`inference.max_batch`: unknown keys inside the `max_batch` object are rejected
+as invalid (it sets `unsupported_reason`), not silently ignored.
 When `build_inference_config` records a reason, only the **first** reason is
 kept (`unsupported_reason`), and any non-empty `unsupported_reason` makes
 `build_tagger` return `kind="unsupported"` (the tagger object may still exist
@@ -529,6 +535,12 @@ finds entries (`models_roots` is a sequence of root paths in priority order;
 there is no `resource_root` keyword—`build_tagger` passes `[models_root,
 resource_root]` when a resource root is supplied):
 
+- `include_missing_pixai` (keyword-only, default `True`) controls whether the
+  synthesized PixAI v0.9 pseudo-entry is included even when
+  `<models_root>/pixai-tagger-v0.9/model.onnx` is absent; with `False` the
+  pseudo-entry is included only when that file exists. Regardless of this
+  flag, `pixai-tagger-v0.9` is always pre-reserved as a seen `model_id`, so a
+  manifest using that ID is always skipped as a duplicate.
 - Roots are scanned in order (`models_root`, then optional `resource_root`).
   Only **immediate child directories** containing a regular `model_config.json`
   are considered, in directory-name order within each root. A directory name is
@@ -569,11 +581,13 @@ resource_root]` when a resource root is supplied):
   in `network.files` are present. When truthy, `network.files` must be a
   non-empty object and every key must exist as a file under the resolved model
   directory (`<models_root>/<directory>/<filename>`); otherwise the model is
-  omitted from `discover_models` (debug log). Discovery itself does not apply
-  the safe-single-component check to these required names: a subdirectory or
-  separator key can satisfy discovery if the path exists, then building the
-  tagger fails with `kind="error"` when that name is selected as the ONNX or
-  tags file. Once complete it behaves like any other model.
+  omitted from `discover_models` (debug log). Discovery itself joins each key
+  directly as `model_dir / name` and does not apply the safe-single-component
+  check: a subdirectory/separator key, a `../` traversal key, or an absolute
+  path can satisfy discovery if that path exists (possibly outside the model
+  directory), then building the tagger fails with `kind="error"` when that name
+  is selected as the ONNX or tags file. Once complete it behaves like any other
+  model.
 
 Manifest keys read by the tagger engine (only these keys have read sites in
 `tagger_engine`; consumer-only metadata such as `license`, `ui.*`, or
@@ -582,9 +596,10 @@ Manifest keys read by the tagger engine (only these keys have read sites in
 - **`network` / `network.files`** (object mapping filename to URL string): the
   engine reads the mapping keys as the declared download/required file names;
   values are used by the consumer/downloader. For ONNX resolution
-  (`primary_onnx_file_name`): exactly one key ending in `.onnx` is used; if
-  there are zero or multiple such keys, `"model.onnx"` is used when present,
-  otherwise the fallback is `"model.onnx"` (with a debug log). ONNX and
+  (`primary_onnx_file_name`): exactly one key whose lowercased name ends in
+  `.onnx` (case-insensitive suffix) is used; if there are zero or multiple such
+  keys, `"model.onnx"` is used when present, otherwise the fallback is
+  `"model.onnx"` (with a debug log). ONNX and
   `tags_csv.file_name` must be safe single path components: non-empty string,
   not `.` or `..`, and containing no `/`, `\`, or `:`; unsafe names make
   `build_tagger` return `kind="error"`.
@@ -622,20 +637,22 @@ Manifest keys read by the tagger engine (only these keys have read sites in
     `input_size` (if fixed), and a fixed batch dimension of at most 64. Any
     violation makes the tagger `unsupported`.
   - If `extra_inputs` lists `padding_mask`, the session must contain an input
-    named `padding_mask`; if its metadata is declared, it must be
-    `tensor(bool)`, rank 3, fixed spatial dimensions equal to `input_size`, and
-    any fixed batch dimension must equal the main input's fixed batch
-    dimension. Missing or mismatching `padding_mask` makes construction
-    `unsupported`. The engine generates this bool mask with `False` on the
-    pasted image region and `True` on padding.
+    named `padding_mask` (missing -> unsupported with
+    `生成する追加入力がセッション入力にありません`). Its shape rank must be
+    exactly 3 unconditionally (`len(shape) == 3`); if its metadata is declared,
+    its dtype must be `tensor(bool)`, any fixed spatial dimension must equal
+    `input_size`, and any fixed batch dimension must equal the main input's
+    fixed batch dimension (mismatch -> unsupported). The engine generates this
+    bool mask with `False` on the pasted image region and `True` on padding.
   - If `extra_inputs` lists any name other than `padding_mask`, construction
-    returns `unsupported` (the engine cannot generate that extra input).
+    returns `unsupported` (`コードが生成できない追加入力が指定されています`).
   - If the session has an extra input not listed in `extra_inputs` (after the
     first input), construction can still return `ok`; if inference then fails
     before any successful inference (single-item/fixed-batch failure, or the
-    final split retry), the pipeline marks the tagger `unsupported` with the
-    reason the reason "an ungenerated required session input prevents inference", sets
-    `stats["final_cap"] = 0`, and stops; the undeclared input is never fed.
+    final split retry), the pipeline marks the tagger `unsupported_reason`
+    `生成対象外の必須セッション入力があり推論できません` (an ungenerated required
+    session input prevents inference), sets `stats["final_cap"] = 0`, and
+    stops; the undeclared input is never fed.
 - **`tags_csv`** (object; missing/non-object means defaults):
   - `file_name` (optional string): safe single path component resolved relative
     to the model directory. Unsafe truthy name -> `kind="error"`; missing file
@@ -699,6 +716,13 @@ Manifest keys read by the tagger engine (only these keys have read sites in
     `default_limits` require the exact lowercase names above; mixed-case or
     unknown keys are not matched (unlike tag-file categories, which are trimmed
     and lowercased).
+  - The helper functions do not validate `ui_cfg` types: passing a non-object
+    `ui` (`null`, string, list) directly can raise `AttributeError` on `.get`;
+    `default_thresholds`/`default_limits` set to `null` or a non-object likewise
+    fail when `.get(category)` is called; `categories` is iterated as supplied,
+    so a string iterates characters (all unknown to enum-keyed seeding, leaving
+    every category blocked at threshold `1.1` / limit `0`), and non-string
+    entries are skipped. Extract a dict defensively as shown in Usage.
 - **Unknown keys** in the manifest blocks documented here are silently ignored
   (no typo detection). Use the exact key names in this table; a typo falls back
   to the default and does not set `unsupported_reason`.
@@ -766,12 +790,14 @@ fields.
 ## Public API contract
 
 This section is the contract. The English `README.md` is the authoritative
-text; `README_ja.md` is the Japanese translation kept in sync with it (the test
-suite pins that the Japanese contract section lists every guaranteed name).
-It is enforced by `tests/test_public_api_contract.py`, which pins the `__all__`
-name set, checks that every name listed below is importable, and checks that
-`__version__` matches `pyproject.toml`. Adding a guaranteed name means updating
-this section, `__all__`, `README_ja.md` and that test together.
+text; `README_ja.md` is the Japanese translation (its contract and bench
+sections are condensed summaries and the English text takes precedence), and
+the test suite pins that its contract subsection lists the same guaranteed
+names in the same layers. It is enforced by
+`tests/test_public_api_contract.py`, which pins the `__all__` name set, checks
+that every name listed below is importable, and checks that `__version__`
+matches `pyproject.toml`. Adding a guaranteed name means updating this section,
+`__all__`, `README_ja.md` and that test together.
 
 ### Layer A — guaranteed API
 
@@ -1301,7 +1327,9 @@ CHANGELOG entry.
   distribution artifacts is the application's job. Swapping must happen before
   ONNX Runtime is imported; swapping after the import is not guaranteed.
 - The ONNX Runtime version is owned by the engine: the `cpu`, `gpu` and
-  `directml` extras all pin `1.23.0`, and the caller selects exactly one extra.
+  `directml` extras all pin `1.23.0`, and the caller selects exactly one ONNX
+  Runtime provider extra (`cpu`, `gpu`, or `directml`); the optional `captioner`
+  extra can be combined with that chosen provider extra (`[cpu,captioner]`).
 - DirectML adapter selection. The candidate order is
   1. `("DmlExecutionProvider", {"performance_preference": "high_performance"})`
   2. `("DmlExecutionProvider", {"device_id": 0})`
@@ -1365,7 +1393,7 @@ hardware. Every successful run used the requested effective provider
 | cl_tagger_1_02 | measured, 1 image: pass, 1.64 s raw / 1.69 s post-processed, output `[1, 51213]` | measured, 1 image: pass, 0.17 s raw / 0.07 s post-processed, output `[1, 51213]` | **not verified** |
 | oppaioracle_v1_1 (requires a `padding_mask` input; CUDA model) | **build error**: ONNX Runtime CPU 1.23 cannot implement its `MemcpyToHost` node (`NotImplemented: … Memcpy_token_68`), no inference | measured, 1 image: pass, 0.13 s raw / 0.04 s post-processed, output `[1, 19294]` | **not verified** |
 | cl_tagger_v2_01a | **not confirmed — assets absent** (`manual_download`; in this measurement environment only `model_config.json` is present, build returns `unknown_model`) | **not confirmed — assets absent** (same) | **not verified** |
-| florence2_base_ft (captioner; CPU only through `build_captioner`) | measured, 1 image: pass, CPU session load 1.36 s, generate 1.65 s first / 1.52 s warmed, caption generated (`CPUExecutionProvider`) | **not supported by the captioner API (CPU only)**; measured through ONNX Runtime CUDA EP: runs without fallback, 2.57 s first / 2.39 s warmed (≈1.6× slower than CPU), VRAM increase ≈1.1–1.7 GB (≈1.7 GB), caption text differs from CPU, ONNX Runtime emits many Memcpy warnings (455/90/148/135 nodes across the 4 graphs) | **not verified** |
+| florence2_base_ft (captioner; CPU only through `build_captioner`) | measured, 1 image: pass, CPU session load 1.36 s, generate 1.65 s first / 1.52 s warmed, caption generated (`CPUExecutionProvider`) | **not supported by the captioner API (CPU only)**; measured through ONNX Runtime CUDA EP: runs without fallback, 2.57 s first / 2.39 s warmed (≈1.6× slower than CPU), VRAM increase ≈1.1–1.7 GB (≈1.7 GB), caption text differs from CPU, ONNX Runtime emits many Memcpy warnings (per-graph node counts 455/90/148/135 across the 4 graphs) | **not verified** |
 
 - DirectML is **unverified for every model** here, and small-VRAM behaviour is
   only known for the CUDA sample above. Do not assume a model fits a 4–8 GB
@@ -1460,11 +1488,11 @@ with the actual assets.
 (`build_tagger` + `collect_tag_results`) and writes a JSON payload. The
 measurement *definitions* live in `tagger_engine/measure.py` (not part of the
 guaranteed surface) so that later slices compare like with like. The English
-`README.md` is authoritative for this section too (README_ja.md is kept in
-sync). The bench module, CLI options, and output JSON schema are **not part of
-the guaranteed public API** (neither Layer A nor Layer B) and may change
-without notice; payloads carry a schema version and older schema payloads are
-rejected and must be regenerated.
+`README.md` is authoritative for this section too (README_ja.md is a condensed
+Japanese summary). The bench module, CLI options, and output JSON schema are
+**not part of the guaranteed public API** (neither Layer A nor Layer B) and may
+change without notice; payloads carry a schema version and older schema payloads
+are rejected and must be regenerated.
 
 ```bash
 python -m tagger_engine.bench run \

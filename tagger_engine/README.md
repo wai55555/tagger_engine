@@ -20,8 +20,10 @@ pip install "tagger_engine[cpu,captioner] @ git+https://github.com/wai55555/tagg
 
 Extras: `cpu` (onnxruntime), `gpu` (onnxruntime-gpu), `directml`
 (onnxruntime-directml; Windows only), all pinned to the same ORT version
-(1.23.0); plus the optional `captioner` extra (`tokenizers==0.23.1`) for
-`build_captioner` / `Florence2Captioner`. `requires-python = ">=3.10"` with no
+(1.23.0); choose exactly one ONNX Runtime provider extra. The optional
+`captioner` extra (`tokenizers==0.23.1`) for `build_captioner` /
+`Florence2Captioner` can be combined with the chosen provider extra
+(`[cpu,captioner]`). `requires-python = ">=3.10"` with no
 declared upper bound; CI verifies Python 3.10 on Ubuntu/Windows and resolves
 the extras there (DirectML on Windows only). The `gpu` extra requires a
 compatible `onnxruntime-gpu==1.23.0` wheel for the target platform/Python.

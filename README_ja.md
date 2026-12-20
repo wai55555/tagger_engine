@@ -26,8 +26,10 @@ pip install "tagger_engine[cpu,captioner] @ git+https://github.com/wai55555/tagg
 ```
 
 `cpu` / `gpu` / `directml` extra は ONNX Runtime を `1.23.0` に固定します。
-別枠の `captioner` extra は `build_captioner` 用に `tokenizers==0.23.1` を
-追加し、基本インストールには含まれません。`requires-python = ">=3.10"` で
+ONNX Runtime provider extra は**1つだけ**選びます。任意の `captioner` extra は
+`build_captioner` 用に `tokenizers==0.23.1` を追加し、選んだ provider extra と
+併用できます（例 `[cpu,captioner]`。2つ目の ORT extra ではなく、基本インストール
+にも含まれません）。`requires-python = ">=3.10"` で
 上限は宣言されておらず、CI は Ubuntu/Windows の Python 3.10 と extra 解決
 （DirectML は Windows のみ）を検証します。`gpu` extra は対象 OS/Python に
 対応する `onnxruntime-gpu==1.23.0` wheel が必要で、モデル資産や追加ランタイム
@@ -116,10 +118,11 @@ print(result.written, result.total)
 `1.1` / `0` の遮断済み既定値を含むカテゴリ別しきい値と上限）を明示的に
 渡します。エンジンはマニフェストの `ui` を自動では読みません。呼び出し側が
 `discover_models`/`get_model_entry` の `ModelEntry.config` から
-`ui_cfg = entry.config.get("ui", {})` を取り出す（または自前のマッピングを
-渡す）して `seed_thresholds_limits` / `thresholds_limits_for_tagger` へ渡します。
-`run_tagging`/`collect_tag_results` へ thresholds を渡さない場合は、`ui` の
-有無に関わらず上記のしきい値 `0.0` 挙動になります。
+`raw_ui = entry.config.get("ui")` を取り出し、dict か確認して
+`ui_cfg = raw_ui if isinstance(raw_ui, dict) else {}` として
+`seed_thresholds_limits` / `thresholds_limits_for_tagger` へ渡します（または
+自前のマッピングを渡します）。`run_tagging`/`collect_tag_results` へ thresholds を
+渡さない場合は、`ui` の有無に関わらず上記のしきい値 `0.0` 挙動になります。
 
 `build_tagger` は `BuildResult`（`tagger`, `entry`, `reason`, `model_path`,
 `kind`）を返します。`kind` は `ok` / `missing` / `unknown_model` /
@@ -163,7 +166,7 @@ print(result.written, result.total)
 モデルディレクトリを読みます（ダウンロードは利用側の責務）。
 
 ```bash
-pip install "tagger_engine[cpu,captioner]"
+pip install "tagger_engine[cpu,captioner] @ git+https://github.com/wai55555/tagger_engine.git@v0.4.0"
 ```
 
 ```python
@@ -391,9 +394,12 @@ if not cancelled:
 resampling 検証は、未知の値を黙って受け入れていたことに依存していたマニフェスト
 には破壊的変更です。
 
-読み取るのは下記に文書化したキーだけです。tagger マニフェストの未知キー
-（トップレベル、`network`、`inference`、`tags_csv`、`ui`）は黙って無視されます
-（タイプミス検出なし。captioner ブロックは異なり未知キーを拒否します）。
+読み取るのは下記に文書化したキーだけです。tagger マニフェストのブロック階層の
+未知キー（トップレベル、`network`、`inference`、`tags_csv`、`ui`）は黙って無視
+されます（タイプミス検出なし。captioner ブロックは異なり未知キーを拒否します）。
+この例外は `inference.max_batch` のような検証対象マッピングの内部には及びません:
+`max_batch` オブジェクト内の未知キーは黙って無視されず不正として
+`unsupported_reason` を設定します。
 `build_inference_config` が理由を記録する場合に保持するのは**最初の1件**だけで
 （`unsupported_reason`）、`unsupported_reason` が非空なら `build_tagger` は
 `kind="unsupported"` を返します（tagger オブジェクトは存在しても推論に使用
@@ -461,6 +467,12 @@ resampling 検証は、未知の値を黙って受け入れていたことに依
 キーワードはありません。`build_tagger` がリソースルート指定時に
 `[models_root, resource_root]` を渡します）:
 
+- `include_missing_pixai`（キーワード専用、既定 `True`）は、
+  `<models_root>/pixai-tagger-v0.9/model.onnx` が無くても合成 PixAI v0.9
+  疑似エントリを常に含めるかを制御します。`False` ではそのファイルが存在する
+  ときだけ疑似エントリを含めます。この引数の値に関わらず
+  `pixai-tagger-v0.9` は常に seen な `model_id` として予約されるため、同じ ID の
+  マニフェストは常に重複として除外されます。
 - ルートは指定順（`models_root`、必要なら `resource_root`）に走査します。
   各ルート直下の**直接の子ディレクトリ**だけをディレクトリ名順に調べ、
   通常ファイル `model_config.json` があるものだけを対象にします。ディレクトリ名は
@@ -499,10 +511,12 @@ resampling 検証は、未知の値を黙って受け入れていたことに依
   非空オブジェクトで、その全キーが解決後のモデルディレクトリ
   （`<models_root>/<directory>/<filename>`）にファイルとして存在する必要が
   あります。1つでも欠ける・`network.files` が無い/空なら列挙から隠され
-  ます（デバッグログ）。列挙時は必須ファイル名に安全な単一パス要素の検査を
-  行わないため、サブディレクトリや区切りを含むキーでもファイルが存在すれば
-  列挙を通過し得ますが、その名前が ONNX/タグファイルとして選ばれると構築時に
-  `kind="error"` になります。揃えば通常モデルと同じように表示・構築されます。
+  ます（デバッグログ）。列挙時は各キーを `model_dir / name` としてそのまま
+  結合し、安全な単一パス要素の検査を行わないため、サブディレクトリ/区切り、
+  `../` による上位参照、絶対パスを含むキーでもそのパスが存在すれば（モデル
+  ディレクトリ外でも）列挙を通過し得ます。その名前が ONNX/タグファイルとして
+  選ばれると構築時に `kind="error"` になります。揃えば通常モデルと同じように
+  表示・構築されます。
 
 tagger エンジンが実際に読むマニフェストキー（`tagger_engine` 内に読み取り
 箇所があるキーだけを記載します。`license`、`ui.*`、
@@ -512,7 +526,8 @@ tagger エンジンが実際に読むマニフェストキー（`tagger_engine` 
 - **`network` / `network.files`**（ファイル名 → URL 文字列のオブジェクト）:
   エンジンはダウンロード/必須ファイル名としてキーを読み、値は利用側の
   ダウンローダー向けです。ONNX 解決（`primary_onnx_file_name`）は、キーの
-  うち `.onnx` で終わるものがちょうど1件ならそれを採用し、0件または複数件
+  小文字化した名前が `.onnx` で終わるもの（大小文字無視）がちょうど1件なら
+  それを採用し、0件または複数件
   なら `"model.onnx"` があればそれを、無ければ `"model.onnx"` にフォール
   バックします（デバッグログ）。ONNX 名と `tags_csv.file_name` は安全な単一
   パス要素（空でない文字列、`.`/`..` 以外、`/`・`\`・`:` を含まない）が
@@ -549,9 +564,11 @@ tagger エンジンが実際に読むマニフェストキー（`tagger_engine` 
     次元は 3（固定時）、固定空間次元は `input_size` と一致（固定時）、固定
     batch 次元は 64 以下が必要です。違反は tagger を `unsupported` にします。
   - `extra_inputs` に `padding_mask` を宣言した場合、セッションに同名入力が
-    必要です。メタデータが宣言されていれば `tensor(bool)`、3次元、固定空間
-    次元は `input_size` と一致、固定 batch 次元があれば主入力の固定 batch と
-    一致が必要です。欠落・不一致は構築時 `unsupported` です。エンジンは画像の
+    必要です（欠落は `生成する追加入力がセッション入力にありません` で
+    unsupported）。shape の次元数は無条件にちょうど3次元（`len(shape) == 3`）
+    が必要です。メタデータが宣言されていれば dtype は `tensor(bool)`、固定
+    空間次元は `input_size` と一致、固定 batch 次元があれば主入力の固定 batch
+    と一致が必要です（不一致は構築時 `unsupported`）。エンジンは画像の
     貼り付け領域を `False`、パディング領域を `True` とする bool マスクを生成
     します。
   - `extra_inputs` に `padding_mask` 以外の名前を宣言すると構築時
@@ -599,6 +616,13 @@ tagger エンジンが実際に読むマニフェストキー（`tagger_engine` 
   - `ui.categories` と `default_thresholds` / `default_limits` のカテゴリキーは
     上記の完全一致小文字名が必要で、大小混在や未知キーは一致しません
     （タグファイル側カテゴリは前後空白除去・小文字化されるのと異なる）。
+  - ヘルパー関数は `ui_cfg` の型を検証しません。非オブジェクトの `ui`（`null`・
+    文字列・配列）をそのまま渡すと `.get` で `AttributeError` になり得ます。
+    `default_thresholds` / `default_limits` が `null` や非オブジェクトでも
+    `.get(category)` 呼び出しで失敗します。`categories` は渡されたまま反復される
+    ため、文字列なら1文字ずつになり（enum キー生成ではすべて未知名として扱われ、
+    全カテゴリが閾値 `1.1` / 上限 `0` で遮断される）、非文字列要素はスキップ
+    されます。Usage のように dict か確認して取り出してください。
 - ここに文書化したブロックの**未知キー**は黙って無視されます（タイプミス検出
   なし）。表の正確なキー名を使ってください。タイプミスは既定値に戻り、
   `unsupported_reason` も設定しません。
@@ -664,8 +688,9 @@ float/float16/double/整数/bool を許容、活性化は `sigmoid` と `none` �
 
 ## 公開API契約
 
-この節は契約です。英語版 `README.md` を正本とし、`README_ja.md` は同期を保つ
-日本語訳です（契約節の保証名一覧が英語版と一致することはテストで固定します）。
+この節は契約です。英語版 `README.md` を正本とし、`README_ja.md` は日本語訳です
+（契約節・bench 節は要約を含み、英語版を優先します）。契約節の保証名一覧が
+英語版と同じ層・同じ名前集合であることはテストで固定します。
 `tests/test_public_api_contract.py` が `__all__` の名前集合、
 下記の全名前の import 可能性、`__version__` と `pyproject.toml` の一致を固定して
 います。保証名を増やすときは本節・`__all__`・`README_ja.md`・テストを同時に更新します。
@@ -989,7 +1014,8 @@ float/float16/double/整数/bool を許容、活性化は `sigmoid` と `none` �
 - 配布物流（DLL ミラー、マニフェスト修復、コア入替）はエンジンが注入パスで行い、
   ダウンロードと配布物生成はアプリの責務。入替は ORT import 前必須、import 後は
   非保証。ORT 版はエンジン所有で `cpu`/`gpu`/`directml` extra すべて `1.23.0` 固定、
-  呼び出し側は1 extra を選択します。
+  呼び出し側は ONNX Runtime provider extra（`cpu`/`gpu`/`directml`）を1つ選択し、
+  任意の `captioner` extra は選んだ provider extra と併用できます（`[cpu,captioner]`）。
 - DirectML アダプタ選択の候補順は
   1. `("DmlExecutionProvider", {"performance_preference": "high_performance"})`
   2. `("DmlExecutionProvider", {"device_id": 0})`
@@ -1041,7 +1067,7 @@ ONNX Runtime 1.23（20 論理 CPU）での単発値であり、他ハードウ�
 | cl_tagger_1_02 | 実測・1 枚: 成功、raw 1.64 秒 / 後処理込み 1.69 秒、出力 `[1, 51213]` | 実測・1 枚: 成功、raw 0.17 秒 / 後処理込み 0.07 秒、出力 `[1, 51213]` | **未検証** |
 | oppaioracle_v1_1（`padding_mask` 入力必須の CUDA 向けモデル） | **構築エラー**: ONNX Runtime CPU 1.23 が `MemcpyToHost` ノードを実装しておらず（`NotImplemented: … Memcpy_token_68`）、推論不可 | 実測・1 枚: 成功、raw 0.13 秒 / 後処理込み 0.04 秒、出力 `[1, 19294]` | **未検証** |
 | cl_tagger_v2_01a | **未確認・資産なし**（`manual_download`。この計測環境には `model_config.json` のみ存在し、構築は `unknown_model`） | **未確認・資産なし**（同上） | **未検証** |
-| florence2_base_ft（キャプショナー。`build_captioner` では CPU のみ対応） | 実測・1 枚: 成功、CPU セッション読込 1.36 秒、生成 1.65 秒（初回）/ 1.52 秒（温）、caption 生成（`CPUExecutionProvider`） | **captioner API では非対応（CPU のみ）**; ONNX Runtime CUDA EP での実測: フォールバックなしで動作、2.57 秒（初回）/ 2.39 秒（温）で CPU より約 1.6 倍遅い、VRAM 増加 約 1.1–1.7 GB（約 1.7 GB）、caption の内容が CPU と異なる、ONNX Runtime が Memcpy 警告を多数出力（4 グラフ全体で合計 455/90/148/135 ノード） | **未検証** |
+| florence2_base_ft（キャプショナー。`build_captioner` では CPU のみ対応） | 実測・1 枚: 成功、CPU セッション読込 1.36 秒、生成 1.65 秒（初回）/ 1.52 秒（温）、caption 生成（`CPUExecutionProvider`） | **captioner API では非対応（CPU のみ）**; ONNX Runtime CUDA EP での実測: フォールバックなしで動作、2.57 秒（初回）/ 2.39 秒（温）で CPU より約 1.6 倍遅い、VRAM 増加 約 1.1–1.7 GB（約 1.7 GB）、caption の内容が CPU と異なる、ONNX Runtime が Memcpy 警告を多数出力（4 グラフそれぞれのノード数 455/90/148/135） | **未検証** |
 
 - DirectML は**全モデルで未検証**で、小容量 VRAM の挙動も上記 CUDA 標本の範囲だけ
   が既知です。4–8 GB のカードに収まるとは仮定しないでください（上記 fp16 版は
@@ -1122,7 +1148,7 @@ golden スコア）、自動 batch/worker 既定値を固定します。captione
 （`build_tagger` + `collect_tag_results`）経由だけを計測して JSON payload を書き
 ます。計測の定義は `tagger_engine/measure.py`（保証面外）にあり、後続スライスが
 同条件で比較できるようにしています。この節も英語版 `README.md` を正本とし、
-`README_ja.md` は同期を保ちます。bench モジュール・CLI オプション・出力 JSON
+`README_ja.md` は要約を含む日本語訳です。bench モジュール・CLI オプション・出力 JSON
 スキーマは**保証される公開 API（Layer A/B）に含まれず**、予告なく変更され得ます。
 payload は schema version を持ち、旧 schema payload は拒否され再生成が必要です。
 
