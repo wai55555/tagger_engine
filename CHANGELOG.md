@@ -6,6 +6,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-20
+
+### Added
+
+- README: English and Japanese documentation for adding a tagger model
+  (directory layout, discovery and display order, `manual_download` gating,
+  manifest key reference, and configuration limits), plus a separated Japanese
+  README (`README_ja.md`) with mutual language links and a contract-name gate.
+- README: 新しい tagger モデルの追加方法（ディレクトリ配置、探索・表示順、
+  `manual_download` の扱い、マニフェストキー一覧、設定で表現できない範囲）と、
+  分離した日本語 README（`README_ja.md`、相互リンクと契約名ゲート付き）を
+  追加。
+
+### Changed
+
+- README: installation examples now use extra-qualified Git references because
+  PyPI is unpublished, and the API, bench, UI, and manifest contracts were
+  aligned with current behavior; the package README distribution note was
+  updated.
+- README: PyPI 未公開のためインストール例を extra 付き Git 参照にし、公開 API・
+  bench・UI・マニフェスト契約を現行挙動に合わせ、パッケージ README の配布経路の
+  記述を更新。
+
+### Breaking
+
+- No breaking changes; no new public API was added.
+- 破壊的変更なし。新規公開 API の追加もない。
+
 ### Fixed
 
 - Stage measurement round-thirteen fixes: timing-sensitive assertions in the
@@ -886,4 +914,5 @@ Qt-free package.
 [0.2.1]: https://github.com/wai55555/tagger_engine/releases/tag/v0.2.1
 [0.3.0]: https://github.com/wai55555/tagger_engine/compare/v0.2.1...v0.3.0
 [0.4.0]: https://github.com/wai55555/tagger_engine/compare/v0.3.0...v0.4.0
-[Unreleased]: https://github.com/wai55555/tagger_engine/compare/v0.4.0...HEAD
+[0.4.1]: https://github.com/wai55555/tagger_engine/compare/v0.4.0...v0.4.1
+[Unreleased]: https://github.com/wai55555/tagger_engine/compare/v0.4.1...HEAD
