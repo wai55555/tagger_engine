@@ -6,6 +6,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- GPU vendor detection now tries PowerShell CIM, `nvidia-smi`,
+  `pnputil /enum-devices /connected /class Display`, registry display-adapter
+  class, and registry PCI enumeration (display ClassGUID only) in order,
+  stopping at the first path that yields vendor ids; `prompt_kind_for_device`
+  with `auto` returns `"directml"` when NVIDIA is not detected and vendor ids
+  are missing or empty (the Windows-only setup-prompt contract), while explicit
+  device choices and `has_nvidia` priority are unchanged. `has_nvidia_gpu()`
+  caches its result process-wide when no custom runner is supplied.
+- GPU ベンダー検出は PowerShell CIM、`nvidia-smi`、
+  `pnputil /enum-devices /connected /class Display`、レジストリ ディスプレイ
+  アダプタクラス、レジストリ PCI 列挙（ディスプレイ ClassGUID のみ）の順に
+  試し、最初にベンダーIDが得られた経路で確定する。`prompt_kind_for_device` の
+  `auto` は NVIDIA 未検出かつ vendor IDs が欠落・空のとき `"directml"` を返す
+  （Windows 向けの起動プロンプト契約）。明示指定と `has_nvidia` 優先は不変。
+  `has_nvidia_gpu()` はカスタム runner なしの場合に結果をプロセス内で
+  キャッシュする。
+
 ## [0.4.1] - 2026-12-20
 
 ### Added

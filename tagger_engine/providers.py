@@ -200,7 +200,7 @@ def resolve_runtime_route(preference, vendor_ids=None) -> str:
     ``prompt_kind_for_device`` と同一の判定を使う（NVIDIA 実機確認を優先し、
     NVIDIA が確認できた場合はベンダー列挙を実行しない）ため、提案側と
     セッション側で判定がずれることはない。列挙不能・空でも既定は DirectML で、
-    プロンプト側も同じく DirectML を提案する。
+    Windows 向けの起動プロンプト側も同じく DirectML を提案する。
     """
     device = _normalize_device(preference)
     if device in ("cuda", "directml", "cpu"):
@@ -222,7 +222,9 @@ def prompt_kind_for_device(device, vendor_ids, *, has_nvidia: bool) -> str | Non
     明示指定（cuda/directml）は列挙結果に依らずその種別を提案する。
     auto は NVIDIA 実機確認を優先し、それ以外は列挙できたアダプタから
     振り分ける。列挙不能・空の場合も DirectML を提案し、
-    ``resolve_runtime_route`` の既定と一致させる。
+    ``resolve_runtime_route`` の既定と一致させる。これは Windows 向けの
+    起動プロンプト契約であり、DirectML は Windows 専用である。非 Windows の
+    呼び出し側は DirectML の導入を提案しないこと。
     """
     pref = _normalize_device(device)
     if pref == "cpu":
@@ -238,6 +240,7 @@ def prompt_kind_for_device(device, vendor_ids, *, has_nvidia: bool) -> str | Non
 
 _UNSET: Any = object()
 _VENDOR_IDS_CACHE: Any = _UNSET
+_NVIDIA_GPU_CACHE: Any = _UNSET
 
 try:
     import winreg as _winreg
@@ -365,14 +368,6 @@ def _vendor_ids_from_display_registry() -> list[int] | None:
                     value = _query_registry_value(
                         winreg_module, subkey, value_name)
                     _add_vendor_ids_from_value(value, found)
-                value_index = 0
-                while True:
-                    entry = _call_or_none(
-                        winreg_module, "EnumValue", subkey, value_index)
-                    if not isinstance(entry, tuple) or len(entry) < 2:
-                        break
-                    value_index += 1
-                    _add_vendor_ids_from_value(entry[1], found)
             finally:
                 _close_registry_key(winreg_module, subkey)
     finally:
@@ -461,9 +456,10 @@ def _vendor_ids_from_nvidia_smi() -> list[int] | None:
 
 
 def _vendor_ids_from_pnputil() -> list[int] | None:
-    """代替経路: pnputil /enum-devices /class Display の出力から VEN_xxxx。"""
+    """代替経路: pnputil /enum-devices /connected /class Display の出力から VEN_xxxx。"""
     proc = _run_probe_command(
-        ["pnputil", "/enum-devices", "/class", "Display"], timeout=10)
+        ["pnputil", "/enum-devices", "/connected", "/class", "Display"],
+        timeout=10)
     if proc is None:
         return None
     if getattr(proc, "returncode", 1) != 0 or not getattr(proc, "stdout", None):
@@ -478,13 +474,15 @@ def enumerate_gpu_vendor_ids() -> list[int] | None:
 
     非Windows・全経路失敗はすべて None（呼び出し側は DirectML へ倒す）。
     ctypes によるDXGI直接呼び出しはプロセスを不安定にしうるため使わない。
-    次の経路を順に試し、1経路でもベンダーIDが得られたらそこで確定して
-    残りは実行しない: PowerShell CIM（Win32_VideoController.PNPDeviceID）、
+    現存デバイスを確認できる経路をレジストリ経路より先に試す:
+    PowerShell CIM（Win32_VideoController.PNPDeviceID）、nvidia-smi
+    （NVIDIA の有無のみ）、pnputil /enum-devices /connected /class Display、
     ディスプレイアダプタクラスレジストリ（MatchingDeviceId 等）、
-    PCI 列挙レジストリ（ClassGUID がディスプレイクラスのもの）、
-    nvidia-smi（NVIDIA の有無のみ）、pnputil /enum-devices /class Display。
-    各経路の失敗は例外を外へ出さず次の経路へ進む。結果（None を含む）は
-    現行どおりキャッシュする。
+    PCI 列挙レジストリ（ClassGUID がディスプレイクラスのもの）。
+    1経路でもベンダーIDが得られたらそこで確定して残りは実行しない
+    （NVIDIA を含まない部分的なID一覧でも、その経路の取得結果を正として
+    確定する）。各経路の失敗は例外を外へ出さず次の経路へ進む。結果
+    （None を含む）は現行どおりキャッシュする。
     """
     if not sys.platform.startswith("win"):
         return None
@@ -494,10 +492,10 @@ def enumerate_gpu_vendor_ids() -> list[int] | None:
     vendor_ids: list[int] | None = None
     for detector in (
         _vendor_ids_from_cim,
-        _vendor_ids_from_display_registry,
-        _vendor_ids_from_pci_registry,
         _vendor_ids_from_nvidia_smi,
         _vendor_ids_from_pnputil,
+        _vendor_ids_from_display_registry,
+        _vendor_ids_from_pci_registry,
     ):
         vendor_ids = _try_detector(detector)
         if vendor_ids:
@@ -2203,7 +2201,13 @@ def has_nvidia_gpu(*, run: Any = None) -> bool:
     to DirectML). The app keeps working on CPU either way.
     macOS has no NVIDIA GPU support to check for (and onnxruntime-gpu doesn't
     ship there either), so this is only ever meaningfully exercised on Windows/Linux.
+
+    When ``run`` is not supplied, the result is cached process-wide so startup
+    routing and vendor enumeration do not spawn ``nvidia-smi`` repeatedly.
     """
+    global _NVIDIA_GPU_CACHE
+    if run is None and _NVIDIA_GPU_CACHE is not _UNSET:
+        return bool(_NVIDIA_GPU_CACHE)
     import subprocess
 
     runner = run or subprocess.run
@@ -2218,6 +2222,9 @@ def has_nvidia_gpu(*, run: Any = None) -> bool:
             kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         result = runner(["nvidia-smi", "-L"], capture_output=True, text=True,
                         timeout=3, **kwargs)
+        found = result.returncode == 0 and "GPU" in (result.stdout or "")
     except Exception:
-        return False
-    return result.returncode == 0 and "GPU" in (result.stdout or "")
+        found = False
+    if run is None:
+        _NVIDIA_GPU_CACHE = found
+    return found

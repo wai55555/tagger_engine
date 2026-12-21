@@ -12,6 +12,12 @@ import pytest
 
 from tagger_engine import providers as prov
 
+_DISPLAY_CLASS_GUID = "{4d36e968-e325-11ce-bfc1-08002be10318}"
+_DISPLAY_ADAPTER_CLASS_KEY = (
+    r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+)
+_PCI_ENUM_KEY = r"SYSTEM\CurrentControlSet\Enum\PCI"
+
 
 def test_route_from_vendor_ids():
     assert prov.route_from_vendor_ids([0x10DE]) == "cuda"
@@ -387,9 +393,12 @@ def test_cuda_route_providers_stay_names_only():
 
 def test_prompt_kind_for_device():
     assert prov.prompt_kind_for_device("cpu", [0x10DE], has_nvidia=True) is None
+    assert prov.prompt_kind_for_device("cpu", [], has_nvidia=False) is None
     assert prov.prompt_kind_for_device("cuda", None, has_nvidia=False) == "cuda"
+    assert prov.prompt_kind_for_device("cuda", [0x1002], has_nvidia=True) == "cuda"
     # 明示directmlは列挙に依らず提案する。
     assert prov.prompt_kind_for_device("directml", None, has_nvidia=False) == "directml"
+    assert prov.prompt_kind_for_device("directml", [0x10DE], has_nvidia=True) == "directml"
     assert prov.prompt_kind_for_device("auto", [0x1002], has_nvidia=False) == "directml"
     assert prov.prompt_kind_for_device("auto", [0x8086], has_nvidia=False) == "directml"
     assert prov.prompt_kind_for_device("auto", None, has_nvidia=False) == "directml"
@@ -407,7 +416,7 @@ def test_resolve_runtime_route_skips_enumeration_when_nvidia_smi_wins(monkeypatc
     assert prov.resolve_runtime_route("auto") == "cuda"
 
 
-def test_has_nvidia_gpu_uses_nvidia_smi(monkeypatch):
+def test_has_nvidia_gpu_uses_nvidia_smi_and_caches(monkeypatch):
     calls = []
 
     class _Proc:
@@ -418,15 +427,53 @@ def test_has_nvidia_gpu_uses_nvidia_smi(monkeypatch):
         calls.append((list(args), dict(kwargs)))
         return _Proc()
 
+    monkeypatch.setattr(prov, "_NVIDIA_GPU_CACHE", prov._UNSET)
     monkeypatch.setattr(prov.sys, "platform", "win32")
     monkeypatch.setattr(subprocess, "run", fake_run)
     assert prov.has_nvidia_gpu() is True
     assert calls and calls[0][0][0] == "nvidia-smi"
     assert calls[0][1].get("timeout")
-    monkeypatch.setattr(
-        subprocess, "run",
-        lambda *a, **k: (_ for _ in ()).throw(OSError("nvidia-smi missing")))
+    # 2回目はキャッシュを返し、nvidia-smi を再実行しない。
+    assert prov.has_nvidia_gpu() is True
+    assert len(calls) == 1
+
+    fail_calls = {"n": 0}
+
+    def fail_run(*a, **kwargs):
+        fail_calls["n"] += 1
+        raise OSError("nvidia-smi missing")
+
+    monkeypatch.setattr(prov, "_NVIDIA_GPU_CACHE", prov._UNSET)
+    monkeypatch.setattr(subprocess, "run", fail_run)
     assert prov.has_nvidia_gpu() is False
+    assert prov.has_nvidia_gpu() is False
+    assert fail_calls["n"] == 1
+
+
+def test_has_nvidia_gpu_custom_runner_bypasses_cache(monkeypatch):
+    class _Proc:
+        returncode = 0
+        stdout = "GPU 0: NVIDIA\n"
+
+    monkeypatch.setattr(prov, "_NVIDIA_GPU_CACHE", False)
+    assert prov.has_nvidia_gpu(run=lambda *a, **k: _Proc()) is True
+    assert prov._NVIDIA_GPU_CACHE is False
+
+
+def test_enumeration_reuses_cached_nvidia_probe(monkeypatch):
+    _use_windows_detection(monkeypatch)
+    _use_fake_registry(monkeypatch, _build_reg_tree())
+    calls = _fake_detection_subprocess(
+        monkeypatch,
+        cim_returncode=1,
+        nvidia_returncode=0,
+        nvidia_stdout="GPU 0: NVIDIA GeForce RTX 4070\n",
+        pnputil_returncode=1,
+    )
+    assert prov.has_nvidia_gpu() is True
+    assert [a[0] for a, _ in calls].count("nvidia-smi") == 1
+    assert prov.enumerate_gpu_vendor_ids() == [0x10DE]
+    assert [a[0] for a, _ in calls].count("nvidia-smi") == 1
 
 
 class _RegNode:
@@ -475,6 +522,13 @@ class _FakeWinreg:
             raise FileNotFoundError(name)
         return key.node.values[name], 1
 
+    def EnumValue(self, key, index):
+        items = list(key.node.values.items())
+        if index >= len(items):
+            raise OSError("no more values")
+        name, value = items[index]
+        return name, value, 1
+
     def CloseKey(self, key):
         self.closed.append(key)
 
@@ -488,10 +542,10 @@ def _build_reg_tree(display_adapters=None, pci_devices=None):
             node = node.children.setdefault(part, _RegNode())
         return node
 
-    display_node = ensure(prov._DISPLAY_ADAPTER_CLASS_KEY)
+    display_node = ensure(_DISPLAY_ADAPTER_CLASS_KEY)
     for name, values in (display_adapters or {}).items():
         display_node.children[name] = _RegNode(values=values)
-    pci_node = ensure(prov._PCI_ENUM_KEY)
+    pci_node = ensure(_PCI_ENUM_KEY)
     for name, spec in (pci_devices or {}).items():
         node = _RegNode()
         if "__values__" in spec:
@@ -549,20 +603,53 @@ def _fake_detection_subprocess(
 
 def _use_fake_registry(monkeypatch, tree):
     fake = _FakeWinreg(tree)
+    monkeypatch.setattr(prov, "winreg", None)
     monkeypatch.setitem(sys.modules, "winreg", fake)
-    monkeypatch.setattr(prov, "winreg", fake)
     return fake
 
 
 def _use_windows_detection(monkeypatch):
     monkeypatch.setattr(prov.sys, "platform", "win32")
     monkeypatch.setattr(prov, "_VENDOR_IDS_CACHE", prov._UNSET)
+    monkeypatch.setattr(prov, "_NVIDIA_GPU_CACHE", prov._UNSET)
+
+
+def test_get_winreg_uses_sys_modules_without_override(monkeypatch):
+    fake = _FakeWinreg(_build_reg_tree())
+    monkeypatch.setattr(prov, "winreg", None)
+    monkeypatch.setitem(sys.modules, "winreg", fake)
+    assert prov._get_winreg() is fake
+
+
+def test_get_winreg_prefers_explicit_override(monkeypatch):
+    override = object()
+    monkeypatch.setattr(prov, "winreg", override)
+    monkeypatch.setitem(sys.modules, "winreg", object())
+    assert prov._get_winreg() is override
+
+
+def test_get_winreg_without_override_or_module_returns_none(monkeypatch):
+    monkeypatch.setattr(prov, "winreg", None)
+    monkeypatch.setattr(prov, "_winreg", None)
+    monkeypatch.delitem(sys.modules, "winreg", raising=False)
+    assert prov._get_winreg() is None
+
+
+def test_prompt_kind_windows_only_contract_is_documented():
+    doc = prov.prompt_kind_for_device.__doc__ or ""
+    assert "Windows 向けの" in doc
+    assert "DirectML は Windows 専用" in doc
+    root = Path(__file__).resolve().parent.parent
+    english = (root / "README.md").read_text(encoding="utf-8")
+    japanese = (root / "README_ja.md").read_text(encoding="utf-8")
+    assert "Windows setup-prompt contract" in english
+    assert "Windows 向けの起動プロンプト契約" in japanese
 
 
 @pytest.mark.parametrize("vendor_id", [0x1002, 0x8086, 0x10DE])
 def test_display_registry_fallback_extracts_vendors(monkeypatch, vendor_id):
     _use_windows_detection(monkeypatch)
-    _use_fake_registry(monkeypatch, _build_reg_tree(display_adapters={
+    fake = _use_fake_registry(monkeypatch, _build_reg_tree(display_adapters={
         "0000": {
             "MatchingDeviceId":
                 f"PCI\\VEN_{vendor_id:04X}&DEV_0001"
@@ -570,7 +657,22 @@ def test_display_registry_fallback_extracts_vendors(monkeypatch, vendor_id):
     }))
     calls = _fake_detection_subprocess(monkeypatch, cim_returncode=1)
     assert prov.enumerate_gpu_vendor_ids() == [vendor_id]
-    assert "pnputil" not in [args[0] for args, _ in calls]
+    assert "pnputil" in [args[0] for args, _ in calls]
+    assert not any(path.startswith(_PCI_ENUM_KEY) for path in fake.opened)
+
+
+def test_display_registry_reads_configured_values_and_ignores_others(monkeypatch):
+    _use_windows_detection(monkeypatch)
+    _use_fake_registry(monkeypatch, _build_reg_tree(display_adapters={
+        "0000": {
+            "HardwareID": ["PCI\\VEN_1002&DEV_0001"],
+            "CompatibleIDs": b"PCI\\VEN_8086&DEV_0002",
+            "DriverDesc": "PCI\\VEN_1234&DEV_0003",
+        },
+        "0001": {"MatchingDeviceId": "PCI\\VEN_10DE&DEV_0004"},
+    }))
+    _fake_detection_subprocess(monkeypatch, cim_returncode=1)
+    assert prov.enumerate_gpu_vendor_ids() == [0x1002, 0x8086, 0x10DE]
 
 
 @pytest.mark.parametrize("vendor_id", [0x1002, 0x8086, 0x10DE])
@@ -580,7 +682,7 @@ def test_pci_registry_fallback_extracts_display_class_vendors(
     _use_windows_detection(monkeypatch)
     fake = _use_fake_registry(monkeypatch, _build_reg_tree(pci_devices={
         f"VEN_{vendor_id:04X}&DEV_0001": {
-            "0000": {"ClassGUID": prov._DISPLAY_CLASS_GUID},
+            "0000": {"ClassGUID": _DISPLAY_CLASS_GUID},
         },
         # ディスプレイクラスでない PCI デバイスは無視する。
         "VEN_10DE&DEV_9999": {
@@ -589,10 +691,10 @@ def test_pci_registry_fallback_extracts_display_class_vendors(
     }))
     calls = _fake_detection_subprocess(monkeypatch, cim_returncode=1)
     assert prov.enumerate_gpu_vendor_ids() == [vendor_id]
-    assert "pnputil" not in [args[0] for args, _ in calls]
+    assert "pnputil" in [args[0] for args, _ in calls]
     display_open = any(
-        path.startswith(prov._DISPLAY_ADAPTER_CLASS_KEY) for path in fake.opened)
-    pci_open = any(path.startswith(prov._PCI_ENUM_KEY) for path in fake.opened)
+        path.startswith(_DISPLAY_ADAPTER_CLASS_KEY) for path in fake.opened)
+    pci_open = any(path.startswith(_PCI_ENUM_KEY) for path in fake.opened)
     assert display_open and pci_open
 
 
@@ -600,7 +702,7 @@ def test_pci_registry_fallback_accepts_class_guid_on_device_key(monkeypatch):
     _use_windows_detection(monkeypatch)
     _use_fake_registry(monkeypatch, _build_reg_tree(pci_devices={
         "VEN_1002&DEV_1234": {
-            "__values__": {"ClassGUID": prov._DISPLAY_CLASS_GUID},
+            "__values__": {"ClassGUID": _DISPLAY_CLASS_GUID},
         },
     }))
     _fake_detection_subprocess(monkeypatch, cim_returncode=1)
@@ -611,10 +713,10 @@ def test_pci_registry_fallback_extracts_multiple_display_vendors(monkeypatch):
     _use_windows_detection(monkeypatch)
     _use_fake_registry(monkeypatch, _build_reg_tree(pci_devices={
         "VEN_1002&DEV_0001": {
-            "0000": {"ClassGUID": prov._DISPLAY_CLASS_GUID},
+            "0000": {"ClassGUID": _DISPLAY_CLASS_GUID},
         },
         "VEN_8086&DEV_0002": {
-            "0000": {"ClassGUID": prov._DISPLAY_CLASS_GUID.upper()},
+            "0000": {"ClassGUID": _DISPLAY_CLASS_GUID.upper()},
         },
     }))
     _fake_detection_subprocess(monkeypatch, cim_returncode=1)
@@ -641,7 +743,7 @@ def test_nvidia_smi_fallback_extracts_nvidia_and_skips_pnputil(monkeypatch):
 @pytest.mark.parametrize("vendor_id", [0x1002, 0x8086, 0x10DE])
 def test_pnputil_fallback_extracts_vendors(monkeypatch, vendor_id):
     _use_windows_detection(monkeypatch)
-    _use_fake_registry(monkeypatch, _build_reg_tree())
+    fake = _use_fake_registry(monkeypatch, _build_reg_tree())
     calls = _fake_detection_subprocess(
         monkeypatch,
         cim_returncode=1,
@@ -649,12 +751,45 @@ def test_pnputil_fallback_extracts_vendors(monkeypatch, vendor_id):
         pnputil_stdout=f"Instance ID: PCI\\VEN_{vendor_id:04X}&DEV_0001\n",
     )
     assert prov.enumerate_gpu_vendor_ids() == [vendor_id]
+    assert fake.opened == []
     pnputil_calls = [
         (args, kwargs) for args, kwargs in calls if args[0] == "pnputil"]
     assert len(pnputil_calls) == 1
     args, kwargs = pnputil_calls[0]
-    assert args == ["pnputil", "/enum-devices", "/class", "Display"]
+    assert args == [
+        "pnputil", "/enum-devices", "/connected", "/class", "Display"]
     assert kwargs.get("timeout")
+
+
+def test_nonzero_probe_output_is_ignored(monkeypatch):
+    _use_windows_detection(monkeypatch)
+    _use_fake_registry(monkeypatch, _build_reg_tree(display_adapters={
+        "0000": {"MatchingDeviceId": "PCI\\VEN_1002&DEV_0001"},
+    }))
+    calls = _fake_detection_subprocess(
+        monkeypatch,
+        cim_returncode=2,
+        cim_stdout="PCI\\VEN_10DE&DEV_0001\n",
+        pnputil_returncode=2,
+        pnputil_stdout="PCI\\VEN_10DE&DEV_0002\n",
+    )
+    assert prov.enumerate_gpu_vendor_ids() == [0x1002]
+    assert [args[0] for args, _ in calls].count("pnputil") == 1
+
+
+def test_timeout_probe_failures_fall_through_to_next_path(monkeypatch):
+    _use_windows_detection(monkeypatch)
+    _use_fake_registry(monkeypatch, _build_reg_tree(display_adapters={
+        "0000": {"MatchingDeviceId": "PCI\\VEN_1002&DEV_0001"},
+    }))
+    calls = _fake_detection_subprocess(
+        monkeypatch,
+        cim_exception=subprocess.TimeoutExpired("powershell", 10),
+        pnputil_exception=subprocess.TimeoutExpired("pnputil", 10),
+    )
+    assert prov.enumerate_gpu_vendor_ids() == [0x1002]
+    commands = [args[0] for args, _ in calls]
+    assert "powershell" in commands and "pnputil" in commands
 
 
 def test_cim_success_skips_all_fallback_paths(monkeypatch):
@@ -672,7 +807,7 @@ def test_cim_success_skips_all_fallback_paths(monkeypatch):
     assert [args[0] for args, _ in calls] == ["powershell"]
 
 
-def test_display_registry_success_skips_pci_and_pnputil(monkeypatch):
+def test_display_registry_success_skips_pci_registry(monkeypatch):
     _use_windows_detection(monkeypatch)
     fake = _use_fake_registry(monkeypatch, _build_reg_tree(
         display_adapters={
@@ -680,30 +815,56 @@ def test_display_registry_success_skips_pci_and_pnputil(monkeypatch):
         },
         pci_devices={
             "VEN_10DE&DEV_0002": {
-                "0000": {"ClassGUID": prov._DISPLAY_CLASS_GUID},
+                "0000": {"ClassGUID": _DISPLAY_CLASS_GUID},
             },
         },
     ))
     calls = _fake_detection_subprocess(monkeypatch, cim_returncode=1)
     assert prov.enumerate_gpu_vendor_ids() == [0x1002]
-    assert not any(
-        path.startswith(prov._PCI_ENUM_KEY) for path in fake.opened)
-    assert "pnputil" not in [args[0] for args, _ in calls]
+    assert not any(path.startswith(_PCI_ENUM_KEY) for path in fake.opened)
+    assert "pnputil" in [args[0] for args, _ in calls]
 
 
-def test_pci_registry_success_skips_pnputil(monkeypatch):
+def test_connected_pnputil_success_skips_registry_paths(monkeypatch):
     _use_windows_detection(monkeypatch)
-    _use_fake_registry(monkeypatch, _build_reg_tree(pci_devices={
-        "VEN_8086&DEV_0001": {
-            "0000": {"ClassGUID": prov._DISPLAY_CLASS_GUID},
+    fake = _use_fake_registry(monkeypatch, _build_reg_tree(
+        display_adapters={
+            "0000": {"MatchingDeviceId": "PCI\\VEN_1002&DEV_0001"},
         },
-    }))
+        pci_devices={
+            "VEN_10DE&DEV_0002": {
+                "0000": {"ClassGUID": _DISPLAY_CLASS_GUID},
+            },
+        },
+    ))
     calls = _fake_detection_subprocess(
         monkeypatch, cim_returncode=1,
         pnputil_returncode=0,
-        pnputil_stdout="PCI\\VEN_10DE&DEV_0001\n")
-    assert prov.enumerate_gpu_vendor_ids() == [0x8086]
-    assert "pnputil" not in [args[0] for args, _ in calls]
+        pnputil_stdout="PCI\\VEN_1002&DEV_0001\n")
+    assert prov.enumerate_gpu_vendor_ids() == [0x1002]
+    assert fake.opened == []
+    assert [args[0] for args, _ in calls].count("pnputil") == 1
+
+
+def test_first_successful_path_settles_without_nvidia(monkeypatch):
+    _use_windows_detection(monkeypatch)
+    fake = _use_fake_registry(monkeypatch, _build_reg_tree(pci_devices={
+        "VEN_10DE&DEV_0001": {
+            "0000": {"ClassGUID": _DISPLAY_CLASS_GUID},
+        },
+    }))
+    calls = _fake_detection_subprocess(
+        monkeypatch,
+        cim_returncode=0,
+        cim_stdout="PCI\\VEN_1002&DEV_0001\n",
+        nvidia_returncode=0,
+        nvidia_stdout="GPU 0: NVIDIA GeForce RTX 4070\n",
+        pnputil_returncode=0,
+        pnputil_stdout="PCI\\VEN_10DE&DEV_0002\n",
+    )
+    assert prov.enumerate_gpu_vendor_ids() == [0x1002]
+    assert fake.opened == []
+    assert [args[0] for args, _ in calls] == ["powershell"]
 
 
 def test_all_vendor_detection_paths_fail_returns_none_and_caches(monkeypatch):
@@ -731,8 +892,6 @@ def test_fallback_detection_result_is_cached(monkeypatch):
     assert prov.enumerate_gpu_vendor_ids() == [0x1002]
     assert len(fake.opened) == opened_once
     assert [args[0] for args, _ in calls].count("powershell") == 1
-
-
 
 
 def test_enumeration_is_cached_and_skipped_for_explicit(monkeypatch):
