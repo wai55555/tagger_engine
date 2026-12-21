@@ -168,8 +168,17 @@ def _directml_provider_chain() -> list[ProviderSpec]:
 
 _VALID_DEVICES = ("auto", "cpu", "cuda", "directml")
 
-# --- ランタイム振り分け（純粋関数＋DXGI列挙） ------------------------------
+# --- ランタイム振り分け（純粋関数＋ベンダー列挙） --------------------------
 NVIDIA_VENDOR_ID = 0x10DE
+_DISPLAY_CLASS_GUID = "{4d36e968-e325-11ce-bfc1-08002be10318}"
+_DISPLAY_ADAPTER_CLASS_KEY = (
+    "SYSTEM\\CurrentControlSet\\Control\\Class\\" + _DISPLAY_CLASS_GUID
+)
+_PCI_ENUM_KEY = r"SYSTEM\CurrentControlSet\Enum\PCI"
+_DISPLAY_ADAPTER_VENDOR_VALUES = (
+    "MatchingDeviceId", "HardwareID", "CompatibleIDs", "DeviceID",
+)
+_VENDOR_ID_RE = re.compile(r"VEN_([0-9A-Fa-f]{4})")
 
 
 def route_from_vendor_ids(vendor_ids) -> str:
@@ -189,15 +198,21 @@ def resolve_runtime_route(preference, vendor_ids=None) -> str:
 
     明示指定（cuda/directml/cpu）は列挙によらずその値を採る。auto は
     ``prompt_kind_for_device`` と同一の判定を使う（NVIDIA 実機確認を優先し、
-    それ以外は列挙できたアダプタから決める）ため、提案側とセッション側で
-    判定がずれることはない。証拠が何も無いときのセッション側の既定は
-    従来どおり DirectML（プロンプト側は提案自体をしない）。
+    NVIDIA が確認できた場合はベンダー列挙を実行しない）ため、提案側と
+    セッション側で判定がずれることはない。列挙不能・空でも既定は DirectML で、
+    Windows 向けの起動プロンプト側も同じく DirectML を提案する。
     """
     device = _normalize_device(preference)
     if device in ("cuda", "directml", "cpu"):
         return device
-    ids = vendor_ids if vendor_ids is not None else enumerate_gpu_vendor_ids()
-    kind = prompt_kind_for_device("auto", ids, has_nvidia=has_nvidia_gpu())
+    has_nvidia = has_nvidia_gpu()
+    if vendor_ids is not None:
+        ids = vendor_ids
+    elif has_nvidia:
+        ids = None
+    else:
+        ids = enumerate_gpu_vendor_ids()
+    kind = prompt_kind_for_device("auto", ids, has_nvidia=has_nvidia)
     return kind or "directml"
 
 
@@ -206,7 +221,10 @@ def prompt_kind_for_device(device, vendor_ids, *, has_nvidia: bool) -> str | Non
 
     明示指定（cuda/directml）は列挙結果に依らずその種別を提案する。
     auto は NVIDIA 実機確認を優先し、それ以外は列挙できたアダプタから
-    振り分ける（列挙不能・空なら提案しない）。
+    振り分ける。列挙不能・空の場合も DirectML を提案し、
+    ``resolve_runtime_route`` の既定と一致させる。これは Windows 向けの
+    起動プロンプト契約であり、DirectML は Windows 専用である。非 Windows の
+    呼び出し側は DirectML の導入を提案しないこと。
     """
     pref = _normalize_device(device)
     if pref == "cpu":
@@ -216,46 +234,276 @@ def prompt_kind_for_device(device, vendor_ids, *, has_nvidia: bool) -> str | Non
     if has_nvidia:
         return "cuda"
     if not vendor_ids:
-        return None
+        return "directml"
     return route_from_vendor_ids(vendor_ids)
 
 
 _UNSET: Any = object()
 _VENDOR_IDS_CACHE: Any = _UNSET
+_NVIDIA_GPU_CACHE: Any = _UNSET
+
+try:
+    import winreg as _winreg
+except ImportError:  # pragma: no cover - non-Windows
+    _winreg = None
+_ORIGINAL_WINREG = _winreg
+
+# テストや非Windows環境からの差し替え用。通常は sys.modules の実体を使う。
+winreg: Any = None
+
+
+def _get_winreg() -> Any:
+    override = globals().get("winreg")
+    if override is not None:
+        return override
+    if _winreg is not _ORIGINAL_WINREG and _winreg is not None:
+        return _winreg
+    module = sys.modules.get("winreg")
+    if module is not None:
+        return module
+    if _winreg is not None:
+        return _winreg
+    try:
+        import winreg as module
+        return module
+    except ImportError:
+        return None
+
+
+def _call_or_none(target: Any, name: str, *args: Any) -> Any:
+    result = None
+    with contextlib.suppress(Exception):
+        result = getattr(target, name)(*args)
+    return result
+
+
+def _close_registry_key(winreg_module: Any, key: Any) -> None:
+    close = getattr(winreg_module, "CloseKey", None)
+    if callable(close):
+        with contextlib.suppress(Exception):
+            close(key)
+
+
+def _add_vendor_ids_from_value(value: Any, found: list[int]) -> None:
+    if isinstance(value, str):
+        for match in _VENDOR_ID_RE.findall(value):
+            vendor_id = int(match, 16)
+            if vendor_id not in found:
+                found.append(vendor_id)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _add_vendor_ids_from_value(item, found)
+    elif isinstance(value, bytes):
+        _add_vendor_ids_from_value(value.decode("utf-8", "ignore"), found)
+
+
+def _query_registry_value(winreg_module: Any, key: Any, name: str) -> Any:
+    result = _call_or_none(winreg_module, "QueryValueEx", key, name)
+    if not isinstance(result, tuple) or not result:
+        return None
+    return result[0]
+
+
+def _run_probe_command(args: list[str], *, timeout: int) -> Any:
+    result = None
+    with contextlib.suppress(Exception):
+        import subprocess
+
+        kwargs: dict[str, Any] = {
+            "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        }
+        result = subprocess.run(
+            args, capture_output=True, text=True, timeout=timeout,
+            check=False, **kwargs)
+    return result
+
+
+def _try_detector(detector: Any) -> list[int] | None:
+    result = None
+    with contextlib.suppress(Exception):
+        result = detector()
+    return result if isinstance(result, list) else None
+
+
+def _vendor_ids_from_cim() -> list[int] | None:
+    """現行主経路: PowerShell CIM の Win32_VideoController。"""
+    proc = _run_probe_command(
+        ["powershell", "-NoProfile", "-Command",
+         "(Get-CimInstance Win32_VideoController).PNPDeviceID"],
+        timeout=10)
+    if proc is None:
+        return None
+    if getattr(proc, "returncode", 1) != 0 or not getattr(proc, "stdout", None):
+        return None
+    found: list[int] = []
+    _add_vendor_ids_from_value(proc.stdout, found)
+    return found or None
+
+
+def _vendor_ids_from_display_registry() -> list[int] | None:
+    """代替経路: ディスプレイアダプタクラスのサブキーから VEN_xxxx を読む。"""
+    winreg_module = _get_winreg()
+    if winreg_module is None:
+        return None
+    class_key = _call_or_none(
+        winreg_module, "OpenKey",
+        winreg_module.HKEY_LOCAL_MACHINE, _DISPLAY_ADAPTER_CLASS_KEY)
+    if class_key is None:
+        return None
+    found: list[int] = []
+    try:
+        index = 0
+        while True:
+            subkey_name = _call_or_none(
+                winreg_module, "EnumKey", class_key, index)
+            if not isinstance(subkey_name, str):
+                break
+            index += 1
+            subkey = _call_or_none(
+                winreg_module, "OpenKey", class_key, subkey_name)
+            if subkey is None:
+                continue
+            try:
+                for value_name in _DISPLAY_ADAPTER_VENDOR_VALUES:
+                    value = _query_registry_value(
+                        winreg_module, subkey, value_name)
+                    _add_vendor_ids_from_value(value, found)
+            finally:
+                _close_registry_key(winreg_module, subkey)
+    finally:
+        _close_registry_key(winreg_module, class_key)
+    return found or None
+
+
+def _is_display_class_guid(value: Any) -> bool:
+    if isinstance(value, (list, tuple)):
+        return any(_is_display_class_guid(item) for item in value)
+    return (
+        isinstance(value, str)
+        and value.strip().lower() == _DISPLAY_CLASS_GUID.lower()
+    )
+
+
+def _registry_key_is_display(winreg_module: Any, key: Any) -> bool:
+    value = _query_registry_value(winreg_module, key, "ClassGUID")
+    return _is_display_class_guid(value)
+
+
+def _pci_device_key_is_display(winreg_module: Any, device_key: Any) -> bool:
+    if _registry_key_is_display(winreg_module, device_key):
+        return True
+    index = 0
+    while True:
+        child_name = _call_or_none(
+            winreg_module, "EnumKey", device_key, index)
+        if not isinstance(child_name, str):
+            break
+        index += 1
+        child_key = _call_or_none(
+            winreg_module, "OpenKey", device_key, child_name)
+        if child_key is None:
+            continue
+        try:
+            if _registry_key_is_display(winreg_module, child_key):
+                return True
+        finally:
+            _close_registry_key(winreg_module, child_key)
+    return False
+
+
+def _vendor_ids_from_pci_registry() -> list[int] | None:
+    """代替経路: Enum\\PCI でディスプレイクラスの ClassGUID を持つ VEN_xxxx。"""
+    winreg_module = _get_winreg()
+    if winreg_module is None:
+        return None
+    pci_key = _call_or_none(
+        winreg_module, "OpenKey",
+        winreg_module.HKEY_LOCAL_MACHINE, _PCI_ENUM_KEY)
+    if pci_key is None:
+        return None
+    found: list[int] = []
+    try:
+        index = 0
+        while True:
+            device_name = _call_or_none(
+                winreg_module, "EnumKey", pci_key, index)
+            if not isinstance(device_name, str):
+                break
+            index += 1
+            device_ids: list[int] = []
+            _add_vendor_ids_from_value(device_name, device_ids)
+            if not device_ids:
+                continue
+            device_key = _call_or_none(
+                winreg_module, "OpenKey", pci_key, device_name)
+            if device_key is None:
+                continue
+            try:
+                if _pci_device_key_is_display(winreg_module, device_key):
+                    for vendor_id in device_ids:
+                        if vendor_id not in found:
+                            found.append(vendor_id)
+            finally:
+                _close_registry_key(winreg_module, device_key)
+    finally:
+        _close_registry_key(winreg_module, pci_key)
+    return found or None
+
+
+def _vendor_ids_from_nvidia_smi() -> list[int] | None:
+    """検出経路: nvidia-smi（現行 has_nvidia_gpu。NVIDIA の有無のみ）。"""
+    return [NVIDIA_VENDOR_ID] if has_nvidia_gpu() else None
+
+
+def _vendor_ids_from_pnputil() -> list[int] | None:
+    """代替経路: pnputil /enum-devices /connected /class Display の出力から VEN_xxxx。"""
+    proc = _run_probe_command(
+        ["pnputil", "/enum-devices", "/connected", "/class", "Display"],
+        timeout=10)
+    if proc is None:
+        return None
+    if getattr(proc, "returncode", 1) != 0 or not getattr(proc, "stdout", None):
+        return None
+    found: list[int] = []
+    _add_vendor_ids_from_value(proc.stdout, found)
+    return found or None
 
 
 def enumerate_gpu_vendor_ids() -> list[int] | None:
-    """Windows のGPUアダプタ列挙でベンダーIDを得る（失敗時は None）。
+    """Windows のGPUアダプタ列挙でベンダーIDを得る（全経路失敗時は None）。
 
-    非Windows・列挙失敗はすべて None（呼び出し側は DirectML へ倒す）。
-    ctypes によるDXGI直接呼び出しはプロセスを不安定にしうるため、
-    PowerShell の CIM（Win32_VideoController.PNPDeviceID の VEN_xxxx）を
-    子プロセスで読む。ベンダーIDの意味は route_from_vendor_ids が一本で判定する。
+    非Windows・全経路失敗はすべて None（呼び出し側は DirectML へ倒す）。
+    ctypes によるDXGI直接呼び出しはプロセスを不安定にしうるため使わない。
+    現存デバイスを確認できる経路をレジストリ経路より先に試す:
+    PowerShell CIM（Win32_VideoController.PNPDeviceID）、nvidia-smi
+    （NVIDIA の有無のみ）、pnputil /enum-devices /connected /class Display、
+    ディスプレイアダプタクラスレジストリ（MatchingDeviceId 等）、
+    PCI 列挙レジストリ（ClassGUID がディスプレイクラスのもの）。
+    1経路でもベンダーIDが得られたらそこで確定して残りは実行しない
+    （NVIDIA を含まない部分的なID一覧でも、その経路の取得結果を正として
+    確定する）。各経路の失敗は例外を外へ出さず次の経路へ進む。結果
+    （None を含む）は現行どおりキャッシュする。
     """
     if not sys.platform.startswith("win"):
         return None
     global _VENDOR_IDS_CACHE
     if _VENDOR_IDS_CACHE is not _UNSET:
         return list(_VENDOR_IDS_CACHE) if _VENDOR_IDS_CACHE is not None else None
-    try:
-        import subprocess
-
-        proc = subprocess.run(
-            ["powershell", "-NoProfile", "-Command",
-             "(Get-CimInstance Win32_VideoController).PNPDeviceID"],
-            capture_output=True, text=True, timeout=10, check=False,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        if proc.returncode != 0 or not proc.stdout:
-            _VENDOR_IDS_CACHE = None
-            return None
-        import re
-
-        _VENDOR_IDS_CACHE = [int(m, 16) for m in re.findall(r"VEN_([0-9A-Fa-f]{4})", proc.stdout)]
-        return list(_VENDOR_IDS_CACHE)
-    except (OSError, subprocess.SubprocessError):
-        _VENDOR_IDS_CACHE = None
-        return None
+    vendor_ids: list[int] | None = None
+    for detector in (
+        _vendor_ids_from_cim,
+        _vendor_ids_from_nvidia_smi,
+        _vendor_ids_from_pnputil,
+        _vendor_ids_from_display_registry,
+        _vendor_ids_from_pci_registry,
+    ):
+        vendor_ids = _try_detector(detector)
+        if vendor_ids:
+            break
+    if not vendor_ids:
+        vendor_ids = None
+    _VENDOR_IDS_CACHE = vendor_ids
+    return list(vendor_ids) if vendor_ids is not None else None
 
 
 # ``ort_module`` 引数の「未指定」を表すセンチネル。None は「onnxruntime が無い」を
@@ -1057,8 +1305,9 @@ def resolve_providers(
     eligible = [c for c in ("cuda", "directml") if _ep(c) in available and _ready(c)]
     if not eligible:
         return list(CPU_ONLY)
-    vendor_ids = enumerate_gpu_vendor_ids()
-    route = prompt_kind_for_device("auto", vendor_ids, has_nvidia=has_nvidia_gpu()) or "directml"
+    has_nvidia = has_nvidia_gpu()
+    vendor_ids = None if has_nvidia else enumerate_gpu_vendor_ids()
+    route = prompt_kind_for_device("auto", vendor_ids, has_nvidia=has_nvidia) or "directml"
     log_dbg(f"resolve_providers: onnx_device='auto' -> route={route} (vendors={vendor_ids})")
     for cand in [route] + (["cuda"] if route == "directml" else ["directml"]):
         if cand in eligible:
@@ -1947,11 +2196,18 @@ def has_nvidia_gpu(*, run: Any = None) -> bool:
     would be offered a useless ~1.8GB download (cubic review, PR #21).
 
     Any failure - not installed, no driver, PATH doesn't have it, spawn error,
-    times out - means "no NVIDIA GPU found": the safe default, since it just
-    means the setup prompt doesn't show (the app keeps working on CPU either way).
+    times out - means this probe found no NVIDIA GPU; other vendor detection
+    paths decide the prompt kind (and if every path fails, the prompt falls back
+    to DirectML). The app keeps working on CPU either way.
     macOS has no NVIDIA GPU support to check for (and onnxruntime-gpu doesn't
     ship there either), so this is only ever meaningfully exercised on Windows/Linux.
+
+    When ``run`` is not supplied, the result is cached process-wide so startup
+    routing and vendor enumeration do not spawn ``nvidia-smi`` repeatedly.
     """
+    global _NVIDIA_GPU_CACHE
+    if run is None and _NVIDIA_GPU_CACHE is not _UNSET:
+        return bool(_NVIDIA_GPU_CACHE)
     import subprocess
 
     runner = run or subprocess.run
@@ -1966,6 +2222,9 @@ def has_nvidia_gpu(*, run: Any = None) -> bool:
             kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         result = runner(["nvidia-smi", "-L"], capture_output=True, text=True,
                         timeout=3, **kwargs)
+        found = result.returncode == 0 and "GPU" in (result.stdout or "")
     except Exception:
-        return False
-    return result.returncode == 0 and "GPU" in (result.stdout or "")
+        found = False
+    if run is None:
+        _NVIDIA_GPU_CACHE = found
+    return found

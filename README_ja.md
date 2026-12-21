@@ -976,6 +976,13 @@ float/float16/double/整数/bool を許容、活性化は `sigmoid` と `none` �
   検出ルートを先に、次に他の GPU ルート、最後に CPU を試します。利用可能ルートが
   無ければプローブも列挙もせず CPU を返し、入口で理由スロットをクリア済みなので
   `last_runtime_fallback_reason()` は理由なし。
+- `prompt_kind_for_device` は Windows 向けの起動プロンプト契約です。`auto` で
+  `has_nvidia=False` かつ vendor IDs が欠落・空の場合は `directml` を返します
+  （DirectML は Windows 専用）。非 Windows の呼び出し側は DirectML の導入を
+  提案しないでください。`enumerate_gpu_vendor_ids()` は PowerShell CIM、
+  `nvidia-smi`、`pnputil /enum-devices /connected /class Display`、続いて
+  レジストリのディスプレイアダプタクラスと PCI 列挙を順に試し、最初に
+  ベンダーIDが得られた経路で確定します。
 - 利用可能ルートが1つだけで検出ルートと異なる場合も候補リストは空でないため
   プローブ/列挙は走り、理由スロットに `auto fell back from <detected> to
   <eligible>` を記録します。1つが検出ルートと同じならスロットは空のまま。

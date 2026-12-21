@@ -1268,6 +1268,13 @@ CHANGELOG entry.
   CPU. If no route is eligible, neither the probe nor the enumeration runs and
   CPU is returned; the slot was already cleared on entry, so
   `last_runtime_fallback_reason()` reports no reason for that path.
+- `prompt_kind_for_device` is the Windows setup-prompt contract: `auto` with
+  `has_nvidia=False` and missing or empty vendor ids returns `directml`
+  (DirectML is Windows-only). Callers on non-Windows platforms must not offer a
+  DirectML download. `enumerate_gpu_vendor_ids()` tries PowerShell CIM,
+  `nvidia-smi`, `pnputil /enum-devices /connected /class Display`, and then the
+  registry display-adapter and PCI fallbacks, stopping at the first path that
+  yields vendor ids.
 - When exactly one route is eligible and it differs from the detected route,
   the candidate list is not empty, so the probe/enumeration still runs and the
   reason slot records `auto fell back from <detected> to <eligible>`; when the
