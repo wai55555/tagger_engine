@@ -268,10 +268,10 @@ def _get_winreg() -> Any:
 
 
 def _call_or_none(target: Any, name: str, *args: Any) -> Any:
-    try:
-        return getattr(target, name)(*args)
-    except Exception:  # noqa: BLE001 - OS/registry probes fail in arbitrary ways
-        return None
+    result = None
+    with contextlib.suppress(Exception):
+        result = getattr(target, name)(*args)
+    return result
 
 
 def _close_registry_key(winreg_module: Any, key: Any) -> None:
@@ -302,24 +302,23 @@ def _query_registry_value(winreg_module: Any, key: Any, name: str) -> Any:
 
 
 def _run_probe_command(args: list[str], *, timeout: int) -> Any:
-    try:
+    result = None
+    with contextlib.suppress(Exception):
         import subprocess
 
         kwargs: dict[str, Any] = {
             "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0),
         }
-        return subprocess.run(
+        result = subprocess.run(
             args, capture_output=True, text=True, timeout=timeout,
             check=False, **kwargs)
-    except Exception:  # noqa: BLE001 - missing executables and spawn errors are normal
-        return None
+    return result
 
 
 def _try_detector(detector: Any) -> list[int] | None:
-    try:
+    result = None
+    with contextlib.suppress(Exception):
         result = detector()
-    except Exception:  # noqa: BLE001 - each probe failure falls through to the next
-        return None
     return result if isinstance(result, list) else None
 
 
