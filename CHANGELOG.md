@@ -6,6 +6,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-21
+
+### Added
+
+- No new public API was added.
+- 新規公開 API の追加はない。
+
 ### Changed
 
 - GPU vendor detection now tries PowerShell CIM, `nvidia-smi`,
@@ -24,6 +31,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   （Windows 向けの起動プロンプト契約）。明示指定と `has_nvidia` 優先は不変。
   `has_nvidia_gpu()` はカスタム runner なしの場合に結果をプロセス内で
   キャッシュする。
+
+### Breaking
+
+- No breaking changes.
+- 破壊的変更なし。
+
+### Fixed
+
+- No separate fixes beyond the detection behavior changes described above.
+- 上記の検出挙動の変更以外に独立した修正はない。
 
 ## [0.4.1] - 2026-12-20
 
@@ -934,4 +951,5 @@ Qt-free package.
 [0.3.0]: https://github.com/wai55555/tagger_engine/compare/v0.2.1...v0.3.0
 [0.4.0]: https://github.com/wai55555/tagger_engine/compare/v0.3.0...v0.4.0
 [0.4.1]: https://github.com/wai55555/tagger_engine/compare/v0.4.0...v0.4.1
-[Unreleased]: https://github.com/wai55555/tagger_engine/compare/v0.4.1...HEAD
+[0.4.2]: https://github.com/wai55555/tagger_engine/compare/v0.4.1...v0.4.2
+[Unreleased]: https://github.com/wai55555/tagger_engine/compare/v0.4.2...HEAD
