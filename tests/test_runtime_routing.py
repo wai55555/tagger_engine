@@ -628,11 +628,16 @@ def test_get_winreg_prefers_explicit_override(monkeypatch):
     assert prov._get_winreg() is override
 
 
-def test_get_winreg_without_override_or_module_returns_none(monkeypatch):
+def test_get_winreg_falls_back_to_import_without_override(monkeypatch):
     monkeypatch.setattr(prov, "winreg", None)
     monkeypatch.setattr(prov, "_winreg", None)
     monkeypatch.delitem(sys.modules, "winreg", raising=False)
-    assert prov._get_winreg() is None
+    resolved = prov._get_winreg()
+    if sys.platform.startswith("win"):
+        assert resolved is not None
+        assert hasattr(resolved, "OpenKey")
+    else:
+        assert resolved is None
 
 
 def test_prompt_kind_windows_only_contract_is_documented():
