@@ -1211,10 +1211,15 @@ CHANGELOG entry.
   NaN/infinity or raising falls to timeout without infinite waiting, and any
   exception after spawn (including KeyboardInterrupt) stops the child, removes
   the result file and re-raises. On POSIX the supervisor captures the process
-  group at spawn only when pgid equals the child pid; a custom `spawn` that
-  ignores the supervision kwargs and lands in another process group gets no
-  group signalling (direct child only) and problems records that group
-  signalling is disabled. It sends SIGTERM to the group and SIGKILL after the
+  group at spawn (for `subprocess.Popen` handles) only when pgid equals the
+  child pid; a custom `spawn` that ignores the supervision kwargs and lands in
+  another process group, or that reaps the child before returning so pgid
+  cannot be verified, gets no group signalling (direct child only): problems
+  records that group signalling is disabled, `recovered` becomes false, the
+  result is not adopted, and the sweep aborts instead of continuing with a
+  possibly leftover descendant. A non-Popen wrapper handle is supervised by
+  direct-child operations only and has no process-group guarantee; production
+  spawn implementations should return `subprocess.Popen`. It sends SIGTERM to the group and SIGKILL after the
   grace period on timeout/cancel, and also drains/kills leftover group members
   after a child exits; a normal exit that leaves descendants in the captured
   group is invalid (not adopted). This group check is limited to descendants
@@ -1226,9 +1231,11 @@ CHANGELOG entry.
   cleanup is not guaranteed (no Job Object integration). The child contract is
   not to create grandchildren; the supervisor does not prevent that on Windows.
   The `spawn` contract requires honouring the supervision kwargs
-  (start_new_session, shell, env, cwd, stdin/stdout/stderr), and if spawn raises
-  after creating the child the spawn implementation must clean the child up
-  (the supervisor never receives a handle).
+  (start_new_session on POSIX, creationflags on Windows, shell, env, cwd,
+  stdin/stdout/stderr), returning immediately without waiting for/reaping the
+  child (otherwise pgid verification fails and the result is not adopted), and
+  if spawn raises after creating the child the spawn implementation must clean
+  the child up (the supervisor never receives a handle).
   `write_supervision_result` writes a validated result file atomically.
   `run_calibration_sweep` takes a caller-supplied measurement callable (the
   engine does not acquire, compose or validate material), sweeps ascending from
@@ -1240,9 +1247,13 @@ CHANGELOG entry.
   raising clock counts as exceeded), and returns a payload only after the
   calibration save gate (synthetic compositions require full verification;
   safe-side fallback takes priority over full verification). An ok mapping or
-  child result carrying a non-empty error, an ok supervision result with a
-  non-zero/missing return code, and an unrecovered child are failures; an
-  unrecovered process aborts the sweep with no payload. `max_batch` can only
+  child result carrying any present non-None error (including an empty string),
+  an ok supervision result with a non-zero/missing return code, and an
+  unrecovered child are failures; `failed` must be a real bool (non-bool fails),
+  and an unrecovered process aborts the sweep with no payload. A POSIX pgid
+  mismatch or unverifiable group on a normal-exit child returns status ok with
+  group problems, `recovered=False` and `adopted=False`, so the sweep records a
+  failure/prunes instead of adopting it. `max_batch` can only
   tighten (never loosen) `context.max_batch`; a fixed batch dimension is
   resolved against the context first. A `rejected` sweep result exposes an
   undetermined selection (not adopted) and no payload. Timeouts,

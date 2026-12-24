@@ -535,6 +535,8 @@ def test_supervisor_real_child_process_writes_only_result_file(tmp_path):
     assert result.payload is not None
     assert result.payload["throughput"] == 42.0
     assert result.returncode == 0
+    assert result.problems == ()
+    assert result.recovered is True
 
 
 # --- 掃引オーケストレーション -----------------------------------------------
@@ -1627,7 +1629,7 @@ def test_supervisor_does_not_delete_symlink_target(tmp_path):
         link_path = Path(env[ENV_RESULT_PATH])
         assert not link_path.is_symlink()
         assert target.read_text(encoding="utf-8") == "keep-this"
-        assert env[ENV_RESULT_PATH] == str(link)
+        assert Path(env[ENV_RESULT_PATH]) == Path(link).parent.resolve() / Path(link).name
         write_supervision_result(
             link_path,
             run_id=env[ENV_RUN_ID],
@@ -1682,7 +1684,7 @@ def test_supervisor_disables_group_signalling_on_pgid_mismatch(tmp_path):
     assert result.status == "timeout"
     assert result.adopted is False
     assert any("group signalling disabled" in p for p in result.problems)
-    assert result.recovered is True
+    assert result.recovered is False
 
 
 def test_supervision_result_adopted_is_strict():
@@ -1749,7 +1751,7 @@ def test_supervision_result_adopted_is_strict():
     assert str_recovered_result.reason == "unrecovered_process"
 
 
-@pytest.mark.parametrize("bad_failed", [[], "", 0, None, "false"])
+@pytest.mark.parametrize("bad_failed", [[], "", 0, 1, None, "false"])
 def test_sweep_mapping_and_sample_failed_require_bool(bad_failed):
     def measure_mapping(condition: SweepCondition) -> Any:
         return {"batch": condition.batch, "workers": condition.workers,
@@ -1792,3 +1794,353 @@ def test_sweep_mapping_failed_false_and_absent_error_still_adopted():
     result = _sweep(measure, batch_ceiling=1, workers_ceiling=1)
     assert result.status == "ok"
     assert result.adopted is True
+
+
+# --- 追加レビュー指摘（P2/P3）の回帰テスト -----------------------------------
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process group test")
+def test_supervisor_rejects_reaped_child_that_left_grandchild(tmp_path):
+    pid_file = tmp_path / "grandchild.pid"
+    result_path = tmp_path / "result.json"
+    code = (
+        "import json, os, pathlib, subprocess, sys\n"
+        "gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+        "pathlib.Path(os.environ['GC_PID_FILE']).write_text(str(gc.pid), encoding='utf-8')\n"
+        "path = pathlib.Path(os.environ['TAGGER_ENGINE_CALIBRATION_RESULT_PATH'])\n"
+        "payload = {\n"
+        "    'schema_version': 1,\n"
+        "    'run_id': os.environ['TAGGER_ENGINE_CALIBRATION_RUN_ID'],\n"
+        "    'batch': int(os.environ['TAGGER_ENGINE_CALIBRATION_BATCH']),\n"
+        "    'workers': int(os.environ['TAGGER_ENGINE_CALIBRATION_WORKERS']),\n"
+        "    'complete': True, 'status': 'ok', 'throughput': 12.0,\n"
+        "}\n"
+        "path.write_text(json.dumps(payload), encoding='utf-8')\n"
+    )
+    env = dict(os.environ)
+    env["GC_PID_FILE"] = str(pid_file)
+
+    def waiting_ignoring_spawn(command: Any, **kwargs: Any) -> Any:
+        child_kwargs = dict(kwargs)
+        child_kwargs.pop("start_new_session", None)
+        child_kwargs.pop("creationflags", None)
+        proc = subprocess.Popen(list(command), **child_kwargs)
+        proc.wait()  # 子を回収してから返す（pgid を検証できない）
+        return proc
+
+    result = run_supervised_condition(
+        run_id="reaped-child",
+        command=[sys.executable, "-c", code],
+        batch=1,
+        workers=1,
+        result_path=result_path,
+        timeout_s=10.0,
+        terminate_grace_s=0.3,
+        recovery_timeout_s=0.3,
+        poll_interval_s=0.05,
+        env=env,
+        spawn=waiting_ignoring_spawn,
+    )
+    grandchild_pid = int(pid_file.read_text(encoding="utf-8"))
+    try:
+        assert result.status == "ok"
+        assert result.adopted is False
+        assert result.recovered is False
+        assert any("group signalling disabled" in p for p in result.problems)
+    finally:
+        try:
+            os.kill(grandchild_pid, 9)
+        except ProcessLookupError:
+            pass
+        _wait_pid_gone(grandchild_pid)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process group test")
+def test_group_signalling_disabled_propagates_on_ok_cancel_and_sweep(tmp_path):
+    def ignoring_spawn(command: Any, **kwargs: Any) -> Any:
+        child_kwargs = dict(kwargs)
+        child_kwargs.pop("start_new_session", None)
+        child_kwargs.pop("creationflags", None)
+        return subprocess.Popen(list(command), **child_kwargs)
+
+    ok_code = (
+        "import json, os, pathlib\n"
+        "path = pathlib.Path(os.environ['TAGGER_ENGINE_CALIBRATION_RESULT_PATH'])\n"
+        "payload = {\n"
+        "    'schema_version': 1,\n"
+        "    'run_id': os.environ['TAGGER_ENGINE_CALIBRATION_RUN_ID'],\n"
+        "    'batch': int(os.environ['TAGGER_ENGINE_CALIBRATION_BATCH']),\n"
+        "    'workers': int(os.environ['TAGGER_ENGINE_CALIBRATION_WORKERS']),\n"
+        "    'complete': True, 'status': 'ok', 'throughput': 10.0,\n"
+        "}\n"
+        "path.write_text(json.dumps(payload), encoding='utf-8')\n"
+    )
+    ok_result = run_supervised_condition(
+        run_id="pgid-ok",
+        command=[sys.executable, "-c", ok_code],
+        batch=1,
+        workers=1,
+        result_path=tmp_path / "ok.json",
+        timeout_s=5.0,
+        terminate_grace_s=0.5,
+        recovery_timeout_s=0.5,
+        poll_interval_s=0.05,
+        spawn=ignoring_spawn,
+    )
+    assert ok_result.status == "ok"
+    assert ok_result.adopted is False
+    assert ok_result.recovered is False
+    assert any("group signalling disabled" in p for p in ok_result.problems)
+
+    # cancel 経路でも problems と recovered=False が伝播する。
+    checks = {"count": 0}
+
+    def cancel_second() -> bool:
+        checks["count"] += 1
+        return checks["count"] >= 2
+
+    cancel_result = run_supervised_condition(
+        run_id="pgid-cancel",
+        command=[sys.executable, "-c", "import time; time.sleep(30)"],
+        batch=1,
+        workers=1,
+        result_path=tmp_path / "cancel.json",
+        timeout_s=5.0,
+        terminate_grace_s=0.5,
+        recovery_timeout_s=0.5,
+        poll_interval_s=0.05,
+        cancel_checker=cancel_second,
+        spawn=ignoring_spawn,
+    )
+    assert cancel_result.status == "cancelled"
+    assert cancel_result.recovered is False
+    assert any("group signalling disabled" in p for p in cancel_result.problems)
+
+    # グループ信号無効の SupervisionResult を返す測定は掃引を中断する。
+    calls: list[tuple[int, int]] = []
+
+    def measure(condition: SweepCondition) -> SupervisionResult:
+        calls.append((condition.batch, condition.workers))
+        return ok_result
+
+    from_ok = _sweep(measure, batch_ceiling=2, workers_ceiling=1, knee_fraction=0.5)
+    assert from_ok.status == "undetermined"
+    assert from_ok.reason == "unrecovered_process"
+    assert from_ok.payload is None
+    assert calls == [(1, 1)]
+
+
+def test_supervision_result_adopted_rejects_bad_field_types_and_missing_attrs():
+    payload = _result_payload(run_id="r", batch=2, workers=1, throughput=10.0)
+    base = {
+        "run_id": "r", "batch": 2, "workers": 1, "status": "ok",
+        "payload": payload, "returncode": 0, "recovered": True,
+    }
+    for overrides in (
+        {"batch": True},
+        {"batch": 1.0},
+        {"workers": 1.0},
+        {"problems": 0},
+        {"problems": []},
+        {"problems": ""},
+        {"problems": None},
+        {"run_id": ""},
+    ):
+        kwargs = dict(base)
+        kwargs.update(overrides)
+        assert SupervisionResult(**kwargs).adopted is False, overrides
+
+    empty = object.__new__(SupervisionResult)
+    assert empty.adopted is False
+    assert empty.failed is False
+
+    empty_sweep = object.__new__(SweepResult)
+    assert empty_sweep.adopted is False
+
+
+def test_sweep_result_adopted_validates_payload_and_selection():
+    def measure(condition: SweepCondition) -> CalibrationSample:
+        return CalibrationSample(
+            batch=condition.batch, workers=condition.workers, throughput=10.0)
+
+    result = _sweep(measure, batch_ceiling=1, workers_ceiling=1)
+    assert result.adopted is True
+    assert result.payload is not None
+    bad_payloads = [
+        {"x": 1},
+        dict(result.payload, batch=2),
+        dict(result.payload, workers=2),
+        dict(result.payload, composition="bogus"),
+    ]
+    for payload in bad_payloads:
+        constructed = SweepResult(
+            status="ok", reason="knee", selection=result.selection,
+            payload=payload, problems=())
+        assert constructed.adopted is False
+    wrong_problems = SweepResult(
+        status="ok", reason="knee", selection=result.selection,
+        payload=result.payload, problems=0)  # type: ignore[arg-type]
+    assert wrong_problems.adopted is False
+
+
+def test_calibration_sample_failed_property_exception_is_recorded_as_failure():
+    class _BadSample(CalibrationSample):
+        @property
+        def failed(self):
+            raise RuntimeError("failed property exploded")
+
+    sample = object.__new__(_BadSample)
+    object.__setattr__(sample, "batch", 1)
+    object.__setattr__(sample, "workers", 1)
+    object.__setattr__(sample, "throughput", 10.0)
+
+    def measure(condition: SweepCondition) -> Any:
+        return sample
+
+    result = _sweep(measure, batch_ceiling=1, workers_ceiling=1)
+    assert result.status == "undetermined"
+    assert result.payload is None
+    assert result.samples and result.samples[0].failed is True
+
+
+def test_custom_mapping_duplicate_keys_rejected():
+    class _DuplicateMeasurement(dict):
+        def items(self):
+            return [
+                ("batch", 1), ("workers", 1), ("throughput", 10.0),
+                ("failed", True), ("failed", False),
+            ]
+
+    def measure(condition: SweepCondition) -> Any:
+        return _DuplicateMeasurement()
+
+    result = _sweep(measure, batch_ceiling=1, workers_ceiling=1)
+    assert result.status == "undetermined"
+    assert result.payload is None
+    assert result.samples and result.samples[0].failed is True
+
+    class _DuplicatePayload(dict):
+        def items(self):
+            return [("batch", 1), ("batch", 2), ("workers", 1)]
+
+    assert supervision_payload_problems(_DuplicatePayload())
+
+
+def test_process_group_id_branches(monkeypatch):
+    proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    proc.wait()
+    monkeypatch.setattr(sweep_module, "_group_alive", lambda gid: True)
+    monkeypatch.setattr(sweep_module.os, "getpgid", lambda pid: 1 / 0 if False else (_ for _ in ()).throw(ProcessLookupError()))
+    gid, problem = sweep_module._process_group_id(proc)
+    assert gid == proc.pid and problem is None
+
+    monkeypatch.setattr(sweep_module, "_group_alive", lambda gid: False)
+    gid, problem = sweep_module._process_group_id(proc)
+    assert gid is None
+    assert problem is not None and "after reaping" in problem
+
+    monkeypatch.setattr(sweep_module.os, "getpgid", lambda pid: (_ for _ in ()).throw(OSError("x")))
+    gid, problem = sweep_module._process_group_id(proc)
+    assert gid is None and problem is not None and "could not be verified" in problem
+
+    monkeypatch.setattr(sweep_module, "_pid_of", lambda process: None)
+    gid, problem = sweep_module._process_group_id(proc)
+    assert gid is None and problem is not None and "pid unavailable" in problem
+
+
+def test_result_path_must_name_a_file(tmp_path):
+    spawn_calls: list[Any] = []
+
+    def spawn(command: Any, **kwargs: Any) -> Any:
+        spawn_calls.append(command)
+        return _FakeProcess()
+
+    for bad in (".", "..", str(tmp_path / "dir" / "..")):
+        with pytest.raises(ValueError):
+            run_supervised_condition(
+                run_id="bad-path",
+                command=["fake-child"],
+                batch=1,
+                workers=1,
+                result_path=bad,
+                timeout_s=1.0,
+                terminate_grace_s=0.5,
+                recovery_timeout_s=0.5,
+                poll_interval_s=0.25,
+                spawn=spawn,
+            )
+    assert spawn_calls == []
+
+
+def test_supervisor_dangling_and_directory_symlink_result_paths(tmp_path):
+    if not hasattr(os, "symlink"):
+        pytest.skip("symlink unsupported")
+
+    # dangling symlink: リンクだけを削除し、存在しないリンク先は触らない。
+    missing_target = tmp_path / "missing-target.json"
+    dangling_link = tmp_path / "dangling.json"
+    try:
+        os.symlink(missing_target, dangling_link)
+    except OSError:
+        pytest.skip("symlink not permitted")
+    records: list[dict[str, Any]] = []
+    dangling = run_supervised_condition(
+        run_id="dangling",
+        command=["fake-child"],
+        batch=1,
+        workers=1,
+        result_path=dangling_link,
+        timeout_s=1.0,
+        terminate_grace_s=0.3,
+        recovery_timeout_s=0.3,
+        poll_interval_s=0.05,
+        spawn=_spawn_recording(records),
+    )
+    assert dangling.status == "invalid"
+    assert not missing_target.exists()
+    assert not dangling_link.exists() and not dangling_link.is_symlink()
+
+    # directory symlink: リンクだけを削除し、リンク先ディレクトリと中身は保持。
+    target_dir = tmp_path / "target-dir"
+    target_dir.mkdir()
+    (target_dir / "sentinel").write_text("keep", encoding="utf-8")
+    dir_link = tmp_path / "dir-link.json"
+    try:
+        os.symlink(target_dir, dir_link, target_is_directory=True)
+    except OSError:
+        pytest.skip("directory symlink not permitted")
+    records.clear()
+    dir_result = run_supervised_condition(
+        run_id="dir-symlink",
+        command=["fake-child"],
+        batch=1,
+        workers=1,
+        result_path=dir_link,
+        timeout_s=1.0,
+        terminate_grace_s=0.3,
+        recovery_timeout_s=0.3,
+        poll_interval_s=0.05,
+        spawn=_spawn_recording(records),
+    )
+    assert dir_result.status == "invalid"
+    assert target_dir.is_dir()
+    assert (target_dir / "sentinel").read_text(encoding="utf-8") == "keep"
+    assert not dir_link.exists() and not dir_link.is_symlink()
+
+
+def test_supervision_result_adopted_checks_payload_identity_fields():
+    payload = _result_payload(run_id="r", batch=2, workers=1, throughput=10.0)
+    good = SupervisionResult(
+        run_id="r", batch=2, workers=1, status="ok",
+        payload=payload, returncode=0, recovered=True)
+    assert good.adopted is True
+    for mismatch in (
+        {"run_id": "other"},
+        {"batch": 3},
+        {"workers": 2},
+    ):
+        kwargs = {
+            "run_id": "r", "batch": 2, "workers": 1, "status": "ok",
+            "payload": payload, "returncode": 0, "recovered": True,
+        }
+        kwargs.update(mismatch)
+        assert SupervisionResult(**kwargs).adopted is False

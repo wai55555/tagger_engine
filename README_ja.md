@@ -966,10 +966,14 @@ float/float16/double/整数/bool を許容、活性化は `sigmoid` と `none` �
   キャンセルで回収できなかった場合は problems に明記し `recovered=False` と
   分かる場合は pid を返します。時計が NaN/無限大を返す／例外を投げる場合も無限
   待ちせずタイムアウトへ倒し、spawn 後の例外（KeyboardInterrupt を含む）でも子を
-  止めて結果ファイルを消してから再送出します。POSIX では spawn 時にプロセス
+  止めて結果ファイルを消してから再送出します。POSIX では spawn が返す `subprocess.Popen` について、spawn 時にプロセス
   グループを捕捉しますが採用するのは pgid == 子 pid の場合だけです。監督 kwargs を
-  無視して別グループに入ったカスタム `spawn` ではグループ信号を使わず直接の子のみを
-  終了し、problems にグループ信号無効を明記します。タイムアウト・キャンセル時は
+  無視して別グループに入ったカスタム `spawn` や、子を wait して回収してから返す
+  `spawn`（pgid 検証不能）ではグループ信号を使わず直接の子のみを終了し、problems
+  にグループ信号無効を明記、`recovered=False`・不採用として掃引を中断します。
+  実 Popen でないラッパーハンドルは直接の子のみでプロセスグループ保証なしです。
+  本番の spawn は `subprocess.Popen` を返す契約です。
+  タイムアウト・キャンセル時は
   グループへ SIGTERM → 余裕幅後 SIGKILL を行い、リーダー終了後もグループ残存を
   確認して終了・回収します。正常終了でも捕捉グループに子孫が残っていれば終了
   させたうえで invalid（不採用）にします。このグループ検査は捕捉したプロセス
@@ -979,18 +983,23 @@ float/float16/double/整数/bool を許容、活性化は `sigmoid` と `none` �
   あります（fail-safe 側で孤児化はしません）。Windows は直接の子の terminate/kill
   のみで、孫プロセスを含むツリー終了は保証しません（Job Object 未導入）。子は
   孫プロセスを作らない契約ですが Windows では監督側で防止しません。`spawn` は
-  監督 kwargs（start_new_session・shell・env・cwd・stdin/stdout/stderr）を遵守
-  する契約で、子生成後に spawn 自身が例外を投げる場合は spawn 側が子を後始末します
-  （監督者はハンドルを受け取れません）。`write_supervision_result` は検証済み結果ファイルを原子的に
+  監督 kwargs（POSIX の start_new_session、Windows の creationflags、shell・env・
+  cwd・stdin/stdout/stderr）を遵守し、子を待たず回収せずに返す契約です（子を
+  wait/回収すると pgid 検証不能として不採用）。子生成後に spawn 自身が例外を投げる
+  場合は spawn 側が子を後始末します（監督者はハンドルを受け取れません）。
+  `write_supervision_result` は検証済み結果ファイルを原子的に
   書きます。`run_calibration_sweep` は呼び出し側が渡す測定 callable を受け
   （材料の取得・構成・検証はエンジンが行わない）、呼び出し側指定の刻み・天井で
   最小条件から昇順に掃引します（天井は上限で、刻みが一致した点だけを測る。刻みは
   天井以下であること）。失敗条件とその条件以上を除外して残りで継続し、予算超過
   （時計が非有限・例外の場合を含む）は判定不能として payload を返さず、較正の
   保存ゲートを通った payload だけを返します（合成構成は全体確認必須、安全側採用は
-  全体確認より優先）。非空 error 付きの ok Mapping／子結果、非ゼロまたは欠落した
-  returncode の ok 監督結果、回収不能な子は失敗として扱い、回収不能時は掃引を
-  payload なしで中断します。`max_batch` は `context.max_batch` を緩めず締める方向
+  全体確認より優先）。キーが存在して非 None の error（空文字を含む）が付いた ok
+  Mapping／子結果、非ゼロまたは欠落した returncode の ok 監督結果、回収不能な子は
+  失敗として扱い、`failed` は真の bool のみ受理します（非 bool は失敗）。回収不能時
+  は掃引を payload なしで中断します。POSIX の pgid 不一致・pgid 検証不能で正常終了
+  した子は status ok にグループの問題と `recovered=False`・`adopted=False` が付き、
+  掃引では失敗として剪定されます。`max_batch` は `context.max_batch` を緩めず締める方向
   のみ有効です。`rejected` の掃引結果は判定不能な選択（不採用）と payload なしを
   返します。タイムアウト・余裕幅・回収上限・ポーリング間隔・予算・刻み・天井は
   固定既定値を持たない検証済み引数です。

@@ -60,11 +60,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and keeps the final component (an existing symlink is unlinked itself, never
   its target), POSIX process-group signalling is used only when pgid equals the
   child pid (otherwise direct-child signalling only is recorded in problems),
-  the spawn contract requires honouring supervision kwargs and cleaning up if
-  spawn raises after child creation, and the docs note that setsid/setpgid
-  escapees and zombie grandchildren under a subreaper are not detected (zombies
-  may consume grace+recovery fail-safe). `failed`/`recovered`/`returncode` are
-  type-strict and `adopted` validates the payload (ok+error is not adopted).
+  the spawn contract requires honouring supervision kwargs (including
+  creationflags on Windows), returning without reaping the child, and cleaning
+  up if spawn raises after child creation. POSIX group signalling is disabled
+  (with recovered=False and sweep abort) when pgid cannot be verified, including
+  a reaped child returned by spawn; a non-Popen wrapper has no process-group
+  guarantee. The docs note that setsid/setpgid escapees are not detected while
+  zombie grandchildren under a subreaper remain visible to group-liveness checks
+  and may consume grace+recovery (fail-safe, no orphan escape). `failed`
+  requires a bool in mappings/samples, `recovered`/`returncode` are type-strict,
+  and `adopted` validates the payload including identity fields (ok+error and
+  ok with empty-string error are not adopted).
   Steps, ceilings, timeout/grace/recovery/poll and budget are required
   validated arguments with no fixed numeric defaults. No material acquisition,
   real-image extraction, measured values or UI were added.
@@ -91,10 +97,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   結果パスは親ディレクトリだけ解決して最終名を保持し（既存 symlink はリンク自体
   のみ削除してリンク先を保持）、POSIX のプロセスグループ信号は pgid == 子 pid の
   場合だけ使用し（不一致時は直接の子のみ＋problems に明記）、`spawn` は監督
-  kwargs の遵守と子生成後例外時の spawn 側後始末を契約とし、setsid/setpgid で
-  離脱した孫や subreaper 下のゾンビ孫は検出できない（ゾンビは grace+recovery を
-  使い切るが fail-safe）旨を文書化しました。`failed`/`recovered`/`returncode` は
-  型厳密にし、`adopted` は payload を検証して ok+error を採用しません。刻み・
+  kwargs（Windows の creationflags を含む）の遵守・子を回収せず返すこと・子生成後
+  例外時の spawn 側後始末を契約とし、pgid 検証不能（回収済みの子を含む）では
+  グループ信号を無効化して `recovered=False`・掃引中断に倒し、実 Popen でない
+  ラッパーはプロセスグループ保証なしとしました。setsid/setpgid で離脱した孫は
+  検出できず、subreaper 下のゾンビ孫はグループ生存確認に残り grace+recovery を
+  使い切ることがある（fail-safe で孤児化なし）旨を文書化しました。`failed` は
+  Mapping/サンプルとも bool 必須、`recovered`/`returncode` は型厳密、`adopted` は
+  識別子フィールドを含む payload 検証を行い ok+error と空文字 error を不採用に
+  します。
+  刻み・
   天井・タイムアウト・余裕幅・回収上限・ポーリング間隔・予算は固定既定値のない
   必須の検証済み引数です。材料の取得・実画像抽出・実測値・UI は追加していません。
 
