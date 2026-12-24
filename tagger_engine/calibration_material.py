@@ -19,15 +19,19 @@
   再取得しない。取得・検証の所要時間は ``elapsed_s`` で別途返し、較正本体の
   予算には含めない。
 - 取得の信頼境界と上限: manifest_url は https のみ（query/fragment なし）で、
-  既定 fetcher は https 以外へのリダイレクトも拒否する。ファイル名はマニフェスト
-  側の安全な ASCII 名。ファイル数・1ファイル・合計の上限を宣言値と読み込み中の
-  両方で検査し、既定 fetcher はチャンクごとに残り時間をソケット timeout へ反映
-  して全体期限（既定 300 秒）を読み込み中にも強制する（1 リクエストの timeout
-  既定 30 秒）。カスタム fetcher には timeout を渡さないため、期限管理は呼び出し
-  側の責務。マニフェスト自体の署名検証は行わず、完全性はリリース資産の HTTPS
-  配信と SHA256 照合に依存する。検証時は画像を実デコードするため、8192x8192 の
-  ような大寸法では RGB 画素で約 201MB と作業領域を要する（マニフェストの寸法上限
-  は 1 辺 8192、検証は 1 ファイルずつ順次デコード）。
+  既定 fetcher は https 以外へのリダイレクトも拒否する。既定 opener は内部で
+  構築し install_opener を使わないため、環境変数プロキシ以外のアプリ側 opener・
+  プロキシ設定は反映されない。ファイル名はマニフェスト側の安全な ASCII 名。
+  ファイル数・1ファイル・合計の上限を宣言値と読み込み中の両方で検査し、既定
+  fetcher は接続ソケットを包んだ期限付きリーダで open・リダイレクト・ヘッダ・
+  chunk-size/trailer 行・本文の全読み込みに残り時間を反映して全体期限（既定
+  300 秒）を強制する（1 リクエストの timeout 既定 30 秒）。リダイレクト応答本文は
+  読まずに閉じる。カスタム fetcher には timeout を渡さないため、期限管理は
+  呼び出し側の責務。マニフェスト自体の署名検証は行わず、完全性はリリース資産の
+  HTTPS 配信と SHA256 照合に依存する。検証時は画像を実デコードするため、
+  8192x8192 のような大寸法では RGB 画素で約 201MB（RGBA/CMYK は約 268MB）と
+  作業領域を要する（マニフェストの寸法上限は 1 辺 8192、検証は 1 ファイルずつ
+  順次デコード）。
 - ``generated_test_charts`` は構成を固定する（既定 4解像度×3形式×2圧縮=24 または
   呼び出し側が ``expected_specs`` で明示）。``extracted_real`` は構成を固定しない。
   ``chart_algorithm_version`` は両方の出所でスキーマ必須項目として同じ値を要求する。
@@ -963,14 +967,300 @@ def load_calibration_material(
     return material, []
 
 
+class _DeadlineReader:
+    """HTTP レスポンスのヘッダ・本文を全体期限付きで読むファイル風オブジェクト。
+
+    ``recv`` のたびにソケット timeout を残り時間へ絞り、ヘッダ行・chunk-size 行・
+    trailer 行・本文のいずれでも全体期限を超えたら ``TimeoutError`` で打ち切る。
+    """
+
+    def __init__(
+        self,
+        sock: Any,
+        deadline: float | None,
+        base_timeout: float | None,
+        on_close: Callable[[], None],
+    ) -> None:
+        self.raw_socket = sock
+        self._sock = sock
+        self._deadline = deadline
+        self._base_timeout = base_timeout
+        self._on_close = on_close
+        self._buffer = bytearray()
+        self._closed = False
+        self._eof = False
+
+    def _prepare(self) -> None:
+        if self._deadline is not None:
+            remaining = self._deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("material fetch deadline exceeded")
+            timeout = remaining if self._base_timeout is None else min(
+                self._base_timeout, remaining)
+        else:
+            timeout = self._base_timeout
+        if timeout is not None:
+            try:
+                self._sock.settimeout(max(0.001, float(timeout)))
+            except OSError:
+                pass
+
+    def _recv_into_buffer(self, max_size: int = _CHUNK_BYTES) -> bool:
+        if self._eof:
+            return False
+        self._prepare()
+        limit = max(1, min(int(max_size), _CHUNK_BYTES))
+        try:
+            chunk = self._sock.recv(limit)
+        except TimeoutError:
+            if self._deadline is not None and time.monotonic() >= self._deadline:
+                raise TimeoutError("material fetch deadline exceeded") from None
+            raise
+        if not chunk:
+            self._eof = True
+            return False
+        self._buffer.extend(chunk)
+        return True
+
+    def readline(self, size: int = -1) -> bytes:
+        if self._closed:
+            raise ValueError("I/O operation on closed reader")
+        limit = size if size is not None and size >= 0 else None
+        while True:
+            idx = self._buffer.find(b"\n")
+            if idx >= 0:
+                end = idx + 1
+                if limit is not None and end > limit:
+                    end = limit
+                line = bytes(self._buffer[:end])
+                del self._buffer[:end]
+                return line
+            if limit is not None and len(self._buffer) >= limit:
+                line = bytes(self._buffer[:limit])
+                del self._buffer[:limit]
+                return line
+            if not self._recv_into_buffer():
+                if self._buffer:
+                    end = len(self._buffer) if limit is None else min(
+                        limit, len(self._buffer))
+                    line = bytes(self._buffer[:end])
+                    del self._buffer[:end]
+                    return line
+                return b""
+
+    def read1(self, n: int = -1) -> bytes:
+        if self._closed:
+            raise ValueError("I/O operation on closed reader")
+        limit = _CHUNK_BYTES if n is None or n < 0 else max(0, int(n))
+        if limit == 0:
+            return b""
+        if self._buffer:
+            take = min(limit, len(self._buffer))
+            data = bytes(self._buffer[:take])
+            del self._buffer[:take]
+            return data
+        if self._eof:
+            return b""
+        self._prepare()
+        try:
+            chunk = self._sock.recv(min(limit, _CHUNK_BYTES))
+        except TimeoutError:
+            if self._deadline is not None and time.monotonic() >= self._deadline:
+                raise TimeoutError("material fetch deadline exceeded") from None
+            raise
+        if not chunk:
+            self._eof = True
+            return b""
+        return chunk if isinstance(chunk, bytes) else bytes(chunk)
+
+    def read(self, n: int | None = -1) -> bytes:
+        if n is None or n < 0:
+            chunks: list[bytes] = []
+            while True:
+                chunk = self.read1(_CHUNK_BYTES)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+            return b"".join(chunks)
+        remaining = int(n)
+        chunks = []
+        while remaining > 0:
+            chunk = self.read1(min(remaining, _CHUNK_BYTES))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
+
+    def readinto(self, buffer: Any) -> int:
+        view = memoryview(buffer).cast("B")
+        data = self.read1(len(view))
+        view[: len(data)] = data
+        return len(data)
+
+    def readable(self) -> bool:
+        return True
+
+    def flush(self) -> None:
+        return None
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._buffer.clear()
+        callback = self._on_close
+        self._on_close = lambda: None
+        callback()
+
+    def __enter__(self) -> Any:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+
+class _DeadlineSocket:
+    """接続後のソケットを包み、makefile に期限付きリーダを返すプロキシ。
+
+    ``makefile`` で作ったリーダが閉じるまで実ソケットを閉じない参照カウントを
+    持つ（urllib の do_open がレスポンス本文を読む前に接続側ハンドルを閉じるため）。
+    """
+
+    def __init__(
+        self,
+        sock: Any,
+        deadline: float | None,
+        base_timeout: float | None,
+    ) -> None:
+        self._sock = sock
+        self._deadline = deadline
+        self._base_timeout = base_timeout
+        self._refs = 0
+        self._close_when_free = False
+        self._closed = False
+
+    def _set_io_timeout(self) -> None:
+        if self._deadline is not None:
+            remaining = self._deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("material fetch deadline exceeded")
+            timeout = remaining if self._base_timeout is None else min(
+                self._base_timeout, remaining)
+            self._sock.settimeout(max(0.001, float(timeout)))
+        elif self._base_timeout is not None:
+            self._sock.settimeout(max(0.001, float(self._base_timeout)))
+
+    def _release(self) -> None:
+        if self._refs > 0:
+            self._refs -= 1
+        if self._refs == 0 and self._close_when_free and not self._closed:
+            self._closed = True
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+
+    def makefile(self, mode: str = "rb", buffering: Any = None, **kwargs: Any) -> Any:
+        if "r" not in mode or "w" in mode:
+            raise ValueError("unsupported mode for material reader")
+        self._refs += 1
+        return _DeadlineReader(
+            self._sock, self._deadline, self._base_timeout, self._release)
+
+    def settimeout(self, value: float | None) -> None:
+        self._base_timeout = value
+        try:
+            self._sock.settimeout(value)
+        except OSError:
+            pass
+
+    def sendall(self, data: Any, *args: Any) -> Any:
+        self._set_io_timeout()
+        return self._sock.sendall(data, *args)
+
+    def send(self, data: Any, *args: Any) -> Any:
+        self._set_io_timeout()
+        return self._sock.send(data, *args)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        if self._refs > 0:
+            self._close_when_free = True
+            return
+        self._closed = True
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+
+    def __bool__(self) -> bool:
+        return True
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._sock, name)
+
+
+def _make_connection_class() -> Any:
+    import http.client
+
+    class _DeadlineHTTPSConnection(http.client.HTTPSConnection):
+        def __init__(
+            self,
+            host: str,
+            timeout: Any = None,
+            deadline: float | None = None,
+            **kwargs: Any,
+        ) -> None:
+            effective = timeout
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("material fetch deadline exceeded")
+                remaining = max(0.001, remaining)
+                if (not isinstance(effective, (int, float))
+                        or isinstance(effective, bool)
+                        or float(effective) > remaining):
+                    effective = remaining
+            if not isinstance(effective, (int, float)) or isinstance(effective, bool):
+                effective = DEFAULT_MATERIAL_FETCH_TIMEOUT_S
+            super().__init__(host, timeout=float(effective), **kwargs)
+            self._material_deadline = deadline
+            self._material_base_timeout = float(effective)
+
+        def connect(self) -> None:
+            if self._material_deadline is not None:
+                remaining = self._material_deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("material fetch deadline exceeded")
+                remaining = max(0.001, remaining)
+                self.timeout = min(self._material_base_timeout, remaining)
+            else:
+                self.timeout = self._material_base_timeout
+            super().connect()
+            self.sock = _DeadlineSocket(
+                self.sock, self._material_deadline, self._material_base_timeout)
+
+    return _DeadlineHTTPSConnection
+
+
 def _make_redirect_handler() -> Any:
     import urllib.error
     import urllib.parse
     import urllib.request
 
     class _Handler(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, req, fp, code, msg, headers, newurl):
-            absolute = urllib.parse.urljoin(req.full_url, str(newurl))
+        def redirect_request(
+            self, req: Any, fp: Any, code: int, msg: str,
+            headers: Any, newurl: str,
+        ) -> Any:
+            absolute = urllib.parse.urljoin(
+                req.full_url, str(newurl).replace(" ", "%20"))
             parsed = urllib.parse.urlsplit(absolute)
             if parsed.scheme.lower() != "https":
                 raise urllib.error.URLError(
@@ -978,24 +1268,122 @@ def _make_redirect_handler() -> Any:
             return super().redirect_request(
                 req, fp, code, msg, headers, absolute)
 
+        def http_error_302(self, req: Any, fp: Any, code: int, msg: str,
+                           headers: Any) -> Any:
+            try:
+                newurl = None
+                if "location" in headers:
+                    newurl = headers["location"]
+                elif "uri" in headers:
+                    newurl = headers["uri"]
+                if not newurl:
+                    return None
+                new = self.redirect_request(
+                    req, fp, code, msg, headers, str(newurl))
+                if new is None:
+                    return None
+                visited = getattr(req, "redirect_dict", None)
+                if visited is None:
+                    visited = {}
+                    req.redirect_dict = visited
+                key = new.full_url
+                if (visited.get(key, 0) >= self.max_repeats
+                        or len(visited) >= self.max_redirections):
+                    raise urllib.error.HTTPError(
+                        req.full_url, code, self.inf_msg + msg, headers, fp)
+                visited[key] = visited.get(key, 0) + 1
+                new.redirect_dict = visited
+                deadline = getattr(req, "deadline", None)
+                timeout = getattr(req, "timeout", None)
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise urllib.error.URLError(
+                            "material fetch deadline exceeded")
+                    remaining = max(0.001, remaining)
+                    if (not isinstance(timeout, (int, float))
+                            or isinstance(timeout, bool)
+                            or float(timeout) > remaining):
+                        timeout = remaining
+                    new.deadline = deadline
+                new.timeout = timeout
+                # リダイレクト応答本文は読まずに閉じる（巨大本文での OOM と
+                # 低速 drip での期限超過を防ぐ）。
+                fp.close()
+                return self.parent.open(new, timeout=timeout)
+            except Exception:
+                try:
+                    fp.close()
+                except Exception:  # noqa: BLE001, S110 - close errors are ignored
+                    pass
+                raise
+
+    _Handler.http_error_301 = _Handler.http_error_302
+    _Handler.http_error_303 = _Handler.http_error_302
+    _Handler.http_error_307 = _Handler.http_error_302
+    _Handler.http_error_308 = _Handler.http_error_302
     return _Handler()
+
+
+def _make_https_handler() -> Any:
+    import urllib.request
+
+    connection_class = _make_connection_class()
+
+    class _Handler(urllib.request.HTTPSHandler):
+        def https_open(self, req: Any) -> Any:
+            context = getattr(self, "_context", None)
+            return self.do_open(
+                connection_class, req, context=context,
+                deadline=getattr(req, "deadline", None))
+
+    return _Handler()
+
+
+def _make_opener() -> Any:
+    import urllib.request
+
+    return urllib.request.build_opener(
+        _make_redirect_handler(), _make_https_handler())
 
 
 _HTTPS_OPENER: Any = None
 
 
-def _open_url(url: str, timeout_s: float) -> Any:
-    """https 限定の opener で URL を開く（リダイレクトも https のみ許可）。"""
+def _open_url(
+    url: str,
+    timeout_s: float,
+    deadline: float | None = None,
+) -> Any:
+    """https 限定の opener で URL を開く（リダイレクトも https のみ許可）。
+
+    ``deadline`` をリクエストへ載せ、open・リダイレクト・ヘッダ段階でも残り
+    時間を timeout へ反映する。返却されたレスポンスの ``fp`` は
+    ``_DeadlineReader`` で、本文・chunk-size・trailer の読み込み中も期限を強制する。
+    """
     global _HTTPS_OPENER
     import urllib.request
 
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ValueError("material fetch deadline exceeded")
+        remaining = max(0.001, remaining)
+        timeout_s = min(timeout_s, remaining)
     if _HTTPS_OPENER is None:
-        _HTTPS_OPENER = urllib.request.build_opener(_make_redirect_handler())
-    return _HTTPS_OPENER.open(url, timeout=timeout_s)
+        _HTTPS_OPENER = _make_opener()
+    request = urllib.request.Request(url)
+    request.deadline = deadline  # type: ignore[attr-defined]
+    request.timeout = timeout_s
+    return _HTTPS_OPENER.open(request, timeout=timeout_s)
 
 
 def _response_socket(response: Any) -> Any:
     """HTTP 応答の基底ソケットをベストエフォートで取得する。"""
+    fp = getattr(response, "fp", None)
+    raw_socket = getattr(fp, "raw_socket", None)
+    if raw_socket is not None:
+        return raw_socket  # type: ignore[no-any-return]
     try:
         return response.fp.raw._sock  # type: ignore[no-any-return]
     except Exception:  # noqa: BLE001 - 実装依存の属性探索
@@ -1012,22 +1400,38 @@ def _apply_response_timeout(response: Any, timeout_s: float) -> None:
             pass
 
 
+def _open_response(
+    url: str,
+    timeout_s: float,
+    deadline: float | None,
+) -> Any:
+    try:
+        return _open_url(url, timeout_s, deadline)
+    except ValueError:
+        raise
+    except Exception as exc:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise ValueError("material fetch deadline exceeded") from exc
+        raise
+
+
 def _default_fetcher(
     url: str,
     timeout_s: float,
     max_bytes: int,
     deadline: float | None,
 ) -> bytes:
-    """既定 fetcher。読み込み中に上限超過・全体期限超過で打ち切る。
+    """既定 fetcher。open/ヘッダ/リダイレクト/本文の全体で上限と期限を強制する。
 
     urlopen の timeout はソケットの無通信タイムアウトで、少しずつ届く低速応答
-    ではリセットされるため、チャンクごとに残り時間をソケットへ設定し直し、
-    期限を過ぎたら ``ValueError`` で打ち切る。``read1`` が使える応答では
-    バッファ満杯まで待たずに読む。
+    ではリセットされるため、接続後のソケットを期限付きリーダで包み、ヘッダ行・
+    chunk-size 行・trailer 行・本文のどの読み込みでも残り時間をソケット timeout
+    へ反映する。リダイレクト応答本文は読まずに閉じる。上限超過・期限超過は
+    ``ValueError`` で打ち切る。
     """
     chunks: list[bytes] = []
     total = 0
-    with _open_url(url, timeout_s) as response:
+    with _open_response(url, timeout_s, deadline) as response:
         while True:
             if deadline is not None:
                 remaining = deadline - time.monotonic()
@@ -1112,9 +1516,10 @@ def fetch_calibration_material(
       はマニフェスト側の安全な ASCII 名だけを結合する。
     - ファイル数（``MAX_MATERIAL_FILES``）・1ファイル（``MAX_MATERIAL_FILE_BYTES``）・
       合計（``MAX_MATERIAL_TOTAL_BYTES``）に上限を置き、宣言超過は取得前に失敗、
-      既定 fetcher は読み込み中に上限超過・期限超過を打ち切る。``timeout_s``
-      省略時は ``DEFAULT_MATERIAL_FETCH_TIMEOUT_S``、全体期限は ``max_fetch_s``
-      省略時 ``DEFAULT_MATERIAL_MAX_FETCH_S`` を使う。
+      既定 fetcher は open・リダイレクト・ヘッダ・chunk-size/trailer 行・本文の
+      全段階で上限超過・期限超過を打ち切る。``timeout_s`` 省略時は
+      ``DEFAULT_MATERIAL_FETCH_TIMEOUT_S``、全体期限は ``max_fetch_s`` 省略時
+      ``DEFAULT_MATERIAL_MAX_FETCH_S`` を使う。
     - ``fetcher`` は URL を受け取り bytes を返す callable（テスト・差し替え用）。
       省略時のみ urllib で取得する（import 時・通常の import ではネットワークなし）。
       カスタム fetcher には timeout を渡さないため、期限管理は呼び出し側の責務

@@ -1022,7 +1022,8 @@ float/float16/double/整数/bool を許容、活性化は `sigmoid` と `none` �
   予算には含めません。材料出所は generated_test_charts → synthetic、
   extracted_real → original に対応し、`CalibrationMaterial.material_source` を
   `run_calibration_sweep` へ渡すことで保存結果へ残せます。実画像抽出の実装は
-  含みません。構成表・決定論性・デコードコスト同等性の実測結果は
+  含みません。構成表・決定論性・デコードコスト実測結果（集計比は 1 付近だが
+  形式別比は非同等: JPEG 0.48x / PNG 1.44x / WebP 0.74x）は
   [較正材料（テストチャート）](#較正材料テストチャート) を参照。
 ### 保証外
 
@@ -1624,22 +1625,30 @@ decode 時に `DecompressionBombError`、1〜2倍は警告のみ、2倍超は例
 
   信頼境界と上限: `manifest_url` は https のみで query・fragment を含みません。
   既定 fetcher の opener は https 以外へのリダイレクトも拒否します（GitHub
-  Release の https→https リダイレクトは許可）。ファイル名はマニフェスト側の安全な
-  ASCII 名だけを結合します。マニフェストのファイル数は最大 64
-  （`MAX_MATERIAL_FILES`）、1ファイル最大 64 MiB（`MAX_MATERIAL_FILE_BYTES`）、
-  合計最大 256 MiB（`MAX_MATERIAL_TOTAL_BYTES`）で、宣言超過はファイル取得前に
-  失敗します。既定 fetcher は読み込み中にマニフェスト／ファイルサイズ上限を
-  超えたら打ち切り、リクエストごとの timeout（`timeout_s` 省略時 30 秒、
+  Release の https→https リダイレクトは許可）。opener は内部で構築し
+  `urllib.request.install_opener()` を使用しないため、環境変数プロキシ
+  （`HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`）だけが適用され、アプリ側で install
+  した opener や独自プロキシ設定は反映されません（必要ならカスタム fetcher を
+  渡してください）。ファイル名はマニフェスト側の安全な ASCII 名だけを結合します。
+  マニフェストのファイル数は最大 64（`MAX_MATERIAL_FILES`）、1ファイル最大
+  64 MiB（`MAX_MATERIAL_FILE_BYTES`）、合計最大 256 MiB
+  （`MAX_MATERIAL_TOTAL_BYTES`）で、宣言超過はファイル取得前に失敗します。
+  既定 fetcher は読み込み中にマニフェスト／ファイルサイズ上限を超えたら打ち切り、
+  リクエストごとの timeout（`timeout_s` 省略時 30 秒、
   `DEFAULT_MATERIAL_FETCH_TIMEOUT_S`）と取得全体の期限（`max_fetch_s` 省略時
-  300 秒、`DEFAULT_MATERIAL_MAX_FETCH_S`）を持ちます。全体期限は読み込み中にも
-  強制し、チャンクごとに残り時間を再計算して応答ソケットの timeout をリクエスト
-  timeout と残り時間の小さい方へ更新し、可能なら `read1` で読んでバッファ待ちで
-  期限を越えないようにし、低速 drip でも期限超過で打ち切ります。カスタム fetcher
-  には timeout を渡さないため期限管理は呼び出し側の責務ですが、返却後に上限・
-  期限の検査を行います。マニフェスト自体の署名検証は行わず、完全性は HTTPS の
-  Release 資産配信と SHA256 照合に依存します。検証は `image.load()` で実デコード
-  するため、8192x8192 のような大寸法画像では RGB 画素で約 201MB と作業領域を
-  一時的に要します（1 ファイルずつ順次デコード）。キャッシュは版ごとで、
+  300 秒、`DEFAULT_MATERIAL_MAX_FETCH_S`）を持ちます。全体期限は **open・
+  リダイレクト・ヘッダ・本文（chunk-size/trailer 行を含む）** の全体で強制し、
+  既定 opener が接続ソケットを包んで、ヘッダ行・chunk-size 行・trailer 行・本文
+  チャンクのどの読み込みでも残り時間を再計算してソケット timeout をリクエスト
+  timeout と残り時間の小さい方へ更新し、可能なら `read1` で読み、低速 drip でも
+  期限超過で打ち切ります。リダイレクト応答の本文は読まずに閉じるため、巨大・
+  低速なリダイレクト本文でメモリを消費したり期限を越えたりせず、https→https
+  リダイレクトは維持します。カスタム fetcher には timeout を渡さないため期限管理は
+  呼び出し側の責務ですが、返却後に上限・期限の検査を行います。マニフェスト自体の
+  署名検証は行わず、完全性は HTTPS の Release 資産配信と SHA256 照合に依存します。
+  検証は `image.load()` で実デコードするため、8192x8192 のような大寸法画像では
+  RGB 画素で約 201MB と作業領域を一時的に要します（RGBA/CMYK では約 268MB、
+  1 ファイルずつ順次デコード）。キャッシュは版ごとで、
   有効な同じ版は再取得しません。キャッシュ破損時は同じ版では失敗し続けるため、
   `cache_dir/<version>/` を削除して再実行して復旧します。同時取得で rename が競合
   した場合は既存キャッシュを再検証して使います。版名・マニフェスト名は安全名のみ、
