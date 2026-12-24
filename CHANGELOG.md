@@ -123,17 +123,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   16,977,003 bytes / 16.19 MiB total) with a versioned manifest containing
   SHA256, format/resolution/compression composition, and visual targets
   (color checker, grayscale wedge, resolution wedges, Siemens star, compression
-  texture, fine grain, grid, alignment bars). Decode cost was measured against
-  a local 88-image real set and equals per megapixel (mean 0.92x, median 1.04x,
-  overall 0.91x, within 0.8x-1.25x). Retrieval verifies manifest and file
-  SHA256/size/format/dimensions, caches per version without refetching the same
-  version, returns failures/corrupt/offline as failed with no material so
-  calibration is undetermined and table automatic values are used, and returns
-  retrieval time separately as elapsed_s. Material provenance maps
-  generated_test_charts to synthetic and extracted_real to original and can be
-  passed to the sweep so saved results keep the material source category.
-  No Release publishing, tagging, upload, network at import, real-image
-  extraction or Layer A changes are included.
+  texture, fine grain, grid, alignment bars). Decode cost (PIL open+load+RGB
+  convert, ms per megapixel) was measured against a local 88-image real set:
+  aggregate ratio mean 0.93x, median 1.09x, overall 0.93x, but per-format
+  ratios are 0.48x (JPEG, 2 real files), 1.44x (PNG) and 0.74x (WebP), so
+  format-wise decode-cost equivalence is not established or claimed.
+  Retrieval enforces https-only manifest URLs (no query/fragment), safe ASCII
+  file names, declared file count/file/total byte limits (64 files, 64 MiB per
+  file, 256 MiB total), streaming abort on limit overflow, default timeouts (30
+  s per request, 300 s overall deadline), actual image decode verification
+  (transcoded/truncated bodies rejected), per-version cache without refetching
+  the same version, and failed results with no material so calibration is
+  undetermined and table automatic values are used; retrieval time is returned
+  separately as elapsed_s. Generated-test-chart material is pinned to the
+  default 24-file specs (or caller-supplied expected_specs) and manifest names
+  colliding with chart names are rejected; generated output is re-verified
+  before return. Material provenance maps generated_test_charts to synthetic
+  and extracted_real to original and can be passed to the sweep so saved
+  results keep the material source category. The decode measurement tool now
+  rejects missing/empty/unreadable inputs and reports per-format ratios,
+  resolution distributions and the measured environment. No Release
+  publishing, tagging, upload, network at import, real-image extraction or
+  Layer A changes are included.
 - 較正材料テストチャート（層B）: `MATERIAL_MANIFEST_SCHEMA_VERSION`、
   `CHART_ALGORITHM_VERSION`、`CALIBRATION_MATERIAL_PROVENANCES`、
   `CalibrationChartSpec`、`CalibrationMaterial`、`CalibrationMaterialFetch`、
@@ -146,14 +157,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   生成し、版・SHA256・形式/解像度/圧縮構成を含むマニフェストを出します
   （カラーチェッカー、グレースケール段階、解像度ウェッジ、ジーメンススター、
   圧縮テクスチャ、微細グレイン、グリッド、位置合わせバー）。ローカル実画像
-  88 枚とのデコードコスト実測は 1 画素あたり平均 0.92x・中央値 1.04x・全体
-  0.91x で同等目安 0.8x〜1.25x 内。取得はマニフェスト・ファイルの
-  SHA256/サイズ/形式/寸法を検証し、版ごとにキャッシュして同じ版は再取得せず、
-  失敗・破損・オフラインは material=None の失敗で較正を判定不能として表引き
-  自動値へ戻し、取得時間を elapsed_s で別途返します。材料出所は
-  generated_test_charts → synthetic、extracted_real → original に対応し、
-  掃引へ渡すと保存結果の material_source に残ります。Release 公開・タグ・
-  アップロード・import 時ネットワーク・実画像抽出・層A変更は含みません。
+  88 枚とのデコードコスト（PIL open+load+RGB convert、ms/Mpx）実測は全体比が
+  平均 0.93x・中央値 1.09x・総時間/総画素 0.93x ですが、形式別比は JPEG 0.48x
+  （実画像2枚）・PNG 1.44x・WebP 0.74x で形式別の同等性は成立せず、同等とは
+  主張しません。取得は manifest_url を https のみ（query/fragment なし）、
+  ファイル名を安全な ASCII 名に限定し、宣言ファイル数・1ファイル・合計の上限
+  （64 件・64 MiB・256 MiB）と読み込み中の上限打ち切り、既定 timeout（30 秒／
+  全体 300 秒）、実際の画像デコード確認（切り詰め画像拒否）を追加。版ごとに
+  キャッシュして同じ版は再取得せず、失敗・破損・オフラインは material=None の
+  失敗で較正を判定不能として表引き自動値へ戻し、取得時間を elapsed_s で別途
+  返します。生成テストチャートは既定 24 ファイル仕様（または呼び出し側の
+  expected_specs）へ固定し、チャート名と衝突する manifest_name を拒否し、返却
+  前に再検証します。材料出所は generated_test_charts → synthetic、
+  extracted_real → original に対応し、掃引へ渡すと保存結果の material_source
+  に残ります。計測ツールは不存在・空・読取不能をエラー終了とし、形式別比・
+  解像度分布・実測環境を出力します。Release 公開・タグ・アップロード・import 時
+  ネットワーク・実画像抽出・層A変更は含みません。
 
 ### Fixed
 

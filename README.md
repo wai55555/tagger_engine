@@ -2153,29 +2153,51 @@ Linux; different Pillow/libwebp encoder versions can change encoded bytes, in
 which case the manifest generated in that release environment is the source of
 truth).
 
-### Decode cost equivalence (measured)
+### Decode cost measurement (not format-wise equivalent)
 
-Equivalence with real images was measured using
-`tools/measure_calibration_chart_decode.py` on the full 24-chart set and an
-existing local real-image set of 88 images (82 PNG, 4 WebP, 2 JPEG; 21.92 MiB).
-The operation per file is open + load + RGB convert (matching the engine's
-decode/preprocess RGB path), after warming up 3 files, taking the median of 5
-repeats per file in the same process. The real set was passed with repeated
---real-dir arguments to the tool; real images are not bundled or fetched by
-this repository.
+Decode cost was measured with `tools/measure_calibration_chart_decode.py` on the
+full 24-chart set and an existing local real-image set of 88 images
+(82 PNG, 4 WebP, 2 JPEG; 22,987,437 bytes / 21.92 MiB). The operation per file
+is PIL open + load + RGB convert (matching the engine's decode/preprocess RGB
+path), after warming up 3 files, taking the median of 5 repeats per file in one
+process. The real set was passed with repeated `--real-dir` arguments; real
+images are not bundled or fetched by this repository. Units below are
+**milliseconds per megapixel** (ms/Mpx).
+
+Measurement environment: Python 3.12.3, Pillow 13.0.0, NumPy 2.5.5,
+Linux-6.18.40.1-microsoft-standard-WSL2 x86_64 (glibc 2.39), 13th Gen Intel
+Core i5-13600KF (20 logical CPUs).
+
+Real-image resolution distribution: 1100x606 x70, 1100x688 x7, 520x420 x2, and
+one each of 1002x1029, 1289x1077, 1342x1080, 1915x1080, 1930x1074, 915x1001,
+924x1029, 977x1007, 977x1109. Chart resolution distribution: 640x480 x6,
+1024x768 x6, 1280x720 x6, 1600x1200 x6.
 
 | Metric | Test charts (24) | Real images (88) | Ratio (charts / real) |
 |---|---:|---:|---:|
-| Mean decode time per file | 10.19 ms | 8.30 ms | 1.23x |
-| Median decode time per file | 6.73 ms | 7.48 ms | 0.90x |
-| Mean decode ms per megapixel | 0.01042 | 0.01130 | 0.92x |
-| Median decode ms per megapixel | 0.01154 | 0.01108 | 1.04x |
-| Overall ms per megapixel (total time / total pixels) | 0.01036 | 0.01136 | 0.91x |
+| Mean decode time per file | 10.47 ms | 8.37 ms | 1.25x |
+| Median decode time per file | 7.31 ms | 7.63 ms | 0.96x |
+| Mean decode ms per megapixel | 10.70 | 11.45 | 0.93x |
+| Median decode ms per megapixel | 12.24 | 11.22 | 1.09x |
+| Overall ms per megapixel (total time / total pixels) | 10.64 | 11.45 | 0.93x |
 
-The per-megapixel mean and median are both within 0.8x-1.25x of the real-image
-set (0.92x and 1.04x; overall 0.91x), so the test charts are treated as
-decode-cost equivalent under this criterion. Decode time naturally depends on
-hardware and library versions; re-run the script in the target environment when
+Per-format comparison (median ms/Mpx; the real set has only 2 JPEG and 4 WebP):
+
+| Format | Charts (n) | Charts ms/Mpx | Real (n) | Real ms/Mpx | Ratio median ms/Mpx | Ratio mean time |
+|---|---:|---:|---:|---:|---:|---:|
+| JPEG | 8 | 3.65 | 2 | 7.67 | 0.48x | 0.26x |
+| PNG | 8 | 16.21 | 82 | 11.22 | 1.44x | 2.08x |
+| WebP | 8 | 12.24 | 4 | 16.59 | 0.74x | 0.55x |
+
+The aggregate per-megapixel ratio is close to 1x (mean 0.93x, median 1.09x,
+overall 0.93x), **but the per-format ratios are not equivalent** (0.48x-1.44x)
+and the format mix differs (charts 8/8/8 vs real 82 PNG / 4 WebP / 2 JPEG, with
+only 2 real JPEG files). Therefore the test charts are **not** claimed to be
+decode-cost equivalent to the real set at the format level; the aggregate match
+largely reflects the format mix. Rebalancing the chart format composition
+toward the real mix, or adopting a CC0 real-image material set, is a separate
+material-design decision and is not implemented here. Decode time depends on
+hardware and library versions; re-run the tool in the target environment when
 changing the decoder stack.
 
 ### Retrieval, verification and cache
@@ -2184,15 +2206,48 @@ changing the decoder stack.
 directory, and an optional fetcher callable for explicit injection/testing. It
 downloads the manifest and files only on an explicit call (the default urllib
 fetcher is imported lazily); each file is checked for byte size, SHA256, regular
-file/header format and dimensions. A failed download, offline condition, bad
-hash or corrupt cached material returns status failed with material None and
-elapsed_s (the retrieval time reported separately for UI display, not included
-in the calibration budget); the caller must treat calibration as undetermined,
-not save a result, and use the table automatic values. The cache is keyed by
-version and a valid cached version is never re-downloaded; a changed version
-fetches a new cache directory. Version and result files follow the same safety
-rules as the rest of the calibration API (safe version names, no path
-traversal, no symlinked result files for cache validation).
+file, format and dimensions and is actually decoded (`image.load()`) so a
+truncated body with a matching hash/header is rejected. A failed download,
+offline condition, bad hash or corrupt cached material returns status failed
+with material None and elapsed_s (the retrieval time reported separately for UI
+display, not included in the calibration budget); the caller must treat
+calibration as undetermined, not save a result, and use the table automatic
+values.
+
+Trust boundary and limits: `manifest_url` must be `https` with no query or
+fragment; chart file names are safe ASCII names from the manifest joined to
+the manifest's base URL; manifest files may declare at most 64 entries, 64 MiB
+per file and 256 MiB in total (`MAX_MATERIAL_FILES`,
+`MAX_MATERIAL_FILE_BYTES`, `MAX_MATERIAL_TOTAL_BYTES`). Declared overruns fail
+before any file download; the default fetcher also aborts while reading when a
+response exceeds the manifest/file size limit, using a per-request timeout of
+30 s (`DEFAULT_MATERIAL_FETCH_TIMEOUT_S` when `timeout_s` is omitted) and an
+overall fetch deadline of 300 s (`DEFAULT_MATERIAL_MAX_FETCH_S` when
+`max_fetch_s` is omitted). A custom `fetcher` is not passed a timeout and must
+manage its own deadlines; the limit and deadline checks still apply after it
+returns. The manifest itself is not signed; integrity relies on the HTTPS
+Release asset delivery plus SHA256 verification. The cache is keyed by version
+and a valid cached version is never re-downloaded; a changed version fetches a
+new cache directory. Cache corruption fails permanently for that version until
+the cache directory `cache_dir/<version>/` is removed and the fetch is retried.
+Concurrent fetches that race on the final cache rename re-validate and return
+the existing valid cache. Version and result files follow the same safety rules
+as the rest of the calibration API (safe version names, no path traversal,
+safe manifest names, manifest size checked before reading, no symlinked result
+files for cache validation).
+
+For `generated_test_charts`, the manifest composition is fixed: by default it
+must match the 24-file default chart specs (names, formats, dimensions,
+compression and variant), and callers that generate custom specs must pass
+`expected_specs` to `load_calibration_material` / `fetch_calibration_material`
+to pin their composition; a mismatch fails. `extracted_real` is not pinned by
+default but can be pinned by passing `expected_specs` explicitly. `chart_algorithm_version` is a required manifest
+schema field for both provenances and currently must equal 1; for
+`extracted_real` it identifies the metadata/verification contract rather than
+the image generator. The generator writes into the target directory without
+deleting existing files (`generate_calibration_charts` is an explicit offline
+authoring tool; the manifest is replaced atomically and generated output is
+re-verified before returning).
 
 ## License
 

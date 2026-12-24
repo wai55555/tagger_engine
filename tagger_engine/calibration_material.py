@@ -15,6 +15,15 @@
   （呼び出し側は表引き自動値で処理する）。キャッシュは版ごとに分け、同じ版では
   再取得しない。取得・検証の所要時間は ``elapsed_s`` で別途返し、較正本体の
   予算には含めない。
+- 取得の信頼境界と上限: manifest_url は https のみ（query/fragment なし）、
+  ファイル名はマニフェスト側の安全な ASCII 名。ファイル数・1ファイル・合計の
+  上限を宣言値と読み込み中の両方で検査し、既定 fetcher は既定 timeout
+  （30 秒）と全体期限（既定 300 秒）で打ち切る。カスタム fetcher には timeout を
+  渡さないため、期限管理は呼び出し側の責務。マニフェスト自体の署名検証は行わず、
+  完全性はリリース資産の HTTPS 配信と SHA256 照合に依存する。
+- ``generated_test_charts`` は構成を固定する（既定 4解像度×3形式×2圧縮=24 または
+  呼び出し側が ``expected_specs`` で明示）。``extracted_real`` は構成を固定しない。
+  ``chart_algorithm_version`` は両方の出所でスキーマ必須項目として同じ値を要求する。
 - 材料の出所区分は ``generated_test_charts`` → ``synthetic``、
   ``extracted_real`` → ``original`` に対応し、``CalibrationMaterial.material_source``
   を ``run_calibration_sweep(material_source=...)`` へ渡すことで保存結果へ残る。
@@ -51,7 +60,23 @@ CALIBRATION_MATERIAL_PROVENANCES = ("generated_test_charts", "extracted_real")
 #: マニフェストの読み取り上限（プロトコル保護）。
 MAX_MATERIAL_MANIFEST_BYTES = 1024 * 1024
 
+#: マニフェストが宣言できるファイル数・1ファイル・合計バイト数の上限。
+MAX_MATERIAL_FILES = 64
+MAX_MATERIAL_FILE_BYTES = 64 * 1024 * 1024
+MAX_MATERIAL_TOTAL_BYTES = 256 * 1024 * 1024
+
+#: 既定 fetcher のリクエストごとの timeout と取得全体の期限（秒）。
+DEFAULT_MATERIAL_FETCH_TIMEOUT_S = 30.0
+DEFAULT_MATERIAL_MAX_FETCH_S = 300.0
+
 _SAFE_VERSION = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
+_SAFE_FILE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_WINDOWS_RESERVED = frozenset({
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+})
+_CHUNK_BYTES = 1 << 16
 _ALLOWED_FORMATS = ("JPEG", "PNG", "WEBP")
 _FORMAT_EXTENSIONS = {"JPEG": (".jpg", ".jpeg"), "PNG": (".png",), "WEBP": (".webp",)}
 _ALLOWED_MANIFEST_KEYS = frozenset({
@@ -112,6 +137,25 @@ def _validate_version(version: Any) -> str:
     if version in (".", ".."):
         raise ValueError("version must not be . or ..")
     return version
+
+
+def _safe_file_name_problem(name: Any, label: str = "name") -> str | None:
+    """安全な単一ファイル名かを検証し、問題があれば説明を返す。
+
+    パス区切り・NUL・`.`/`..`・末尾のドット/空白・Windows 予約名を拒否する。
+    英数字と `.` `_` `-` のみ許すため、マニフェストのファイル名は URL の
+    パス片としてそのまま結合できる。
+    """
+    if not isinstance(name, str) or not name:
+        return f"{label} must be a non-empty string"
+    if not _SAFE_FILE_NAME.match(name) or name in (".", ".."):
+        return f"{label} must match [A-Za-z0-9][A-Za-z0-9._-]{{0,127}}"
+    if name.endswith((".", " ")):
+        return f"{label} must not end with a dot or space"
+    stem = name.split(".", 1)[0].upper()
+    if stem in _WINDOWS_RESERVED:
+        return f"{label} is a reserved device name"
+    return None
 
 
 def material_source_for_provenance(provenance: str) -> str:
@@ -202,6 +246,8 @@ def render_calibration_chart(width: int, height: int, *, variant: int = 0) -> An
         raise ValueError("height must be an integer in 16..8192")
     if not _is_int(variant) or variant < 0:
         raise ValueError("variant must be a non-negative integer")
+    # 上限 8192x8192 は float64 作業配列で数 GB を要する。既定構成は最大
+    # 1600x1200（約 46 MB の作業配列）で、8192 級は明示的な大容量環境専用。
     np = importlib.import_module("numpy")
     Image = importlib.import_module("PIL.Image")
 
@@ -353,6 +399,19 @@ def _manifest_file_name(spec: CalibrationChartSpec, index: int) -> str:
     return f"chart-{index:02d}-{spec.width}x{spec.height}-{spec.format.lower()}-{comp_tag}{ext}"
 
 
+def _generated_plan(
+    specs: Sequence[CalibrationChartSpec],
+) -> tuple[tuple[str, str, int, int, str, int], ...]:
+    return tuple(
+        (_manifest_file_name(spec, index), spec.format, spec.width,
+         spec.height, spec.compression, spec.variant)
+        for index, spec in enumerate(specs, start=1))
+
+
+def _expected_generated_plan() -> tuple[tuple[str, str, int, int, str, int], ...]:
+    return _generated_plan(default_chart_specs())
+
+
 def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -379,6 +438,23 @@ class CalibrationMaterial:
     provenance: str
     material_source: str
 
+    def __post_init__(self) -> None:
+        if self.provenance not in CALIBRATION_MATERIAL_PROVENANCES:
+            raise ValueError("unknown calibration material provenance")
+        expected_source = material_source_for_provenance(self.provenance)
+        if self.material_source != expected_source:
+            raise ValueError("material_source does not match provenance")
+        manifest = self.manifest
+        if isinstance(manifest, Mapping):
+            declared_provenance = manifest.get("material_provenance")
+            if (declared_provenance is not None
+                    and declared_provenance != self.provenance):
+                raise ValueError("manifest provenance does not match the material")
+            declared_source = manifest.get("material_source")
+            if (declared_source is not None
+                    and declared_source != self.material_source):
+                raise ValueError("manifest material_source does not match the material")
+
     @property
     def file_count(self) -> int:
         return len(self.paths)
@@ -402,8 +478,18 @@ class CalibrationMaterialFetch:
         return self.status == "cached"
 
 
-def material_manifest_problems(manifest: Any) -> list[str]:
-    """材料マニフェストの構造・意味検証（ファイル実体は見ない）。空なら有効。"""
+def material_manifest_problems(
+    manifest: Any,
+    *,
+    expected_specs: Sequence[CalibrationChartSpec] | None = None,
+) -> list[str]:
+    """材料マニフェストの構造・意味検証（ファイル実体は見ない）。空なら有効。
+
+    ``generated_test_charts`` はファイル名・形式・寸法・圧縮・variant が
+    ``expected_specs``（省略時は既定構成 4解像度×3形式×2圧縮=24ファイル）と
+    完全一致することを要求する。``extracted_real`` は構成を固定しないが、
+    明示的に ``expected_specs`` を渡した場合は同じ照合を行う。
+    """
     if not isinstance(manifest, Mapping):
         return ["manifest is not an object"]
     problems: list[str] = []
@@ -441,7 +527,11 @@ def material_manifest_problems(manifest: Any) -> list[str]:
     if not isinstance(files, Sequence) or isinstance(files, (str, bytes)) or not files:
         problems.append("files must be a non-empty list")
         return problems
+    if len(files) > MAX_MATERIAL_FILES:
+        problems.append(f"files must not contain more than {MAX_MATERIAL_FILES} entries")
+        return problems
     seen_names: set[str] = set()
+    seen_folded: set[str] = set()
     valid_files: list[dict[str, Any]] = []
     for index, entry in enumerate(files):
         label = f"files[{index}]"
@@ -453,13 +543,16 @@ def material_manifest_problems(manifest: Any) -> list[str]:
         if unknown_file:
             problems.append(f"{label} has unknown keys: " + ", ".join(unknown_file))
         name = entry.get("name")
-        if (not isinstance(name, str) or not name or "/" in name or "\\" in name
-                or "\x00" in name or name in (".", "..")):
-            problems.append(f"{label}.name must be a safe file name")
-        elif name in seen_names:
-            problems.append(f"{label}.name is duplicated")
-        else:
-            seen_names.add(name)
+        name_problem = _safe_file_name_problem(name, f"{label}.name")
+        if name_problem is not None:
+            problems.append(name_problem)
+        elif isinstance(name, str):
+            folded = name.casefold()
+            if name in seen_names or folded in seen_folded:
+                problems.append(f"{label}.name is duplicated")
+            else:
+                seen_names.add(name)
+                seen_folded.add(folded)
         fmt = entry.get("format")
         if fmt not in _ALLOWED_FORMATS:
             problems.append(f"{label}.format must be JPEG, PNG or WEBP")
@@ -479,6 +572,9 @@ def material_manifest_problems(manifest: Any) -> list[str]:
         size = _as_int(entry.get("bytes"))
         if size is None or size < 0:
             problems.append(f"{label}.bytes must be a non-negative integer")
+        elif size > MAX_MATERIAL_FILE_BYTES:
+            problems.append(
+                f"{label}.bytes exceeds {MAX_MATERIAL_FILE_BYTES} bytes")
         variant = _as_int(entry.get("variant"))
         if variant is None or variant < 0:
             problems.append(f"{label}.variant must be a non-negative integer")
@@ -492,6 +588,11 @@ def material_manifest_problems(manifest: Any) -> list[str]:
                 "compression": entry["compression"], "sha256": digest,
                 "bytes": size, "variant": variant,
             })
+    if len(valid_files) == len(files):
+        total = sum(int(entry["bytes"]) for entry in valid_files)
+        if total > MAX_MATERIAL_TOTAL_BYTES:
+            problems.append(
+                f"total file bytes exceed {MAX_MATERIAL_TOTAL_BYTES}")
     composition = manifest.get("composition")
     if not isinstance(composition, Mapping):
         problems.append("composition must be an object")
@@ -499,6 +600,50 @@ def material_manifest_problems(manifest: Any) -> list[str]:
         expected = _composition_for_files(valid_files)
         if dict(composition) != expected:
             problems.append("composition does not match files")
+    if len(valid_files) == len(files) and not problems:
+        problems.extend(_generated_composition_problems(manifest, expected_specs))
+    return problems
+
+
+def _generated_composition_problems(
+    manifest: Mapping[str, Any],
+    expected_specs: Sequence[CalibrationChartSpec] | None,
+) -> list[str]:
+    """generated_test_charts の構成を既定または呼び出し側の期待仕様へ固定する。
+
+    ``generated_test_charts`` はファイル名も含めて期待仕様と完全一致させる。
+    ``extracted_real`` は ``expected_specs`` 省略時は対象外（解像度・形式は柔軟）。
+    ``expected_specs`` を渡した場合は順序どおりの形式・寸法・圧縮・variant を
+    要求し、ファイル名は固定しない。
+    """
+    if manifest.get("material_provenance") != "generated_test_charts" and expected_specs is None:
+        return []
+    specs = default_chart_specs() if expected_specs is None else tuple(expected_specs)
+    if not specs or any(not isinstance(spec, CalibrationChartSpec) for spec in specs):
+        return ["expected_specs must contain CalibrationChartSpec items"]
+    plan = _generated_plan(specs)
+    files = manifest.get("files")
+    if not isinstance(files, Sequence) or isinstance(files, (str, bytes)):
+        return ["files must be a non-empty list"]
+    if len(files) != len(plan):
+        return [
+            f"generated material must contain {len(plan)} files, got {len(files)}"
+        ]
+    generated = manifest.get("material_provenance") == "generated_test_charts"
+    problems: list[str] = []
+    for index, (entry, expected) in enumerate(zip(files, plan)):
+        if not isinstance(entry, Mapping):
+            problems.append(f"files[{index}] is not an object")
+            continue
+        expected_name, fmt, width, height, compression, variant = expected
+        spec_fields = (
+            entry.get("format"), entry.get("width"), entry.get("height"),
+            entry.get("compression"), entry.get("variant"),
+        )
+        name_mismatch = generated and entry.get("name") != expected_name
+        if spec_fields != (fmt, width, height, compression, variant) or name_mismatch:
+            problems.append(
+                f"files[{index}] does not match the expected generated chart spec")
     return problems
 
 
@@ -507,9 +652,10 @@ def verify_material_files(
     base_dir: str | os.PathLike[str],
     *,
     verify_image_headers: bool = True,
+    expected_specs: Sequence[CalibrationChartSpec] | None = None,
 ) -> list[str]:
-    """マニフェストと実ファイル（サイズ・SHA256・形式・寸法）を照合する。"""
-    problems = material_manifest_problems(manifest)
+    """マニフェストと実ファイル（サイズ・SHA256・形式・寸法・デコード）を照合する。"""
+    problems = material_manifest_problems(manifest, expected_specs=expected_specs)
     if problems:
         return problems
     assert isinstance(manifest, Mapping)
@@ -552,8 +698,12 @@ def verify_material_files(
                 with Image.open(path) as image:
                     actual_format = image.format
                     actual_size = image.size
+                    if actual_format == entry["format"] and actual_size == (
+                            int(entry["width"]), int(entry["height"])):
+                        # ヘッダだけでは切り詰め画像が通るため実際にデコードする。
+                        image.load()
             except Exception as exc:  # noqa: BLE001 - 破損画像は問題として返す
-                result.append(f"{name}: image header is unreadable ({type(exc).__name__})")
+                result.append(f"{name}: image is unreadable ({type(exc).__name__})")
                 continue
             if actual_format != entry["format"]:
                 result.append(f"{name}: format mismatch")
@@ -574,10 +724,15 @@ def generate_calibration_charts(
     指定ディレクトリへ画像ファイルとマニフェストを書き出す明示的な生成入口。
     マニフェストは版・ファイル一覧（形式・解像度・圧縮・SHA256・バイト数）・
     構成表を含み、同じ入力から同じバイト列的出力を得る（タイムスタンプなし）。
+    出力先は既存ディレクトリへの追記で、旧ファイルの削除は行わない（利用者の
+    既存ファイルを消さないため）。symlink の出力先・チャート・マニフェストは
+    拒否し、マニフェストは一時ファイルから置換、返却前にマニフェストと全画像を
+    再検証する。8192x8192 級の仕様は作業配列で数 GB を要するため大容量環境専用。
     """
     version_value = _validate_version(version)
-    if not _clean_string(manifest_name) or "/" in manifest_name or "\\" in manifest_name:
-        raise ValueError("manifest_name must be a safe file name")
+    name_problem = _safe_file_name_problem(manifest_name, "manifest_name")
+    if name_problem is not None:
+        raise ValueError(name_problem)
     if specs is None:
         spec_list = list(default_chart_specs())
     else:
@@ -587,7 +742,18 @@ def generate_calibration_charts(
     for spec in spec_list:
         if not isinstance(spec, CalibrationChartSpec):
             raise TypeError("specs must contain CalibrationChartSpec items")
+    chart_names = [
+        _manifest_file_name(spec, index)
+        for index, spec in enumerate(spec_list, start=1)
+    ]
+    folded_names = [name.casefold() for name in chart_names]
+    if len(set(folded_names)) != len(folded_names):
+        raise ValueError("duplicate chart file name")
+    if manifest_name.casefold() in folded_names:
+        raise ValueError("manifest_name collides with a generated chart file name")
     root = Path(output_dir)
+    if root.is_symlink() or (root.exists() and not root.is_dir()):
+        raise ValueError("output_dir must be a directory or a non-symlink path")
     root.mkdir(parents=True, exist_ok=True)
 
     rendered: dict[tuple[int, int, int], Any] = {}
@@ -600,10 +766,10 @@ def generate_calibration_charts(
             image = render_calibration_chart(
                 spec.width, spec.height, variant=spec.variant)
             rendered[key] = image
-        name = _manifest_file_name(spec, index)
-        if name in {entry["name"] for entry in entries}:
-            raise ValueError("duplicate chart file name")
+        name = chart_names[index - 1]
         path = root / name
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise ValueError(f"chart path is not a regular file: {name}")
         _save_chart(image, path, spec)
         data = path.read_bytes()
         entries.append({
@@ -627,11 +793,30 @@ def generate_calibration_charts(
         "files": entries,
         "composition": _composition_for_files(entries),
     }
-    problems = material_manifest_problems(manifest)
+    problems = material_manifest_problems(manifest, expected_specs=spec_list)
     if problems:
         raise ValueError("invalid generated manifest: " + "; ".join(problems))
     manifest_path = root / manifest_name
-    manifest_path.write_bytes(_manifest_bytes(manifest))
+    if manifest_path.is_symlink() or (
+            manifest_path.exists() and not manifest_path.is_file()):
+        raise ValueError("manifest path is not a regular file")
+    # マニフェストは一時ファイル経由で置き換え、途中失敗で半端な内容を残さない。
+    manifest_data = _manifest_bytes(manifest)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{manifest_name}.", dir=str(root))
+    tmp_manifest = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(manifest_data)
+        os.replace(tmp_manifest, manifest_path)
+    finally:
+        if tmp_manifest.exists():
+            tmp_manifest.unlink(missing_ok=True)
+    # 返却前にマニフェストと実ファイルを照合し、不整合なら壊れた材料を返さない。
+    verify_problems = verify_material_files(manifest, root, expected_specs=spec_list)
+    if verify_problems:
+        raise ValueError(
+            "generated material failed verification: " + "; ".join(verify_problems))
     return CalibrationMaterial(
         version=version_value,
         manifest=manifest,
@@ -680,13 +865,30 @@ def load_calibration_material(
     *,
     manifest_name: str = "manifest.json",
     expected_version: str | None = None,
+    expected_specs: Sequence[CalibrationChartSpec] | None = None,
     verify: bool = True,
 ) -> tuple[CalibrationMaterial | None, list[str]]:
-    """ローカルディレクトリの検証済みマニフェストから材料を読み込む。"""
+    """ローカルディレクトリの検証済みマニフェストから材料を読み込む。
+
+    ``generated_test_charts`` は ``expected_specs`` 省略時に既定構成と完全一致を
+    要求する（カスタム構成を読む場合は期待仕様を明示する）。``extracted_real`` は
+    構成を固定しない。マニフェストは安全なファイル名・サイズ上限を確認して読む。
+    """
     root = Path(base_dir)
+    name_problem = _safe_file_name_problem(manifest_name, "manifest_name")
+    if name_problem is not None:
+        return None, [name_problem]
     manifest_path = root / manifest_name
-    if not manifest_path.is_file() or manifest_path.is_symlink():
+    if manifest_path.is_symlink() or not manifest_path.is_file():
         return None, ["manifest file is missing or not a regular file"]
+    try:
+        st = os.lstat(manifest_path)
+    except OSError as exc:
+        return None, [f"manifest could not be read: {type(exc).__name__}"]
+    if not stat.S_ISREG(st.st_mode):
+        return None, ["manifest file is missing or not a regular file"]
+    if st.st_size > MAX_MATERIAL_MANIFEST_BYTES:
+        return None, ["manifest is too large"]
     try:
         raw = manifest_path.read_bytes()
     except OSError as exc:
@@ -694,7 +896,11 @@ def load_calibration_material(
     manifest, parse_problems = _parse_manifest_bytes(raw)
     if parse_problems:
         return None, parse_problems
-    problems = material_manifest_problems(manifest)
+    specs = expected_specs
+    if (specs is None and isinstance(manifest, Mapping)
+            and manifest.get("material_provenance") == "generated_test_charts"):
+        specs = default_chart_specs()
+    problems = material_manifest_problems(manifest, expected_specs=specs)
     if (expected_version is not None and isinstance(manifest, Mapping)
             and manifest.get("version") != expected_version):
         problems.append("manifest version does not match the expected version")
@@ -702,7 +908,8 @@ def load_calibration_material(
         return None, problems
     assert isinstance(manifest, Mapping)
     if verify:
-        problems = verify_material_files(manifest, root)
+        problems = verify_material_files(
+            manifest, root, expected_specs=specs)
         if problems:
             return None, problems
     provenance = str(manifest["material_provenance"])
@@ -718,24 +925,56 @@ def load_calibration_material(
     return material, []
 
 
-def _default_fetcher(url: str, timeout_s: float | None) -> bytes:
+def _default_fetcher(
+    url: str,
+    timeout_s: float,
+    max_bytes: int,
+) -> bytes:
+    """既定 fetcher。読み込み中に max_bytes を超えたら打ち切る。"""
     import urllib.request
 
+    chunks: list[bytes] = []
+    total = 0
     with urllib.request.urlopen(url, timeout=timeout_s) as response:
-        return bytes(response.read())
+        while True:
+            chunk = response.read(_CHUNK_BYTES)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError("response exceeds the allowed byte limit")
+            chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def _fetch_url_bytes(
     fetcher: Callable[[str], Any] | None,
     url: str,
     timeout_s: float | None,
+    max_bytes: int,
+    deadline: float | None,
 ) -> bytes:
+    remaining: float | None = None
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ValueError("material fetch deadline exceeded")
     if fetcher is None:
-        data = _default_fetcher(url, timeout_s)
+        effective_timeout = (
+            DEFAULT_MATERIAL_FETCH_TIMEOUT_S if timeout_s is None else timeout_s)
+        if remaining is not None:
+            effective_timeout = min(effective_timeout, max(0.001, remaining))
+        data = _default_fetcher(url, effective_timeout, max_bytes)
     else:
+        # カスタム fetcher には timeout を渡さない。呼び出し側が自身で期限を
+        # 管理する必要がある（モジュール docstring と README に明記）。
         data = fetcher(url)
+    if deadline is not None and time.monotonic() > deadline:
+        raise ValueError("material fetch deadline exceeded")
     if not isinstance(data, (bytes, bytearray)):
         raise ValueError("fetcher did not return bytes")  # noqa: TRY004
+    if len(data) > max_bytes:
+        raise ValueError("response exceeds the allowed byte limit")
     return bytes(data)
 
 
@@ -747,40 +986,78 @@ def fetch_calibration_material(
     provenance: str = "generated_test_charts",
     fetcher: Callable[[str], Any] | None = None,
     timeout_s: float | None = None,
+    max_fetch_s: float | None = None,
+    expected_specs: Sequence[CalibrationChartSpec] | None = None,
 ) -> CalibrationMaterialFetch:
     """Release 資産 URL から材料を取得・検証し、版ごとにキャッシュする。
 
-    - マニフェストと各画像の SHA256／サイズ／形式／寸法を検証し、失敗した材料は
-      返さない（``status=failed``・``material=None``）。呼び出し側は較正を判定不能
-      として保存せず表引き自動値で処理する。
-    - キャッシュは ``cache_dir/<version>/``。同じ版のキャッシュが有効なら取得を
-      行わず ``status=cached`` を返す（版が変わったときだけ再取得）。キャッシュが
-      破損している場合は同じ版で再取得せず失敗を返す。
-    - 取得・検証の所要時間を ``elapsed_s`` で返す（較正本体の約2分予算には含めない）。
+    - マニフェストと各画像の SHA256／サイズ／形式／寸法／デコードを検証し、
+      失敗した材料は返さない（``status=failed``・``material=None``）。呼び出し側は
+      較正を判定不能として保存せず表引き自動値で処理する。
+    - ``manifest_url`` は https のみ受け付け、query・fragment を含めない。ファイル名
+      はマニフェスト側の安全な ASCII 名だけを結合する。
+    - ファイル数（``MAX_MATERIAL_FILES``）・1ファイル（``MAX_MATERIAL_FILE_BYTES``）・
+      合計（``MAX_MATERIAL_TOTAL_BYTES``）に上限を置き、宣言超過は取得前に失敗、
+      既定 fetcher は読み込み中に上限超過・期限超過を打ち切る。``timeout_s``
+      省略時は ``DEFAULT_MATERIAL_FETCH_TIMEOUT_S``、全体期限は ``max_fetch_s``
+      省略時 ``DEFAULT_MATERIAL_MAX_FETCH_S`` を使う。
     - ``fetcher`` は URL を受け取り bytes を返す callable（テスト・差し替え用）。
       省略時のみ urllib で取得する（import 時・通常の import ではネットワークなし）。
+      カスタム fetcher には timeout を渡さないため、期限管理は呼び出し側の責務
+      （呼び出し後に上限超過・期限超過を検査する）。
+    - キャッシュは ``cache_dir/<version>/``。同じ版のキャッシュが有効なら取得を
+      行わず ``status=cached`` を返す（版が変わったときだけ再取得）。キャッシュが
+      破損している場合は同じ版で再取得せず失敗を返す（復旧は当該ディレクトリを
+      削除してから再実行）。
+    - ``generated_test_charts`` は ``expected_specs`` 省略時に既定構成と完全一致を
+      要求する。``extracted_real`` は構成を固定しない（必要なら ``expected_specs``
+      を明示する）。
+    - 取得・検証の所要時間を ``elapsed_s`` で返す（較正本体の約2分予算には含めない）。
     """
     started = time.perf_counter()
+    started_monotonic = time.monotonic()
     try:
-        if not _clean_string(manifest_url) or "://" not in manifest_url:
-            raise ValueError("manifest_url must be a non-empty URL")
+        if not _clean_string(manifest_url) or not manifest_url.startswith("https://"):
+            raise ValueError("manifest_url must be an https URL")
+        if "?" in manifest_url or "#" in manifest_url:
+            raise ValueError("manifest_url must not contain a query or fragment")
+        import urllib.parse
+
+        parsed = urllib.parse.urlsplit(manifest_url)
+        if parsed.scheme != "https" or not parsed.netloc or not parsed.path:
+            raise ValueError("manifest_url must be a valid https URL")
         version_value = _validate_version(version)
         if provenance not in CALIBRATION_MATERIAL_PROVENANCES:
             raise ValueError("unknown calibration material provenance")
         expected_source = material_source_for_provenance(provenance)
         if fetcher is not None and not callable(fetcher):
             raise ValueError("fetcher must be callable or None")
-        if timeout_s is not None and (
-            not isinstance(timeout_s, (int, float)) or isinstance(timeout_s, bool)
-            or not math.isfinite(float(timeout_s)) or float(timeout_s) <= 0
-        ):
-            raise ValueError("timeout_s must be a finite positive number or None")
+        for name, value in (("timeout_s", timeout_s), ("max_fetch_s", max_fetch_s)):
+            if value is not None and (
+                not isinstance(value, (int, float)) or isinstance(value, bool)
+                or not math.isfinite(float(value)) or float(value) <= 0
+            ):
+                raise ValueError(f"{name} must be a finite positive number or None")
+        if expected_specs is not None:
+            if not isinstance(expected_specs, Sequence) or isinstance(
+                    expected_specs, (str, bytes)):
+                raise ValueError("expected_specs must be a sequence of CalibrationChartSpec")
+            if not expected_specs or any(
+                    not isinstance(spec, CalibrationChartSpec) for spec in expected_specs):
+                raise ValueError("expected_specs must contain CalibrationChartSpec items")
+        specs: Sequence[CalibrationChartSpec] | None = expected_specs
+        if specs is None and provenance == "generated_test_charts":
+            specs = default_chart_specs()
+        effective_max_fetch = (
+            DEFAULT_MATERIAL_MAX_FETCH_S if max_fetch_s is None else float(max_fetch_s))
+        deadline = started_monotonic + effective_max_fetch
         cache_root = Path(cache_dir)
         target_dir = cache_root / version_value
         # キャッシュがあれば版が同じ限り再取得しない。
         if target_dir.exists():
             material, problems = load_calibration_material(
-                target_dir, expected_version=version_value, verify=True)
+                target_dir, expected_version=version_value,
+                expected_specs=specs, verify=True)
             if material is None:
                 return CalibrationMaterialFetch(
                     status="failed", material=None,
@@ -796,19 +1073,22 @@ def fetch_calibration_material(
                 elapsed_s=time.perf_counter() - started)
         # 取得（マニフェスト→各ファイル）。失敗時は一時ディレクトリを破棄。
         try:
-            manifest_bytes = _fetch_url_bytes(fetcher, manifest_url, timeout_s)
+            manifest_bytes = _fetch_url_bytes(
+                fetcher, manifest_url, timeout_s, MAX_MATERIAL_MANIFEST_BYTES,
+                deadline)
         except Exception as exc:  # noqa: BLE001 - 取得失敗は判定不能として返す
+            detail = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
             return CalibrationMaterialFetch(
                 status="failed", material=None,
                 elapsed_s=time.perf_counter() - started,
-                problems=(f"manifest fetch failed: {type(exc).__name__}",))
+                problems=(f"manifest fetch failed: {detail}",))
         manifest, parse_problems = _parse_manifest_bytes(manifest_bytes)
         if parse_problems:
             return CalibrationMaterialFetch(
                 status="failed", material=None,
                 elapsed_s=time.perf_counter() - started,
                 problems=tuple(parse_problems))
-        problems = material_manifest_problems(manifest)
+        problems = material_manifest_problems(manifest, expected_specs=specs)
         if not problems:
             assert isinstance(manifest, Mapping)
             if manifest.get("version") != version_value:
@@ -831,12 +1111,16 @@ def fetch_calibration_material(
             for entry in entries:
                 file_url = f"{base_url}/{entry['name']}"
                 try:
-                    file_bytes = _fetch_url_bytes(fetcher, file_url, timeout_s)
+                    file_bytes = _fetch_url_bytes(
+                        fetcher, file_url, timeout_s, int(entry["bytes"]), deadline)
                 except Exception as exc:  # noqa: BLE001
+                    detail = (
+                        str(exc) if isinstance(exc, ValueError)
+                        else type(exc).__name__)
                     return CalibrationMaterialFetch(
                         status="failed", material=None,
                         elapsed_s=time.perf_counter() - started,
-                        problems=(f"file fetch failed: {entry['name']} ({type(exc).__name__})",))
+                        problems=(f"file fetch failed: {entry['name']} ({detail})",))
                 if len(file_bytes) != int(entry["bytes"]):
                     return CalibrationMaterialFetch(
                         status="failed", material=None,
@@ -848,7 +1132,8 @@ def fetch_calibration_material(
                         elapsed_s=time.perf_counter() - started,
                         problems=(f"file sha256 mismatch: {entry['name']}",))
                 (tmp_dir / entry["name"]).write_bytes(file_bytes)
-            file_problems = verify_material_files(manifest, tmp_dir)
+            file_problems = verify_material_files(
+                manifest, tmp_dir, expected_specs=specs)
             if file_problems:
                 return CalibrationMaterialFetch(
                     status="failed", material=None,
@@ -859,7 +1144,8 @@ def fetch_calibration_material(
                 # 競合して既に作られていたら既存キャッシュを検証して使う。
                 shutil.rmtree(tmp_dir, ignore_errors=True)
                 material, load_problems = load_calibration_material(
-                    target_dir, expected_version=version_value, verify=True)
+                    target_dir, expected_version=version_value,
+                    expected_specs=specs, verify=True)
                 if material is None:
                     return CalibrationMaterialFetch(
                         status="failed", material=None,
@@ -874,9 +1160,33 @@ def fetch_calibration_material(
                 return CalibrationMaterialFetch(
                     status="cached", material=material,
                     elapsed_s=time.perf_counter() - started)
-            os.replace(tmp_dir, target_dir)
+            try:
+                os.replace(tmp_dir, target_dir)
+            except OSError:
+                # 同時取得で既存キャッシュが先に現れた場合は検証して使う。
+                if not target_dir.exists():
+                    raise
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+                material, load_problems = load_calibration_material(
+                    target_dir, expected_version=version_value,
+                    expected_specs=specs, verify=True)
+                if material is None:
+                    return CalibrationMaterialFetch(
+                        status="failed", material=None,
+                        elapsed_s=time.perf_counter() - started,
+                        problems=tuple(load_problems or ["cache appeared but is invalid"]))
+                if (material.provenance != provenance
+                        or material.material_source != expected_source):
+                    return CalibrationMaterialFetch(
+                        status="failed", material=None,
+                        elapsed_s=time.perf_counter() - started,
+                        problems=("cached material provenance does not match the request",))
+                return CalibrationMaterialFetch(
+                    status="cached", material=material,
+                    elapsed_s=time.perf_counter() - started)
             material, load_problems = load_calibration_material(
-                target_dir, expected_version=version_value, verify=True)
+                target_dir, expected_version=version_value,
+                expected_specs=specs, verify=True)
             if material is None:
                 return CalibrationMaterialFetch(
                     status="failed", material=None,
