@@ -110,6 +110,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   天井・タイムアウト・余裕幅・回収上限・ポーリング間隔・予算は固定既定値のない
   必須の検証済み引数です。材料の取得・実画像抽出・実測値・UI は追加していません。
 
+- Calibration material test charts (Layer B): added
+  `MATERIAL_MANIFEST_SCHEMA_VERSION`, `CHART_ALGORITHM_VERSION`,
+  `CALIBRATION_MATERIAL_PROVENANCES`, `CalibrationChartSpec`,
+  `CalibrationMaterial`, `CalibrationMaterialFetch`,
+  `material_source_for_provenance`, `default_chart_specs`,
+  `render_calibration_chart`, `material_manifest_problems`,
+  `verify_material_files`, `generate_calibration_charts`,
+  `load_calibration_material` and `fetch_calibration_material`.
+  The generator deterministically creates 24 intentional calibration test charts
+  (4 resolutions above 448px model input x 3 formats x 2 compression tiers,
+  16,977,003 bytes / 16.19 MiB total) with a versioned manifest containing
+  SHA256, format/resolution/compression composition, and visual targets
+  (color checker, grayscale wedge, resolution wedges, Siemens star, compression
+  texture, fine grain, grid, alignment bars). Decode cost was measured against
+  a local 88-image real set and equals per megapixel (mean 0.92x, median 1.04x,
+  overall 0.91x, within 0.8x-1.25x). Retrieval verifies manifest and file
+  SHA256/size/format/dimensions, caches per version without refetching the same
+  version, returns failures/corrupt/offline as failed with no material so
+  calibration is undetermined and table automatic values are used, and returns
+  retrieval time separately as elapsed_s. Material provenance maps
+  generated_test_charts to synthetic and extracted_real to original and can be
+  passed to the sweep so saved results keep the material source category.
+  No Release publishing, tagging, upload, network at import, real-image
+  extraction or Layer A changes are included.
+- 較正材料テストチャート（層B）: `MATERIAL_MANIFEST_SCHEMA_VERSION`、
+  `CHART_ALGORITHM_VERSION`、`CALIBRATION_MATERIAL_PROVENANCES`、
+  `CalibrationChartSpec`、`CalibrationMaterial`、`CalibrationMaterialFetch`、
+  `material_source_for_provenance`、`default_chart_specs`、
+  `render_calibration_chart`、`material_manifest_problems`、
+  `verify_material_files`、`generate_calibration_charts`、
+  `load_calibration_material`、`fetch_calibration_material` を追加。生成器は
+  意図を持った較正専用テストチャート 24 ファイル（448px 級入力より大きい
+  4 解像度 × 3 形式 × 2 圧縮、合計 16,977,003 バイト / 16.19 MiB）を決定論的に
+  生成し、版・SHA256・形式/解像度/圧縮構成を含むマニフェストを出します
+  （カラーチェッカー、グレースケール段階、解像度ウェッジ、ジーメンススター、
+  圧縮テクスチャ、微細グレイン、グリッド、位置合わせバー）。ローカル実画像
+  88 枚とのデコードコスト実測は 1 画素あたり平均 0.92x・中央値 1.04x・全体
+  0.91x で同等目安 0.8x〜1.25x 内。取得はマニフェスト・ファイルの
+  SHA256/サイズ/形式/寸法を検証し、版ごとにキャッシュして同じ版は再取得せず、
+  失敗・破損・オフラインは material=None の失敗で較正を判定不能として表引き
+  自動値へ戻し、取得時間を elapsed_s で別途返します。材料出所は
+  generated_test_charts → synthetic、extracted_real → original に対応し、
+  掃引へ渡すと保存結果の material_source に残ります。Release 公開・タグ・
+  アップロード・import 時ネットワーク・実画像抽出・層A変更は含みません。
+
 ### Fixed
 
 - Calibration core hardening: `safe_fallback` saved/applied values must match the

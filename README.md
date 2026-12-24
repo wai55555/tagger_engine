@@ -1259,13 +1259,40 @@ CHANGELOG entry.
   undetermined selection (not adopted) and no payload. Timeouts,
   grace/recovery bounds, poll interval, budget, step and ceiling values are
   validated arguments without fixed numeric defaults.
+- Calibration material (test charts) (`tagger_engine.calibration_material`,
+  re-exported at the package root): `MATERIAL_MANIFEST_SCHEMA_VERSION`,
+  `CHART_ALGORITHM_VERSION`, `CALIBRATION_MATERIAL_PROVENANCES`,
+  `CalibrationChartSpec`, `CalibrationMaterial`, `CalibrationMaterialFetch`,
+  `material_source_for_provenance`, `default_chart_specs`,
+  `render_calibration_chart`, `material_manifest_problems`,
+  `verify_material_files`, `generate_calibration_charts`,
+  `load_calibration_material`, `fetch_calibration_material`.
+  `generate_calibration_charts` deterministically writes the test-chart set and
+  a manifest with version, file list, SHA256, sizes, formats, resolutions and
+  compression settings (no timestamps). `material_manifest_problems` and
+  `verify_material_files` validate the manifest, SHA256, regular files, format
+  and dimensions. `fetch_calibration_material` downloads from a Release asset
+  manifest URL only when explicitly called, verifies every downloaded file,
+  caches under the version directory and never refetches the same version;
+  corruption, hash/size mismatch, offline or fetch failure returns status
+  failed with no material so calibration is not saved and the caller uses the
+  table automatic values. Retrieval/verification time is returned separately in
+  elapsed_s (not part of the calibration budget). Material provenance maps
+  generated_test_charts to synthetic and extracted_real to original, and
+  `CalibrationMaterial.material_source` can be passed directly to
+  `run_calibration_sweep` so saved results retain the material source category;
+  real-image extraction itself is not implemented. See
+  [Calibration material (test charts)](#calibration-material-test-charts) for
+  the composition table, deterministic design and measured decode-cost
+  equivalence.
 ### Not guaranteed
 
 - Any name not listed above. In particular `tagger_engine.text_io` as a whole,
   every underscore-prefixed name, and any submodule import other than the layer
   B names listed for `tagger_engine.providers`,
-  `tagger_engine.calibration` and `tagger_engine.calibration_sweep` (other
-  submodules are internal and may be renamed at any time).
+  `tagger_engine.calibration`, `tagger_engine.calibration_sweep` and
+  `tagger_engine.calibration_material` (other submodules are internal and may be
+  renamed at any time).
 - These names are not part of either layer and are **no longer in `__all__`**:
   `DEFAULT_CHARACTER_THRESHOLD`, `DEFAULT_TAG_OUTPUT_CAP`,
   `flatten_alpha_to_rgb`, `make_cpu_session_options`,
@@ -1274,7 +1301,7 @@ CHANGELOG entry.
   re-exporting them at the package root); import them from the submodule that
   defines them (`tagger_engine.core`, `tagger_engine.registry`) if needed.
   They stay unguaranteed there — the submodule itself may change. `__all__`
-  now holds 84 names: the layer A and layer B surface only.
+  now holds 98 names: the layer A and layer B surface only.
 
 ### Behaviour contract
 
@@ -2078,6 +2105,94 @@ taggers without the pipeline interface) and single-image inference
 goes through the batched submission path; they keep their previous memory
 behaviour. The gated path is the batched pipeline (`run_tagging` /
 `collect_tag_results`) with a two-stage tagger.
+
+## Calibration material (test charts)
+
+The calibration material is a curated test-chart set, not a collection of
+meaningless noise images. It is generated deterministically by the repository
+script `tools/generate_calibration_charts.py` using
+`tagger_engine.calibration_material.generate_calibration_charts`. Release
+publication, tagging and asset upload are separate operations and are not done
+by this module.
+
+### Composition table
+
+The default set has **24 files, 16,977,003 bytes (16.19 MiB)** total. The size
+is small enough for a Release download and for one cached copy per version, and
+24 images keep each sweep condition's material pass short relative to the
+roughly two-minute calibration budget (the material is fetched once per version
+and is not re-downloaded for every condition or run).
+
+| Resolution | Band | Formats | Compression settings | Files |
+|---:|---|---|---|---:|
+| 640x480 | 4:3 small, above 448px model input | JPEG, PNG, WebP | JPEG quality 70/92; PNG compress_level 1/9; WebP quality 70/92 | 6 |
+| 1024x768 | 4:3 medium, above 448px model input | JPEG, PNG, WebP | same | 6 |
+| 1280x720 | 16:9 HD, above 448px model input | JPEG, PNG, WebP | same | 6 |
+| 1600x1200 | 4:3 large, above 448px model input | JPEG, PNG, WebP | same | 6 |
+
+Each resolution contributes 3 formats x 2 compression tiers. JPEG/WebP use
+lossy quality 70 and 92; PNG is lossless with compress_level 1 and 9. The same
+rendered chart pixels are encoded per format/compression so format and
+resolution effects are directly comparable. The manifest records the exact
+per-file SHA256, byte size, format, width, height, compression label and variant,
+plus the aggregated composition summary.
+
+### Test chart design and determinism
+
+Each chart contains intentional calibration targets: a 6x4 color checker with
+a fixed palette, a 16-step grayscale wedge, a color gradient strip, resolution
+wedges at periods 2 through 24 pixels, a Siemens star (spokes and orientation
+vary by deterministic variant), a compression-stress texture patch, fine
+calibration grain, a calibration grid and corner alignment bars. The drawing
+uses only Pillow primitives and NumPy with fixed seeds and no timestamps,
+fonts, EXIF or environment-dependent metadata. `CHART_ALGORITHM_VERSION` is 1;
+the manifest version is caller supplied. Running the generator twice with the
+same version and specs produces identical image bytes and an identical manifest
+(in the measured environment Python 3.12, Pillow 13.0.0, NumPy 2.5.5, x86_64
+Linux; different Pillow/libwebp encoder versions can change encoded bytes, in
+which case the manifest generated in that release environment is the source of
+truth).
+
+### Decode cost equivalence (measured)
+
+Equivalence with real images was measured using
+`tools/measure_calibration_chart_decode.py` on the full 24-chart set and an
+existing local real-image set of 88 images (82 PNG, 4 WebP, 2 JPEG; 21.92 MiB).
+The operation per file is open + load + RGB convert (matching the engine's
+decode/preprocess RGB path), after warming up 3 files, taking the median of 5
+repeats per file in the same process. The real set was passed with repeated
+--real-dir arguments to the tool; real images are not bundled or fetched by
+this repository.
+
+| Metric | Test charts (24) | Real images (88) | Ratio (charts / real) |
+|---|---:|---:|---:|
+| Mean decode time per file | 10.19 ms | 8.30 ms | 1.23x |
+| Median decode time per file | 6.73 ms | 7.48 ms | 0.90x |
+| Mean decode ms per megapixel | 0.01042 | 0.01130 | 0.92x |
+| Median decode ms per megapixel | 0.01154 | 0.01108 | 1.04x |
+| Overall ms per megapixel (total time / total pixels) | 0.01036 | 0.01136 | 0.91x |
+
+The per-megapixel mean and median are both within 0.8x-1.25x of the real-image
+set (0.92x and 1.04x; overall 0.91x), so the test charts are treated as
+decode-cost equivalent under this criterion. Decode time naturally depends on
+hardware and library versions; re-run the script in the target environment when
+changing the decoder stack.
+
+### Retrieval, verification and cache
+
+`fetch_calibration_material` takes a Release manifest URL, a version and a cache
+directory, and an optional fetcher callable for explicit injection/testing. It
+downloads the manifest and files only on an explicit call (the default urllib
+fetcher is imported lazily); each file is checked for byte size, SHA256, regular
+file/header format and dimensions. A failed download, offline condition, bad
+hash or corrupt cached material returns status failed with material None and
+elapsed_s (the retrieval time reported separately for UI display, not included
+in the calibration budget); the caller must treat calibration as undetermined,
+not save a result, and use the table automatic values. The cache is keyed by
+version and a valid cached version is never re-downloaded; a changed version
+fetches a new cache directory. Version and result files follow the same safety
+rules as the rest of the calibration API (safe version names, no path
+traversal, no symlinked result files for cache validation).
 
 ## License
 

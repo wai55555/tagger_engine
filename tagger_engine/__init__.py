@@ -74,12 +74,20 @@ Qt 非依存。公開面は README の「Public API contract」節で宣言し�
   ``SupervisionResult`` / ``supervision_payload_problems`` /
   ``write_supervision_result`` / ``run_supervised_condition`` /
   ``run_calibration_sweep``
+- 較正材料テストチャート（``tagger_engine.calibration_material`` から再輸出）:
+  ``MATERIAL_MANIFEST_SCHEMA_VERSION`` / ``CHART_ALGORITHM_VERSION`` /
+  ``CALIBRATION_MATERIAL_PROVENANCES`` / ``CalibrationChartSpec`` /
+  ``CalibrationMaterial`` / ``CalibrationMaterialFetch`` /
+  ``material_source_for_provenance`` / ``default_chart_specs`` /
+  ``render_calibration_chart`` / ``material_manifest_problems`` /
+  ``verify_material_files`` / ``generate_calibration_charts`` /
+  ``load_calibration_material`` / ``fetch_calibration_material``
 
 保証外:
 - 上記以外の名前、``tagger_engine.text_io`` 全体、層B に挙げた
   ``tagger_engine.providers``・``tagger_engine.calibration``・
-  ``tagger_engine.calibration_sweep`` 以外の
-  サブモジュール直接参照、アンダースコア名。
+  ``tagger_engine.calibration_sweep``・``tagger_engine.calibration_material``
+  以外のサブモジュール直接参照、アンダースコア名。
 - 0.2.0 で次の名前を ``__all__`` から外し、パッケージ直下への再輸出も
   やめた（定義元のサブモジュールからは直接 import できるが保証外）:
   ``DEFAULT_CHARACTER_THRESHOLD`` / ``DEFAULT_TAG_OUTPUT_CAP`` /
@@ -117,6 +125,22 @@ from .calibration import (
     select_calibration,
     serialize_calibration,
     transition_calibration_storage,
+)
+from .calibration_material import (
+    CALIBRATION_MATERIAL_PROVENANCES,
+    CHART_ALGORITHM_VERSION,
+    MATERIAL_MANIFEST_SCHEMA_VERSION,
+    CalibrationChartSpec,
+    CalibrationMaterial,
+    CalibrationMaterialFetch,
+    default_chart_specs,
+    fetch_calibration_material,
+    generate_calibration_charts,
+    load_calibration_material,
+    material_manifest_problems,
+    material_source_for_provenance,
+    render_calibration_chart,
+    verify_material_files,
 )
 from .calibration_sweep import (
     SUPERVISION_SCHEMA_VERSION,
@@ -213,15 +237,21 @@ def ort_version() -> str:
 
 __all__ = [
     "CALIBRATION_COMPOSITIONS",
+    "CALIBRATION_MATERIAL_PROVENANCES",
     "CALIBRATION_MATERIAL_SOURCES",
     "CALIBRATION_SCHEMA_VERSION",
+    "CHART_ALGORITHM_VERSION",
     "GPU_PROVIDER_NAMES",
+    "MATERIAL_MANIFEST_SCHEMA_VERSION",
     "PREPROCESS_VERSION",
     "SUPERVISION_SCHEMA_VERSION",
     "BuildResult",
     "CalibrationApplication",
     "CalibrationAutoResolution",
+    "CalibrationChartSpec",
     "CalibrationContext",
+    "CalibrationMaterial",
+    "CalibrationMaterialFetch",
     "CalibrationSample",
     "CalibrationSelection",
     "CalibrationTransition",
@@ -259,18 +289,24 @@ __all__ = [
     "calibration_save_problems",
     "classify_provider",
     "collect_tag_results",
+    "default_chart_specs",
     "deserialize_calibration",
     "discover_labels_csv",
     "discover_models",
     "duplicate_output_indices",
     "engine_version",
+    "fetch_calibration_material",
     "filter_tags_by_solo_rule",
+    "generate_calibration_charts",
     "get_model_entry",
     "iter_tag_results",
     "last_runtime_fallback_reason",
+    "load_calibration_material",
     "load_selected_tags",
     "make_calibration_payload",
     "make_session",
+    "material_manifest_problems",
+    "material_source_for_provenance",
     "model_default_limit",
     "model_default_threshold",
     "ort_version",
@@ -279,6 +315,7 @@ __all__ = [
     "prepare_runtime",
     "preprocess_version",
     "primary_onnx_file_name",
+    "render_calibration_chart",
     "resolve_auto_calibration",
     "resolve_batch_workers",
     "resolve_batch_workers_with_calibration",
@@ -295,6 +332,7 @@ __all__ = [
     "tagger_identity",
     "thresholds_limits_for_tagger",
     "transition_calibration_storage",
+    "verify_material_files",
     "write_supervision_result",
 ]
 

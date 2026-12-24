@@ -1003,19 +1003,40 @@ float/float16/double/整数/bool を許容、活性化は `sigmoid` と `none` �
   のみ有効です。`rejected` の掃引結果は判定不能な選択（不採用）と payload なしを
   返します。タイムアウト・余裕幅・回収上限・ポーリング間隔・予算・刻み・天井は
   固定既定値を持たない検証済み引数です。
+- 較正材料テストチャート（`tagger_engine.calibration_material` から再輸出）:
+  `MATERIAL_MANIFEST_SCHEMA_VERSION`, `CHART_ALGORITHM_VERSION`,
+  `CALIBRATION_MATERIAL_PROVENANCES`, `CalibrationChartSpec`,
+  `CalibrationMaterial`, `CalibrationMaterialFetch`,
+  `material_source_for_provenance`, `default_chart_specs`,
+  `render_calibration_chart`, `material_manifest_problems`,
+  `verify_material_files`, `generate_calibration_charts`,
+  `load_calibration_material`, `fetch_calibration_material`。
+  `generate_calibration_charts` はテストチャート群と版・ファイル一覧・SHA256・
+  サイズ・形式・解像度・圧縮構成のマニフェストを決定論的に生成します（時刻なし）。
+  `material_manifest_problems` と `verify_material_files` はマニフェスト・
+  SHA256・通常ファイル・形式・寸法を検証します。`fetch_calibration_material` は
+  明示呼び出し時だけ Release 資産 URL を取得し、全ファイルを検証して版ごとに
+  キャッシュし、同じ版は再取得しません。取得失敗・オフライン・破損・ハッシュ／
+  サイズ不一致では material=None の失敗を返し、較正は判定不能として保存せず
+  表引き自動値へ戻します。取得・検証の所要は elapsed_s で別途返し、較正本体の
+  予算には含めません。材料出所は generated_test_charts → synthetic、
+  extracted_real → original に対応し、`CalibrationMaterial.material_source` を
+  `run_calibration_sweep` へ渡すことで保存結果へ残せます。実画像抽出の実装は
+  含みません。構成表・決定論性・デコードコスト同等性の実測結果は
+  [較正材料（テストチャート）](#較正材料テストチャート) を参照。
 ### 保証外
 
 - 上記以外の名前。特に `tagger_engine.text_io` 全体、アンダースコア始まりの全名前、
   `tagger_engine.providers`・`tagger_engine.calibration`・
-  `tagger_engine.calibration_sweep` の Layer B 名以外のサブモジュール import は
-  内部実装で予告なく改名され得ます。
+  `tagger_engine.calibration_sweep`・`tagger_engine.calibration_material` の
+  Layer B 名以外のサブモジュール import は内部実装で予告なく改名され得ます。
 - 次の名前はどちらの層にも含まれず **`__all__` からも削除済み**です:
   `DEFAULT_CHARACTER_THRESHOLD`, `DEFAULT_TAG_OUTPUT_CAP`,
   `flatten_alpha_to_rgb`, `make_cpu_session_options`,
   `normalize_hidden_onnx_value`, `pixai_fallback_entry`, `resampling_filter`。
   0.2.0 で `__all__` から外し、パッケージルート再輸出も止めました。必要なら定義
   サブモジュール（`tagger_engine.core`, `tagger_engine.registry`）から import
-  しますが、そこでも非保証です。`__all__` は現在84名（Layer A/B のみ）。
+  しますが、そこでも非保証です。`__all__` は現在98名（Layer A/B のみ）。
 
 ### 振る舞い契約
 
@@ -1523,6 +1544,44 @@ decode 時に `DecompressionBombError`、1〜2倍は警告のみ、2倍超は例
 （パイプライン interface の無い tagger の `infer_batch`）と単一画像推論
 （`tag_image_file`）は coordinator 予算を通らず従来のメモリ挙動です。ゲートされる
 のは二段 tagger のバッチパイプライン（`run_tagging` / `collect_tag_results`）です。
+
+## 較正材料（テストチャート）
+
+較正材料は無意味なノイズ画像群ではなく、較正専用に設計したテストチャート群です。
+`tools/generate_calibration_charts.py`（`tagger_engine.calibration_material.generate_calibration_charts`）
+が決定論的に生成します。Release 公開・タグ・アップロードは別操作で、本モジュールは
+行いません。
+
+- **構成表**: 合計 **24ファイル・16,977,003 バイト（16.19 MiB）**。解像度は
+  640x480 / 1024x768 / 1280x720 / 1600x1200（すべて 448px 級モデル入力より
+  大きい原画像帯）。各解像度 3 形式（JPEG / PNG / WebP）× 2 圧縮（JPEG・WebP は
+  quality 70/92、PNG は lossless compress_level 1/9）で 6 ファイル、4 解像度で
+  24 ファイル。24 枚は 1 条件の材料パスを短く保ち、版ごとに 1 回だけキャッシュ
+  すれば約2分の較正予算とダウンロード負担に見合う容量です。
+- **チャート設計と決定論性**: 6x4 カラーチェッカー、16段グレースケール、カラー
+  グラデーション、解像度ウェッジ（周期 2〜24px）、ジーメンススター、圧縮ストレス
+  用テクスチャ、微細な較正グレイン、較正グリッド、四隅の位置合わせバーを含みます。
+  Pillow プリミティブと NumPy の固定 seed のみを使い、時刻・フォント・EXIF・
+  環境依存メタデータを含めません。同じ版・同じ仕様の再生成は同一バイト列と同一
+  マニフェストになります（実測環境: Python 3.12 / Pillow 13.0.0 / NumPy 2.5.5 /
+  x86_64 Linux。Pillow/libwebp の版が変わると符号化バイト列は変わり得るため、
+  その環境で生成したマニフェストのハッシュを正とします）。
+- **デコードコスト同等性（実測）**: `tools/measure_calibration_chart_decode.py` で
+  24 チャートと既存の実画像 88 枚（PNG 82・WebP 4・JPEG 2、21.92 MiB）を
+  open+load+RGB convert、3枚ウォームアップ、各ファイル5回の中央値で比較しました。
+  1画素あたりデコード時間はチャート平均 0.01042 ms/Mpx・中央値 0.01154 ms/Mpx、
+  実画像平均 0.01130 ms/Mpx・中央値 0.01108 ms/Mpx、比は平均 0.92x・中央値 1.04x
+  （総時間/総画素 0.91x）で、同等の目安 0.8x〜1.25x の範囲内です。実画像は
+  リポジトリに同梱せず、計測時にローカル実画像ディレクトリを引数で渡します。
+- **取得・検証・キャッシュ**: `fetch_calibration_material` は Release マニフェスト
+  URL から明示呼び出し時だけ取得し、各ファイルのサイズ・SHA256・通常ファイル/
+  ヘッダ形式・寸法を検証します。失敗・オフライン・破損・不一致は material=None の
+  失敗と elapsed_s（取得・検証の所要。較正本体の予算外で UI 表示用）を返し、較正は
+  判定不能として保存せず表引き自動値で処理します。キャッシュは版ごとで、有効な
+  同じ版は再取得せず、版が変わったときだけ新しく取得します。材料出所は
+  generated_test_charts → synthetic、extracted_real → original に対応し、
+  `material.material_source` を掃引へ渡すと保存結果に残ります（実画像抽出の実装は
+  本スライスに含みません）。
 
 ## ライセンス
 

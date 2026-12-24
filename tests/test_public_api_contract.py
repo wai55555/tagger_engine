@@ -98,16 +98,22 @@ LAYER_A_CAPTIONER_ATTRIBUTES = frozenset({
 # 層B: 配布統合API（モジュール直下）。
 LAYER_B = frozenset({
     "CALIBRATION_COMPOSITIONS",
+    "CALIBRATION_MATERIAL_PROVENANCES",
     "CALIBRATION_MATERIAL_SOURCES",
     "CALIBRATION_SCHEMA_VERSION",
+    "CHART_ALGORITHM_VERSION",
     "CalibrationApplication",
     "CalibrationAutoResolution",
+    "CalibrationChartSpec",
     "CalibrationContext",
+    "CalibrationMaterial",
+    "CalibrationMaterialFetch",
     "CalibrationSample",
     "CalibrationSelection",
     "CalibrationTransition",
     "CalibrationValues",
     "GPU_PROVIDER_NAMES",
+    "MATERIAL_MANIFEST_SCHEMA_VERSION",
     "SUPERVISION_SCHEMA_VERSION",
     "SweepCondition",
     "SweepResult",
@@ -117,8 +123,14 @@ LAYER_B = frozenset({
     "calibration_proposal_suppressed",
     "calibration_save_problems",
     "classify_provider",
+    "default_chart_specs",
     "deserialize_calibration",
+    "fetch_calibration_material",
+    "generate_calibration_charts",
     "last_runtime_fallback_reason",
+    "load_calibration_material",
+    "material_manifest_problems",
+    "material_source_for_provenance",
     "make_calibration_payload",
     "make_session",
     "preload_gpu_dlls",
@@ -126,6 +138,7 @@ LAYER_B = frozenset({
     "prepare_runtime",
     "resolve_auto_calibration",
     "resolve_batch_workers_with_calibration",
+    "render_calibration_chart",
     "resolve_providers",
     "run_calibration_sweep",
     "run_supervised_condition",
@@ -134,6 +147,7 @@ LAYER_B = frozenset({
     "set_default_base_dir",
     "supervision_payload_problems",
     "transition_calibration_storage",
+    "verify_material_files",
     "write_supervision_result",
 })
 
@@ -289,7 +303,7 @@ def _captioner_member_exists(name: str) -> bool:
 def test_all_matches_the_declared_name_set():
     assert set(tagger_engine.__all__) == EXPECTED_ALL
     # 重複が混じると集合比較が通ってしまうため、並びの長さでも固定する。
-    assert len(tagger_engine.__all__) == len(EXPECTED_ALL) == 84
+    assert len(tagger_engine.__all__) == len(EXPECTED_ALL) == 98
     # 保証外名は __all__ に入らない（0.2.0 の整理）。
     assert sorted(UNGUARANTEED_BUT_IMPORTABLE & set(tagger_engine.__all__)) == []
 
