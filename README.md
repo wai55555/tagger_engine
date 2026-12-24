@@ -1129,9 +1129,11 @@ CHANGELOG entry.
   precedence over the model-declared batch cap (a fixed dimension above the
   cap is kept) and over explicit, calibration and table values; the model cap
   clamps automatic and explicit values when no fixed dimension exists. A
-  table-lookup failure adopts the safe-side candidate: `batch, workers=1`, or
-  `batch=fixed_batch_dim, workers=1` when a fixed dimension applies, without
-  requiring full confirmation. Resolution reports `reason` `ok` or
+  When an automatic item needs the table result and the table lookup fails, the
+  safe-side candidate (`batch=1, workers=1`, or `batch=fixed_batch_dim,
+  workers=1` when a fixed dimension applies) is adopted without requiring full
+  confirmation; when explicit settings and calibration values already fill both
+  items, no safe-side fallback is used and `reason` is `ok`. Resolution reports `reason` `ok` or
   `table_failed_safe`, and `batch_source` / `workers_source` as `fixed` /
   `explicit` / `calibration` / `table` / `safe_fallback`.
   Saved results carry a required schema version, app, model identity, effective
@@ -1157,7 +1159,12 @@ CHANGELOG entry.
   `serialize_calibration`, `apply_calibration`, `calibration_proposal_suppressed`
   and `transition_calibration_storage` accept a dict or its JSON string form and
   treat unparseable, deeply nested or semantically invalid input as not-applied
-  (the transition payload is always returned as a dict). `serialize_calibration`
+  (the transition payload is always returned as a dict).
+  `calibration_payload_problems`, `calibration_save_problems`,
+  `serialize_calibration` and `calibration_proposal_suppressed` treat
+  `context=None` as omitting the condition check; `apply_calibration` and
+  `transition_calibration_storage` require a real `CalibrationContext` and treat
+  `None` or any non-context value as not-applied / dropped (with problems). `serialize_calibration`
   parses a string payload and serializes the dict, so it never double-encodes;
   `deserialize_calibration` takes the JSON text. `make_calibration_payload` and
   `deserialize_calibration` validate the format only; they do not imply

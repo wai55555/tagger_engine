@@ -900,9 +900,10 @@ float/float16/double/整数/bool を許容、活性化は `sigmoid` と `none` �
   （値域検証あり）で最大スループットの膝点に届く最小構成です（判定不能では
   採用しません）。固定 batch 次元はモデル宣言上限より優先し（上限を超える固定
   次元も保持）、明示設定・較正値・表引きよりも優先します。固定次元が無いときは
-  モデル宣言上限が自動値と明示値をクランプします。表引きが失敗した場合は安全側
-  候補（`batch, workers=1`、固定次元時は `batch=固定次元, workers=1`）を全体
-  確認なしで採用します。解決結果の `reason` は `ok` / `table_failed_safe`、
+  モデル宣言上限が自動値と明示値をクランプします。表引きの結果を必要とする
+  自動項目があり、表引きが失敗した場合は安全側候補（`batch=1, workers=1`、
+  固定次元時は `batch=固定次元, workers=1`）を全体確認なしで採用します。
+  明示設定と較正値で両項目が埋まっていれば安全側へは倒さず `reason` は `ok` です。解決結果の `reason` は `ok` / `table_failed_safe`、
   `batch_source` / `workers_source` は `fixed` / `explicit` / `calibration` /
   `table` / `safe_fallback` です。保存形式は必須のスキーマ版、アプリ、モデル
   同一性、実効 provider、onnx_threads、材料の出所区分、batch、workers、構成区分、
@@ -922,7 +923,12 @@ float/float16/double/整数/bool を許容、活性化は `sigmoid` と `none` �
   `serialize_calibration`、`apply_calibration`、`calibration_proposal_suppressed`、
   `transition_calibration_storage` は dict とその JSON 文字列の両方を受け取り、
   解釈不能・深すぎる入れ子・意味的に不正な入力は不適用に倒します（遷移の
-  payload は常に dict で返します）。`serialize_calibration` は文字列入力を解釈
+  payload は常に dict で返します）。`calibration_payload_problems`、
+  `calibration_save_problems`、`serialize_calibration`、
+  `calibration_proposal_suppressed` は `context=None` を条件照合の省略として
+  扱い、`apply_calibration` と `transition_calibration_storage` は実
+  `CalibrationContext` を必須として `None` や非 context を problems 付きの
+  不適用・dropped に倒します。`serialize_calibration` は文字列入力を解釈
   して dict を直列化するため二重エンコードしません。`deserialize_calibration` は
   JSON テキストを受け取ります。`make_calibration_payload` と
   `deserialize_calibration` は形式検証のみで保存可能を意味しません（保存ゲートは

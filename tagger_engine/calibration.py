@@ -78,6 +78,25 @@ def _is_clean_string(value: Any) -> bool:
         return False
     return True
 
+def _safe_type_name(value: Any) -> str:
+    try:
+        return str(type(value).__name__)
+    except Exception:  # noqa: BLE001 - 型名取得も失敗したら固定文字列
+        return "unknown"
+
+
+def _safe_ascii_key(key: Any) -> str:
+    """未知キー名を UTF-8 安全な診断文字列へ（str が例外を投げても漏らさない）。"""
+    try:
+        text = str(key)
+    except Exception:  # noqa: BLE001 - __str__ 例外は型名へ落とす
+        return f"<{_safe_type_name(key)}>"
+    try:
+        return ascii(text)
+    except Exception:  # noqa: BLE001 - repr 例外も型名へ落とす
+        return f"<{_safe_type_name(key)}>"
+
+
 def _as_float_value(value: Any) -> float | None:
     """有限の実数なら float、bool・文字列・NaN・無限大なら None。"""
     if isinstance(value, (int, float)) and not isinstance(value, bool):
@@ -226,10 +245,13 @@ def _sample_failed(sample: Any) -> bool:
     その条件以上の構成を候補から除外する。``False`` / ``0`` / 空文字列 / 欠落は
     失敗ではない。
     """
-    if isinstance(sample, Mapping):
-        raw = sample.get("failed", False)
-    else:
-        raw = getattr(sample, "failed", False)
+    try:
+        if isinstance(sample, Mapping):
+            raw = sample.get("failed", False)
+        else:
+            raw = getattr(sample, "failed", False)
+    except Exception:  # noqa: BLE001 - 取得できない失敗フラグは失敗側へ倒す
+        return True
     try:
         return bool(raw)
     except Exception:  # noqa: BLE001 - 真値判定が例外を投げる値も失敗側へ倒す
@@ -245,6 +267,14 @@ def _sample_throughput(sample: Any) -> float | None:
     if throughput is None or throughput <= 0.0:
         return None
     return throughput
+
+def _mapping_has_unknown_sample_keys(sample: Mapping) -> bool:
+    """Mapping の未知キー走査。列挙が例外を投げる Mapping も不正として扱う。"""
+    try:
+        return any(key not in _ALLOWED_SAMPLE_KEYS for key in sample)
+    except Exception:  # noqa: BLE001 - 読めない Mapping は不正サンプル
+        return True
+
 
 def select_calibration(
     samples: Iterable[CalibrationSample | Mapping[str, Any]],
@@ -282,17 +312,25 @@ def select_calibration(
     failed_conditions: list[tuple[int, int]] = []
     throughputs: dict[tuple[int, int], float] = {}
     for sample in samples:
-        condition = _sample_condition(sample)
+        try:
+            condition = _sample_condition(sample)
+        except Exception:  # noqa: BLE001 - 読めない条件は不正サンプル
+            condition = None
         if condition is None:
             continue
-        if _sample_failed(sample):
+        try:
+            failed = _sample_failed(sample)
+        except Exception:  # noqa: BLE001 - 判定不能な失敗フラグは失敗側
+            failed = True
+        if failed:
             failed_conditions.append(condition)
             continue
-        if isinstance(sample, Mapping) and any(
-            key not in _ALLOWED_SAMPLE_KEYS for key in sample
-        ):
+        if isinstance(sample, Mapping) and _mapping_has_unknown_sample_keys(sample):
             continue
-        throughput = _sample_throughput(sample)
+        try:
+            throughput = _sample_throughput(sample)
+        except Exception:  # noqa: BLE001 - 読めないスループットは不正
+            throughput = None
         if throughput is None:
             continue
         previous = throughputs.get(condition)
@@ -361,7 +399,7 @@ def resolve_auto_calibration(
     分類語彙 ``"gpu"`` / ``"cpu"`` のいずれか。それ以外（例えば ``"directml"``）を
     渡すと表引きが失敗し、安全側候補へ倒れる。
 
-    安全側候補は (batch, workers=1)。固定 batch 次元があれば batch 固定を
+    安全側候補は (batch=1, workers=1)。固定 batch 次元があれば batch 固定を
     優先する（固定次元はモデル宣言上限を超えても保持する）。安全側採用は全体確認
     より優先し、保存判定でも全体確認を要求しない。reason は成功時 ``"ok"``、
     表引き失敗時 ``"table_failed_safe"``。batch_source は固定次元が優先される
@@ -537,7 +575,19 @@ def _payload_base_problems(payload: Any) -> list[str]:
     if not isinstance(payload, Mapping):
         return ["payload is not an object"]
     problems: list[str] = []
-    unknown_keys = sorted(ascii(str(key)) for key in payload if key not in _ALLOWED_PAYLOAD_KEYS)
+    try:
+        payload_keys = list(payload)
+    except Exception:  # noqa: BLE001 - 列挙できない Mapping は不正
+        return ["payload keys are not readable"]
+    unknown_keys: list[str] = []
+    for key in payload_keys:
+        try:
+            allowed = key in _ALLOWED_PAYLOAD_KEYS
+        except Exception:  # noqa: BLE001 - 比較できないキーも未知扱い
+            allowed = False
+        if not allowed:
+            unknown_keys.append(_safe_ascii_key(key))
+    unknown_keys.sort()
     if unknown_keys:
         problems.append("unknown keys: " + ", ".join(unknown_keys))
 
@@ -624,7 +674,10 @@ def calibration_payload_problems(
         if parse_problems:
             return parse_problems
         payload = parsed
-    problems = _payload_base_problems(payload)
+    try:
+        problems = _payload_base_problems(payload)
+    except Exception:  # noqa: BLE001 - 敵対的 Mapping でも problems へ倒す
+        return ["payload is not a readable object"]
     if context is None:
         return problems
 
@@ -678,8 +731,9 @@ def calibration_save_problems(
       適用・提案抑止を通る（context 省略時は batch=1 の安全側候補だけが通る）。
     - 未知キーは不正として拒否する（未知キー名は ASCII エスケープした診断文字列で
       返し、孤立サロゲートを含んでも UTF-8 で扱える）。
-    - ``context`` が ``CalibrationContext`` でない場合も例外を漏らさず problems を
-      返す（安全側採用の値制約は既定の安全側候補で判定する）。
+    - ``context=None`` は条件照合の省略（形式と合成構成・安全側候補の既定値だけを
+      見る）。``CalibrationContext`` でない値も例外を漏らさず problems を返す
+      （安全側採用の値制約は既定の安全側候補で判定する）。
     """
     if isinstance(payload, str):
         parsed, parse_problems = _parse_json_payload(payload)
@@ -689,18 +743,24 @@ def calibration_save_problems(
     problems = calibration_payload_problems(payload, context=context)
     if not isinstance(payload, Mapping):
         return problems
-    composition = payload.get("composition")
-    if composition == "synthetic" and payload.get("full_verification") is not True:
+    try:
+        composition = payload.get("composition")
+        full_verification = payload.get("full_verification")
+        workers_value = _as_int_value(payload.get("workers"))
+        batch_value = _as_int_value(payload.get("batch"))
+    except Exception:  # noqa: BLE001 - 読めない payload は problem 化
+        if "payload is not a readable object" not in problems:
+            problems.append("payload is not a readable object")
+        return problems
+    if composition == "synthetic" and full_verification is not True:
         problems.append("synthetic composition requires full_verification")
     if composition == "safe_fallback":
-        workers = _as_int_value(payload.get("workers"))
-        batch_value = _as_int_value(payload.get("batch"))
         expected_batch = 1
         if isinstance(context, CalibrationContext):
             context_fixed = _as_int_value(context.fixed_batch_dim)
             if context_fixed is not None and context_fixed > 0:
                 expected_batch = context_fixed
-        if workers != 1:
+        if workers_value != 1:
             problems.append("safe_fallback requires workers == 1")
         if batch_value != expected_batch:
             problems.append(f"safe_fallback requires batch == {expected_batch}")
@@ -808,10 +868,15 @@ def apply_calibration(
 ) -> CalibrationApplication:
     """保存結果を現在の条件に照らして適用する。無効なら適用しない。
 
-    ``payload`` は dict でもその JSON 文字列でも受け取る。解釈不能・深すぎる
-    入れ子・意味的に不正な値・条件不一致はすべて不適用（values=None, problems 付き）
-    に倒し、呼び出し側は表引きへ戻る。
+    ``payload`` は dict でもその JSON 文字列でも受け取る。``context`` は必須で
+    ``CalibrationContext`` だけを受理する（``None`` や非 context は条件照合を
+    省略せず problems 付きの不適用にする）。解釈不能・深すぎる入れ子・意味的に
+    不正な値・条件不一致はすべて不適用（values=None, problems 付き）に倒し、
+    呼び出し側は表引きへ戻る。
     """
+    if not isinstance(context, CalibrationContext):
+        return CalibrationApplication(
+            values=None, problems=("context must be a CalibrationContext",))
     if isinstance(payload, str):
         parsed, parse_problems = _parse_json_payload(payload)
         if parse_problems:
@@ -883,7 +948,16 @@ def transition_calibration_storage(
     - 呼び出し側の規約: 較正の実行が失敗・キャンセル・判定不能だったときは
       ``new`` に ``None`` を渡す（``safe_fallback`` などの代替 payload を渡すと
       正当な新結果として旧結果を上書きし、提案抑止が効く状態になる）。
+    - ``context`` は必須で ``CalibrationContext`` だけを受理する。``None`` や
+      非 context では条件照合を省略せず、新旧どちらの結果も保持・更新せず
+      ``dropped``（payload=None、problems 付き）に倒す。
     """
+    if not isinstance(context, CalibrationContext):
+        return CalibrationTransition(
+            payload=None,
+            action="dropped",
+            problems=("context must be a CalibrationContext",),
+        )
     new_payload, new_problems = _normalize_stored_payload(new, context)
     if new_payload is not None:
         return CalibrationTransition(payload=new_payload, action="updated", problems=())

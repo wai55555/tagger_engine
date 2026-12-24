@@ -1535,27 +1535,46 @@ def test_non_calibration_context_never_leaks_attribute_error(bad_context):
 def test_calibration_dataclasses_are_frozen_with_pinned_field_shapes():
     required = inspect.Parameter.empty
     shapes = [
-        (CalibrationValues, [("batch", required), ("workers", required)]),
+        (CalibrationValues, [
+            ("batch", required, "int | None"),
+            ("workers", required, "int | None"),
+        ]),
         (CalibrationSample, [
-            ("batch", required), ("workers", required),
-            ("throughput", None), ("failed", False),
+            ("batch", required, "int"),
+            ("workers", required, "int"),
+            ("throughput", None, "float | None"),
+            ("failed", False, "bool"),
         ]),
         (CalibrationSelection, [
-            ("values", required), ("reason", required),
-            ("max_throughput", None), ("threshold", None),
+            ("values", required, "CalibrationValues | None"),
+            ("reason", required, "str"),
+            ("max_throughput", None, "float | None"),
+            ("threshold", None, "float | None"),
         ]),
         (CalibrationAutoResolution, [
-            ("values", required), ("batch_source", required),
-            ("workers_source", required), ("safe_fallback", False), ("reason", ""),
+            ("values", required, "CalibrationValues"),
+            ("batch_source", required, "str"),
+            ("workers_source", required, "str"),
+            ("safe_fallback", False, "bool"),
+            ("reason", "", "str"),
         ]),
         (CalibrationContext, [
-            ("app", required), ("model_identity", required),
-            ("effective_provider", required), ("onnx_threads", 0),
-            ("max_batch", None), ("fixed_batch_dim", None), ("material_source", None),
+            ("app", required, "str"),
+            ("model_identity", required, "str"),
+            ("effective_provider", required, "str"),
+            ("onnx_threads", 0, "int"),
+            ("max_batch", None, "int | None"),
+            ("fixed_batch_dim", None, "int | None"),
+            ("material_source", None, "str | None"),
         ]),
-        (CalibrationApplication, [("values", required), ("problems", required)]),
+        (CalibrationApplication, [
+            ("values", required, "CalibrationValues | None"),
+            ("problems", required, "tuple[str, ...]"),
+        ]),
         (CalibrationTransition, [
-            ("payload", required), ("action", required), ("problems", ()),
+            ("payload", required, "dict[str, Any] | None"),
+            ("action", required, "str"),
+            ("problems", (), "tuple[str, ...]"),
         ]),
     ]
     for cls, expected in shapes:
@@ -1563,10 +1582,14 @@ def test_calibration_dataclasses_are_frozen_with_pinned_field_shapes():
         assert params_obj.frozen is True, cls.__name__
         signature = inspect.signature(cls)
         parameters = list(signature.parameters.values())
-        assert [p.name for p in parameters] == [name for name, _ in expected], cls.__name__
+        names = [name for name, _, _ in expected]
+        assert [p.name for p in parameters] == names, cls.__name__
         fields = cls.__dataclass_fields__
-        assert list(fields) == [name for name, _ in expected], cls.__name__
-        for parameter, (name, default) in zip(parameters, expected):
+        assert list(fields) == names, cls.__name__
+        assert dict(cls.__annotations__) == {
+            name: annotation for name, _, annotation in expected
+        }, cls.__name__
+        for parameter, (name, default, _annotation) in zip(parameters, expected):
             assert parameter.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD, (
                 cls.__name__, name)
             field = fields[name]
@@ -1575,6 +1598,156 @@ def test_calibration_dataclasses_are_frozen_with_pinned_field_shapes():
                 assert field.default is dataclasses.MISSING, (cls.__name__, name)
                 assert field.default_factory is dataclasses.MISSING, (cls.__name__, name)
             else:
+                # 型一致込みで比べる（0 と False のすり替えを検出する）。
+                assert type(parameter.default) is type(default), (cls.__name__, name)
                 assert parameter.default == default, (cls.__name__, name)
+                assert type(field.default) is type(default), (cls.__name__, name)
                 assert field.default == default, (cls.__name__, name)
                 assert field.default_factory is dataclasses.MISSING, (cls.__name__, name)
+
+
+# --- 4回目レビュー指摘の回帰テスト ------------------------------------------
+
+def test_apply_and_transition_require_calibration_context_while_other_entries_omit_none():
+    measured = _valid_payload()
+    safe = _valid_payload(
+        batch=1, workers=1, composition="safe_fallback", full_verification=False)
+    measured_text = serialize_calibration(measured)
+    latest = _valid_payload(batch=4, workers=2)
+
+    # 既存契約: これら4入口は context=None を条件照合の省略として扱う。
+    assert calibration_payload_problems(measured, context=None) == []
+    assert calibration_save_problems(measured, context=None) == []
+    assert serialize_calibration(measured, context=None) == measured_text
+    assert calibration_proposal_suppressed(payload=measured, context=None) is True
+    assert calibration_proposal_suppressed(payload=measured_text, context=None) is True
+
+    # context 必須入口: None も非 context も problems 化し、適用・保持・更新しない。
+    for bad_context in (None, {}, "context", 123, object()):
+        context: Any = bad_context
+        for payload in (measured, safe, measured_text):
+            application = apply_calibration(payload, context=context)
+            assert application.applied is False
+            assert application.values is None
+            assert application.problems
+            for problem in application.problems:
+                problem.encode("utf-8")
+
+        dropped_none = transition_calibration_storage(measured, None, context=context)
+        assert dropped_none.action == "dropped"
+        assert dropped_none.payload is None
+        assert dropped_none.problems
+        dropped_update = transition_calibration_storage(
+            measured, latest, context=context)
+        assert dropped_update.action == "dropped"
+        assert dropped_update.payload is None
+        assert dropped_update.problems
+        dropped_text = transition_calibration_storage(
+            measured_text, serialize_calibration(latest), context=context)
+        assert dropped_text.action == "dropped"
+        assert dropped_text.payload is None
+        assert dropped_text.problems
+        for transition in (dropped_none, dropped_update, dropped_text):
+            for problem in transition.problems:
+                problem.encode("utf-8")
+
+
+def test_str_attribute_raising_unknown_payload_key_is_safely_diagnosed():
+    class _BadStr:
+        def __str__(self):
+            raise RuntimeError("no str")
+
+    class _BadStrSubclass(str):
+        def __str__(self):
+            raise RuntimeError("no subclass str")
+
+    for key in (_BadStr(), _BadStrSubclass("evil")):
+        payload = _valid_payload()
+        any_payload: Any = payload
+        any_payload[key] = 1
+        problems = calibration_payload_problems(payload)
+        assert problems
+        for problem in problems:
+            problem.encode("utf-8")
+        assert any("unknown keys:" in problem for problem in problems)
+        save_problems = calibration_save_problems(payload, context=_valid_context())
+        assert save_problems
+        for problem in save_problems:
+            problem.encode("utf-8")
+        with pytest.raises(ValueError) as excinfo:
+            serialize_calibration(payload)
+        str(excinfo.value).encode("utf-8")
+        assert apply_calibration(payload, context=_valid_context()).applied is False
+        assert calibration_proposal_suppressed(
+            payload=payload, context=_valid_context()) is False
+        dropped = transition_calibration_storage(
+            payload, None, context=_valid_context())
+        assert dropped.action == "dropped"
+        assert dropped.payload is None
+
+
+def test_unreadable_mapping_payload_and_sample_do_not_leak_exceptions():
+    class _BadIterPayload(dict):
+        def __iter__(self):
+            raise RuntimeError("no iter")
+
+    class _BadGetPayload(dict):
+        def get(self, key, default=None):
+            raise RuntimeError("no get")
+
+    for cls in (_BadIterPayload, _BadGetPayload):
+        payload = cls(_valid_payload())
+        problems = calibration_payload_problems(payload)
+        assert problems
+        for problem in problems:
+            problem.encode("utf-8")
+        save_problems = calibration_save_problems(
+            payload, context=_valid_context())
+        assert save_problems
+        with pytest.raises(ValueError):
+            serialize_calibration(payload)
+        assert apply_calibration(payload, context=_valid_context()).applied is False
+        assert calibration_proposal_suppressed(
+            payload=payload, context=_valid_context()) is False
+        assert transition_calibration_storage(
+            payload, None, context=_valid_context()).action == "dropped"
+
+    class _BadIterSample(dict):
+        def __iter__(self):
+            raise RuntimeError("no iter")
+
+    class _BadGetSample(dict):
+        def get(self, key, default=None):
+            raise RuntimeError("no get")
+
+    # 成功サンプルの列挙・取得が壊れていても候補から除外され、例外は漏れない。
+    for bad in (
+        _BadIterSample(batch=4, workers=2, throughput=900.0),
+        _BadGetSample(batch=4, workers=2, throughput=900.0),
+    ):
+        selection = select_calibration(
+            [bad, {"batch": 1, "workers": 1, "throughput": 100.0}],
+            knee_fraction=1.0,
+        )
+        assert selection.values == CalibrationValues(batch=1, workers=1)
+        only_bad = select_calibration([bad], knee_fraction=1.0)
+        assert only_bad.values is None
+        assert only_bad.reason == "undetermined"
+
+    # 失敗サンプルは __iter__ が壊れていても条件が読めれば剪定に記録する。
+    failed_bad_iter = _BadIterSample(
+        batch=2, workers=1, failed=True, error="OOM", throughput=900.0)
+    pruned = select_calibration([
+        failed_bad_iter,
+        {"batch": 4, "workers": 2, "throughput": 500.0},
+        {"batch": 1, "workers": 1, "throughput": 100.0},
+    ], knee_fraction=1.0)
+    assert pruned.values == CalibrationValues(batch=1, workers=1)
+
+    # 取得が壊れたサンプルは条件も読めないため除外され例外を漏らさない。
+    get_bad = select_calibration(
+        [_BadGetSample(batch=1, workers=1, throughput=500.0)],
+        knee_fraction=1.0,
+    )
+    assert get_bad.values is None
+    assert get_bad.reason == "undetermined"

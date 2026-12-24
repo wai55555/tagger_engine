@@ -59,9 +59,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Calibration payload and contract fixes: `serialize_calibration` now parses a
   JSON string payload and serializes the dict (no double encoding); lone
   surrogates are rejected by validation and by serialization; sample mappings
-  accept only `batch`/`workers`/`throughput`/`failed` (other keys are invalid
-  samples excluded, and failure/cancellation/error are represented by a truthy
-  `failed` value including values whose truthiness raises); fixed-dimension
+  accept only `batch`/`workers`/`throughput`/`failed`: a successful mapping
+  sample with other keys is invalid and excluded, while a failed mapping sample
+  with a valid condition and a truthy `failed` value is still recorded as a
+  failed condition even with diagnostic keys (failure/cancellation/error are
+  represented by a truthy `failed` value including values whose truthiness
+  raises); fixed-dimension
   `safe_fallback` (batch=fixed dimension, workers=1) requires a context;
   resolution documents the `provider_class` vocabulary (`gpu`/`cpu` from
   `classify_provider`); storage transitions document passing `new=None` on
@@ -75,9 +78,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - 較正 payload と契約の修正: `serialize_calibration` は JSON 文字列入力を解釈
   して dict を直列化する（二重エンコードしない）。孤立サロゲートは検証と
   直列化で拒否する。Mapping サンプルが認めるキーは `batch` / `workers` /
-  `throughput` / `failed` だけ（他のキーは不正サンプルとして除外し、失敗・
-  キャンセル・エラーは `failed` の真値で表す。真値判定が例外を投げる値も
-  失敗）。固定次元の `safe_fallback`（batch=固定次元、workers=1）は context
+  `throughput` / `failed` だけ（成功サンプルに他のキーがあれば不正として除外し、
+  失敗サンプルは条件が妥当で `failed` が真値なら診断キーが付いていても失敗条件
+  として記録する。失敗・キャンセル・エラーは `failed` の真値で表し、真値判定が
+  例外を投げる値も失敗）。固定次元の `safe_fallback`（batch=固定次元、workers=1）は context
   が必要。解決系の `provider_class` 語彙（`classify_provider` の `gpu`/`cpu`）
   を文書化。保存層の遷移は再較正の失敗・キャンセル・判定不能時に `new=None`
   を渡す規約を文書化。README の範囲外サンプル（クランプせず除外）、
@@ -92,9 +96,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   own condition and every condition at or above it; successful mapping samples
   with unknown keys remain excluded. Unknown key names in diagnostics are
   ASCII-escaped (lone surrogates never make problem or error messages
-  unencodable). A non-`CalibrationContext` context passed with a `safe_fallback`
-  payload returns problems (or `ValueError` from `serialize_calibration`)
-  instead of leaking `AttributeError`. README/docstrings/CHANGELOG wording was
+  unencodable), including unknown keys whose `str` raises. A
+  non-`CalibrationContext` context never leaks `AttributeError`:
+  `calibration_payload_problems`, `calibration_save_problems`,
+  `serialize_calibration` and `calibration_proposal_suppressed` return problems
+  or `ValueError`; `apply_calibration` and `transition_calibration_storage`
+  require a real `CalibrationContext` and treat `None` or any non-context value
+  as not-applied / dropped for measured and `safe_fallback` payloads (the other
+  four entry points keep `context=None` as omitting the condition check).
+  Unreadable mappings are diagnosed without leaking exceptions.
+  README/docstrings/CHANGELOG wording was
   aligned (provider_class applies to the resolve functions only, safe-side
   fallback only for automatic items needing the table result, safe-side
   candidate `batch`, fixed-dimension candidate spelling). Tests pin failed
@@ -105,9 +116,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   未知の診断キー（`error` など）が付いていても失敗条件として記録し、その条件
   自身と条件以上の全構成を剪定します。成功サンプルの Mapping の未知キーは引き
   続き除外します。診断に現れる未知キー名は ASCII エスケープし、孤立サロゲート
-  が問題・エラー文字列を符号化不能にしません。`safe_fallback` payload に
-  `CalibrationContext` でない context を渡しても `AttributeError` を漏らさず
-  problems（`serialize_calibration` は `ValueError`）を返します。README・
+  が問題・エラー文字列を符号化不能にしません。
+  `CalibrationContext` でない context（`None` を含み、`str` が例外を投げる未知
+  キー名や読めない Mapping も例外を漏らさず診断）は `AttributeError` を漏らし
+  ません。`calibration_payload_problems`、`calibration_save_problems`、
+  `serialize_calibration`、`calibration_proposal_suppressed` は problems
+  （serialize は `ValueError`）を返し、`apply_calibration` と
+  `transition_calibration_storage` は実 `CalibrationContext` を必須として
+  `None`・非 context を measured / `safe_fallback` の両 payload で不適用・
+  dropped に倒します（残り4入口は `context=None` を条件照合の省略として維持）。
+  README・
   docstring・CHANGELOG の記述を合わせました（`provider_class` は解決系のみ、
   安全側フォールバックは表引き結果を必要とする自動項目のみ、安全側候補の
   `batch`、固定次元候補の表記）。未知キー付き失敗サンプルと成功サンプル、
