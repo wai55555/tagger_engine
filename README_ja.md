@@ -881,18 +881,21 @@ float/float16/double/整数/bool を許容、活性化は `sigmoid` と `none` �
   `calibration_save_problems`, `make_calibration_payload`,
   `serialize_calibration`, `deserialize_calibration`, `apply_calibration`,
   `calibration_proposal_suppressed`, `transition_calibration_storage`。
-  `select_calibration` と `resolve_auto_calibration` /
-  `resolve_batch_workers_with_calibration` の `provider_class` は
-  `classify_provider` の語彙（`"gpu"` / `"cpu"`）を渡します。それ以外
-  （`"directml"` など）は表引き失敗として安全側候補を採用します。候補選択は
+  `resolve_auto_calibration` と `resolve_batch_workers_with_calibration` の
+  `provider_class` は `classify_provider` の語彙（`"gpu"` / `"cpu"`）を渡します。
+  それ以外（`"directml"` など）は表引き失敗として扱います。安全側候補を採用
+  するのは表引きの結果を必要とする自動項目がある場合だけで、明示設定と較正値で
+  両項目が埋まっていれば（固定次元も無ければ）安全側へは倒さず `reason` は
+  `ok` です。候補選択は
   batch 1〜64・workers 1〜16 のクランプ範囲内のサンプルだけを見て、範囲外
   サンプルはクランプせず除外します。サンプルは `CalibrationSample` または
-  Mapping で、Mapping が認めるキーは `batch` / `workers` / `throughput` /
-  `failed` だけです。それ以外のキー（`cancelled` や `error` など）を含む
-  Mapping は不正サンプルとして除外します。失敗・キャンセル・エラーは
-  `failed` の真値で表し（`True`・`1`・非空文字列・真値判定が例外を投げる値も
-  失敗とする fail-closed）、失敗条件とその条件以上（batch/workers の両方が
-  同じか大きい）を除外します。同一条件の重複計測は最大スループットへ集約し、
+  Mapping で、認めるキーは `batch` / `workers` / `throughput` / `failed` です。
+  成功サンプルの Mapping にそれ以外のキー（`cancelled` や `error` など）がある
+  場合は不正サンプルとして除外します。失敗・キャンセル・エラーは `failed` の
+  真値で表し（`True`・`1`・非空文字列・真値判定が例外を投げる値も失敗とする
+  fail-closed）、失敗サンプルの Mapping は診断キー（`error` など）が付いていても
+  条件が妥当なら失敗条件として記録し、失敗条件とその条件以上（batch/workers の
+  両方が同じか大きい）を除外します。同一条件の重複計測は最大スループットへ集約し、
   失敗が 1 件でもある条件は失敗として扱います。採用は、呼び出し側が渡す割合
   （値域検証あり）で最大スループットの膝点に届く最小構成です（判定不能では
   採用しません）。固定 batch 次元はモデル宣言上限より優先し（上限を超える固定

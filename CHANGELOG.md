@@ -86,6 +86,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   キー、固定次元の安全側フォールバック、サロゲート拒否、全入口の深い入れ子、
   serialize 往復、結果 dataclass の署名をテストで固定。
 
+- Calibration failed-sample pruning and diagnostics fixes: a failed mapping
+  sample with a valid condition is recorded as a failed condition even when
+  unknown diagnostic keys (such as `error`) are present, so it still prunes its
+  own condition and every condition at or above it; successful mapping samples
+  with unknown keys remain excluded. Unknown key names in diagnostics are
+  ASCII-escaped (lone surrogates never make problem or error messages
+  unencodable). A non-`CalibrationContext` context passed with a `safe_fallback`
+  payload returns problems (or `ValueError` from `serialize_calibration`)
+  instead of leaking `AttributeError`. README/docstrings/CHANGELOG wording was
+  aligned (provider_class applies to the resolve functions only, safe-side
+  fallback only for automatic items needing the table result, safe-side
+  candidate `batch`, fixed-dimension candidate spelling). Tests pin failed
+  samples with unknown keys versus successful ones, surrogate unknown keys,
+  non-context objects at every entry point, and dataclass frozen/field-order/
+  defaults/kw_only shape for the result types.
+- 較正の失敗サンプル剪定と診断の修正: 失敗サンプルの Mapping は条件が妥当なら
+  未知の診断キー（`error` など）が付いていても失敗条件として記録し、その条件
+  自身と条件以上の全構成を剪定します。成功サンプルの Mapping の未知キーは引き
+  続き除外します。診断に現れる未知キー名は ASCII エスケープし、孤立サロゲート
+  が問題・エラー文字列を符号化不能にしません。`safe_fallback` payload に
+  `CalibrationContext` でない context を渡しても `AttributeError` を漏らさず
+  problems（`serialize_calibration` は `ValueError`）を返します。README・
+  docstring・CHANGELOG の記述を合わせました（`provider_class` は解決系のみ、
+  安全側フォールバックは表引き結果を必要とする自動項目のみ、安全側候補の
+  `batch`、固定次元候補の表記）。未知キー付き失敗サンプルと成功サンプル、
+  サロゲートの未知キー、全入口の非 context オブジェクト、結果型 dataclass の
+  frozen・フィールド順・既定値・kw_only をテストで固定します。
+
 ## [0.4.2] - 2026-12-21
 
 ### Added

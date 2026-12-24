@@ -198,14 +198,12 @@ class CalibrationTransition:
 def _sample_condition(sample: Any) -> tuple[int, int] | None:
     """サンプルから妥当な条件 (batch, workers) を取り出す。不正なら None。
 
-    Mapping サンプルで認めるキーは ``batch`` / ``workers`` / ``throughput`` /
-    ``failed`` だけ。未知キー（``cancelled`` / ``error`` など）を含む Mapping は
-    不正サンプルとして条件ごと候補から外す（fail-closed）。失敗・キャンセルは
-    ``failed`` の真値で表す規約。
+    条件の妥当性（batch 1..64、workers 1..16）だけを見る。Mapping のキー検査は
+    :func:`select_calibration` が成功サンプルにだけ適用する。失敗サンプル
+    （``failed`` が真値）は診断用の未知キー（``error`` など）が付いていても、
+    条件が妥当なら失敗条件として剪定に記録する。
     """
     if isinstance(sample, Mapping):
-        if any(key not in _ALLOWED_SAMPLE_KEYS for key in sample):
-            return None
         raw_batch = sample.get("batch")
         raw_workers = sample.get("workers")
     else:
@@ -259,9 +257,12 @@ def select_calibration(
 
     - サンプルは ``CalibrationSample`` または Mapping（認めるキーは ``batch`` /
       ``workers`` / ``throughput`` / ``failed`` のみ）。範囲外の条件
-      （batch 1..64、workers 1..16 の外）や未知キーを含む Mapping はクランプ
-      せず不正サンプルとして除外する（fail-closed）。失敗・キャンセル・エラーは
-      ``failed`` の真値で表す規約で、未知キーの代替表現は受け付けない。
+      （batch 1..64、workers 1..16 の外）はクランプせず除外する。
+    - 成功サンプル（``failed`` が偽値）の Mapping に未知キー（``cancelled`` /
+      ``error`` など）があれば、そのサンプルは候補から除外する（fail-closed）。
+    - 失敗・キャンセル・エラーは ``failed`` の真値で表す規約。失敗サンプルは
+      条件が妥当なら未知キーの有無に関係なく失敗条件として剪定に記録する
+      （未知キーの失敗サンプルでも条件以上の構成を除外し、安全側を外さない）。
     - 固定 batch 次元 (fixed_batch_dim) が指定された場合はその次元だけを候補とし、
       モデル宣言上限 (max_batch) を超えていても保持する（固定次元優先）。固定次元が
       無いときだけ batch を max_batch 以下に制限する。
@@ -286,6 +287,10 @@ def select_calibration(
             continue
         if _sample_failed(sample):
             failed_conditions.append(condition)
+            continue
+        if isinstance(sample, Mapping) and any(
+            key not in _ALLOWED_SAMPLE_KEYS for key in sample
+        ):
             continue
         throughput = _sample_throughput(sample)
         if throughput is None:
@@ -532,7 +537,7 @@ def _payload_base_problems(payload: Any) -> list[str]:
     if not isinstance(payload, Mapping):
         return ["payload is not an object"]
     problems: list[str] = []
-    unknown_keys = sorted(str(key) for key in payload if key not in _ALLOWED_PAYLOAD_KEYS)
+    unknown_keys = sorted(ascii(str(key)) for key in payload if key not in _ALLOWED_PAYLOAD_KEYS)
     if unknown_keys:
         problems.append("unknown keys: " + ", ".join(unknown_keys))
 
@@ -671,7 +676,10 @@ def calibration_save_problems(
       ``context.fixed_batch_dim`` からのみ分かるため、固定次元付きの
       ``safe_fallback``（batch=固定次元）は ``context`` を渡したときだけ保存・
       適用・提案抑止を通る（context 省略時は batch=1 の安全側候補だけが通る）。
-    - 未知キーは不正として拒否する。
+    - 未知キーは不正として拒否する（未知キー名は ASCII エスケープした診断文字列で
+      返し、孤立サロゲートを含んでも UTF-8 で扱える）。
+    - ``context`` が ``CalibrationContext`` でない場合も例外を漏らさず problems を
+      返す（安全側採用の値制約は既定の安全側候補で判定する）。
     """
     if isinstance(payload, str):
         parsed, parse_problems = _parse_json_payload(payload)
@@ -688,7 +696,7 @@ def calibration_save_problems(
         workers = _as_int_value(payload.get("workers"))
         batch_value = _as_int_value(payload.get("batch"))
         expected_batch = 1
-        if context is not None and context.fixed_batch_dim is not None:
+        if isinstance(context, CalibrationContext):
             context_fixed = _as_int_value(context.fixed_batch_dim)
             if context_fixed is not None and context_fixed > 0:
                 expected_batch = context_fixed

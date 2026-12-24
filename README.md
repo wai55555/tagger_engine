@@ -1103,19 +1103,25 @@ CHANGELOG entry.
   `calibration_save_problems`, `make_calibration_payload`,
   `serialize_calibration`, `deserialize_calibration`, `apply_calibration`,
   `calibration_proposal_suppressed`, `transition_calibration_storage`.
-  `select_calibration` and `resolve_auto_calibration` /
-  `resolve_batch_workers_with_calibration` take `provider_class` from
-  `classify_provider` (`"gpu"` / `"cpu"`); any other value (such as
-  `"directml"`) makes the table lookup fail and adopts the safe-side candidate.
+  `resolve_auto_calibration` and `resolve_batch_workers_with_calibration`
+  take `provider_class` from `classify_provider` (`"gpu"` / `"cpu"`); any other
+  value (such as `"directml"`) makes the table lookup fail. The safe-side
+  candidate is adopted only for automatic items that need the table result;
+  when explicit settings and calibration values already fill both items (and
+  no fixed dimension applies), no safe-side fallback is used and `reason` is
+  `ok`.
   Candidate selection only considers samples inside the clamp ranges batch
   1..64 and workers 1..16; out-of-range samples are excluded, not clamped.
-  Samples may be `CalibrationSample` objects or mappings whose only accepted
-  keys are `batch`, `workers`, `throughput` and `failed`; mappings with other
-  keys (for example `cancelled` or `error`) are invalid samples and are
+  Samples may be `CalibrationSample` objects or mappings whose accepted keys
+  are `batch`, `workers`, `throughput` and `failed`. A successful mapping
+  sample with any other key (for example `cancelled` or `error`) is invalid and
   excluded. Failure, cancellation and errors are represented by a truthy
   `failed` value (`True`, `1`, non-empty strings and values whose truthiness
-  raises are failures, fail-closed); a failed condition and every condition at
-  or above it (both batch and workers at least as large) are pruned. Duplicate
+  raises are failures, fail-closed); a failed mapping sample with a valid
+  condition is recorded as a failed condition even when diagnostic keys
+  (such as `error`) are present, so it still prunes itself and every condition
+  at or above it (both batch and workers at least as large).
+  Duplicate
   measurements of one condition aggregate to the maximum throughput, and any
   failure excludes the condition. Adoption is the smallest configuration
   reaching the caller-supplied knee fraction of the maximum throughput
@@ -1144,7 +1150,7 @@ CHANGELOG entry.
   saved/applied when its batch/workers match the safe-side candidate definition
   (workers=1, batch 1 or the fixed dimension for the context). Because the
   fixed dimension is known only from `context.fixed_batch_dim`, a fixed-dimension
-  `safe_fallback` (`batch=fixed_d, workers=1`) passes saving, applying and
+  `safe_fallback` (`batch=fixed_batch_dim, workers=1`) passes saving, applying and
   proposal suppression only when the context is supplied; without a context
   only the `batch=1, workers=1` safe candidate passes.
   `calibration_payload_problems`, `calibration_save_problems`,
