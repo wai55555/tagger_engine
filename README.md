@@ -1092,13 +1092,180 @@ CHANGELOG entry.
 - From `tagger_engine.providers`: `gpu_runtime_dir`, `gpu_runtime_ready`,
   `gpu_runtime_partial`, `route_from_vendor_ids`, `resolve_runtime_route`,
   `prompt_kind_for_device`, `enumerate_gpu_vendor_ids`, `has_nvidia_gpu`.
-
+- Calibration core (`tagger_engine.calibration`, re-exported at the package
+  root): `CALIBRATION_SCHEMA_VERSION`, `CALIBRATION_MATERIAL_SOURCES`
+  (`original` / `augmented` / `synthetic` / `mixed` / `unknown`),
+  `CALIBRATION_COMPOSITIONS` (`measured` / `synthetic` / `safe_fallback`),
+  `CalibrationValues`, `CalibrationSample`, `CalibrationSelection`,
+  `CalibrationAutoResolution`, `CalibrationContext`, `CalibrationApplication`,
+  `CalibrationTransition`, `select_calibration`, `resolve_auto_calibration`,
+  `resolve_batch_workers_with_calibration`, `calibration_payload_problems`,
+  `calibration_save_problems`, `make_calibration_payload`,
+  `serialize_calibration`, `deserialize_calibration`, `apply_calibration`,
+  `calibration_proposal_suppressed`, `transition_calibration_storage`.
+  `resolve_auto_calibration` and `resolve_batch_workers_with_calibration`
+  take `provider_class` from `classify_provider` (`"gpu"` / `"cpu"`); any other
+  value (such as `"directml"`) makes the table lookup fail. The safe-side
+  candidate is adopted only for automatic items that need the table result;
+  when explicit settings and calibration values already fill both items (and
+  no fixed dimension applies), no safe-side fallback is used and `reason` is
+  `ok`.
+  Candidate selection only considers samples inside the clamp ranges batch
+  1..64 and workers 1..16; out-of-range samples are excluded, not clamped.
+  Samples may be `CalibrationSample` objects or mappings whose accepted keys
+  are `batch`, `workers`, `throughput` and `failed`. A successful mapping
+  sample with any other key (for example `cancelled` or `error`) is invalid and
+  excluded. Failure, cancellation and errors are represented by a truthy
+  `failed` value (`True`, `1`, non-empty strings and values whose truthiness
+  raises are failures, fail-closed); a failed mapping sample with a valid
+  condition is recorded as a failed condition even when diagnostic keys
+  (such as `error`) are present, so it still prunes itself and every condition
+  at or above it (both batch and workers at least as large).
+  Duplicate
+  measurements of one condition aggregate to the maximum throughput, and any
+  failure excludes the condition. Adoption is the smallest configuration
+  reaching the caller-supplied knee fraction of the maximum throughput
+  (undetermined cases return no adoption). A fixed batch dimension takes
+  precedence over the model-declared batch cap (a fixed dimension above the
+  cap is kept) and over explicit, calibration and table values; the model cap
+  clamps automatic and explicit values when no fixed dimension exists. A
+  When an automatic item needs the table result and the table lookup fails, the
+  safe-side candidate (`batch=1, workers=1`, or `batch=fixed_batch_dim,
+  workers=1` when a fixed dimension applies) is adopted without requiring full
+  confirmation; when explicit settings and calibration values already fill both
+  items, no safe-side fallback is used and `reason` is `ok`. Resolution reports `reason` `ok` or
+  `table_failed_safe`, and `batch_source` / `workers_source` as `fixed` /
+  `explicit` / `calibration` / `table` / `safe_fallback`.
+  Saved results carry a required schema version, app, model identity, effective
+  provider, onnx_threads, material source category, batch, workers, composition
+  and full_verification. Unknown keys, a missing or future schema version,
+  out-of-range values, NaN/infinity, bools or strings where numbers are
+  required, unencodable strings (lone surrogates), a batch above the declared
+  cap (without a fixed dimension) and a batch conflicting with the fixed
+  dimension are rejected and fall back to the table lookup. Model identity,
+  effective provider, onnx_threads and a fixed-dimension batch mismatch
+  invalidate an old result; a changed `max_batch` invalidates it only when the
+  stored batch exceeds the new cap (and no fixed dimension applies), and a
+  changed material source category invalidates it only when the context
+  specifies one. A synthetic composition is not saved until it has full
+  confirmation; `safe_fallback` does not require full confirmation but is only
+  saved/applied when its batch/workers match the safe-side candidate definition
+  (workers=1, batch 1 or the fixed dimension for the context). Because the
+  fixed dimension is known only from `context.fixed_batch_dim`, a fixed-dimension
+  `safe_fallback` (`batch=fixed_batch_dim, workers=1`) passes saving, applying and
+  proposal suppression only when the context is supplied; without a context
+  only the `batch=1, workers=1` safe candidate passes.
+  `calibration_payload_problems`, `calibration_save_problems`,
+  `serialize_calibration`, `apply_calibration`, `calibration_proposal_suppressed`
+  and `transition_calibration_storage` accept a dict or its JSON string form and
+  treat unparseable, deeply nested or semantically invalid input as not-applied
+  (the transition payload is always returned as a dict).
+  `calibration_payload_problems`, `calibration_save_problems`,
+  `serialize_calibration` and `calibration_proposal_suppressed` treat
+  `context=None` as omitting the condition check; `apply_calibration` and
+  `transition_calibration_storage` require a real `CalibrationContext` and treat
+  `None` or any non-context value as not-applied / dropped (with problems). `serialize_calibration`
+  parses a string payload and serializes the dict, so it never double-encodes;
+  `deserialize_calibration` takes the JSON text. `make_calibration_payload` and
+  `deserialize_calibration` validate the format only; they do not imply
+  saveability (use `calibration_save_problems` or `serialize_calibration` for
+  the save gate). Injected calibration values use the distinct
+  `CalibrationValues` type and apply only to automatic (0) items (one-sided
+  `None` values fall through to the table lookup per item); explicit settings
+  are never overwritten by calibration values (a fixed batch dimension is a
+  separate higher-priority constraint that also overrides an explicit batch).
+  Proposal suppression is a pure decision over a valid saved result (dict or
+  JSON string) or explicit settings. Storage transitions keep an old valid
+  result on recalibration failure only while it is still valid for the current
+  conditions; callers pass `new=None` when calibration failed, was cancelled or
+  was undetermined (passing a substitute payload such as `safe_fallback` makes
+  it a valid new result and overwrites the old one).
+- Calibration supervision and sweep orchestration (`tagger_engine.calibration_sweep`,
+  re-exported at the package root): `SUPERVISION_SCHEMA_VERSION`,
+  `SweepCondition`, `SweepResult`, `SupervisionResult`,
+  `supervision_payload_problems`, `write_supervision_result`,
+  `run_supervised_condition`, `run_calibration_sweep`.
+  `run_supervised_condition` starts one child process (no shell or helper
+  process, stdin/stdout/stderr routed to DEVNULL) and passes a caller-unique run
+  identifier, the absolute result path and the batch/workers condition through
+  environment variables; `run_id` must be unique per execution and `result_path`
+  must be exclusive to one run (no concurrent runs sharing a result path). If
+  `env` is given it replaces the environment completely (`os.environ` is not
+  inherited) and the supervision variables are added/overwritten. Results are
+  read only from the result file: it must be a regular file (symlink, FIFO,
+  device, Windows reparse point, oversized file over the protocol limit,
+  non-UTF-8 and duplicate JSON keys are rejected), and only a complete file
+  whose schema version, run id and batch/workers condition match is adopted.
+  Partial, stale, mismatched, invalid, non-zero-exit and ok-with-error results
+  are rejected; a stale file already present at the result path is cleared
+  before spawning. The result path is made absolute by resolving only its
+  parent directory and keeping the final component: an existing symlink at that
+  path is unlinked itself (never its target), and a symlink created later is
+  rejected. `SupervisionResult.adopted` validates status ok, payload schema,
+  returncode 0 (integer), recovered true (bool) and empty problems; an ok
+  payload carrying an error is not adopted. A per-condition timeout terminates the child, waits for the
+  caller-supplied grace period and then kills it, returning a timeout failure.
+  Cancellation terminates the child, removes the result file and returns no
+  payload; recovery failure on timeout or cancellation is reported in
+  `problems`, with `recovered=False` and the pid when known. The clock returning
+  NaN/infinity or raising falls to timeout without infinite waiting, and any
+  exception after spawn (including KeyboardInterrupt) stops the child, removes
+  the result file and re-raises. On POSIX the supervisor captures the process
+  group at spawn (for `subprocess.Popen` handles) only when pgid equals the
+  child pid; a custom `spawn` that ignores the supervision kwargs and lands in
+  another process group, or that reaps the child before returning so pgid
+  cannot be verified, gets no group signalling (direct child only): problems
+  records that group signalling is disabled, `recovered` becomes false, the
+  result is not adopted, and the sweep aborts instead of continuing with a
+  possibly leftover descendant. A non-Popen wrapper handle is supervised by
+  direct-child operations only and has no process-group guarantee; production
+  spawn implementations should return `subprocess.Popen`. It sends SIGTERM to the group and SIGKILL after the
+  grace period on timeout/cancel, and also drains/kills leftover group members
+  after a child exits; a normal exit that leaves descendants in the captured
+  group is invalid (not adopted). This group check is limited to descendants
+  that stay in the captured process group: a grandchild that leaves via
+  setsid/setpgid is not detected and its exit may still be ok. When the
+  supervisor is a subreaper, zombie grandchildren can keep the group-liveness
+  check succeeding and consume grace+recovery (fail-safe, no orphan escape).
+  On Windows only the direct child is terminated/killed: descendant/process-tree
+  cleanup is not guaranteed (no Job Object integration). The child contract is
+  not to create grandchildren; the supervisor does not prevent that on Windows.
+  The `spawn` contract requires honouring the supervision kwargs
+  (start_new_session on POSIX, creationflags on Windows, shell, env, cwd,
+  stdin/stdout/stderr), returning immediately without waiting for/reaping the
+  child (otherwise pgid verification fails and the result is not adopted), and
+  if spawn raises after creating the child the spawn implementation must clean
+  the child up (the supervisor never receives a handle).
+  `write_supervision_result` writes a validated result file atomically.
+  `run_calibration_sweep` takes a caller-supplied measurement callable (the
+  engine does not acquire, compose or validate material), sweeps ascending from
+  the smallest condition with caller-supplied step and ceiling values (the
+  ceiling is an upper bound; it is measured only when a step lands on it, and
+  each step must not exceed its ceiling), prunes a failed condition and every
+  condition at or above it while continuing with the rest, stops as undetermined
+  without a payload when the caller-supplied budget is exceeded (a non-finite or
+  raising clock counts as exceeded), and returns a payload only after the
+  calibration save gate (synthetic compositions require full verification;
+  safe-side fallback takes priority over full verification). An ok mapping or
+  child result carrying any present non-None error (including an empty string),
+  an ok supervision result with a non-zero/missing return code, and an
+  unrecovered child are failures; `failed` must be a real bool (non-bool fails),
+  and an unrecovered process aborts the sweep with no payload. A POSIX pgid
+  mismatch or unverifiable group on a normal-exit child returns status ok with
+  group problems, `recovered=False` and `adopted=False`, so the sweep records a
+  failure/prunes instead of adopting it. `max_batch` can only
+  tighten (never loosen) `context.max_batch`; a fixed batch dimension is
+  resolved against the context first. A `rejected` sweep result exposes an
+  undetermined selection (not adopted) and no payload. Timeouts,
+  grace/recovery bounds, poll interval, budget, step and ceiling values are
+  validated arguments without fixed numeric defaults.
 ### Not guaranteed
 
 - Any name not listed above. In particular `tagger_engine.text_io` as a whole,
   every underscore-prefixed name, and any submodule import other than the layer
-  B names listed for `tagger_engine.providers` (other submodules are internal
-  and may be renamed at any time).
+  B names listed for `tagger_engine.providers`,
+  `tagger_engine.calibration` and `tagger_engine.calibration_sweep` (other
+  submodules are internal and may be renamed at any time).
 - These names are not part of either layer and are **no longer in `__all__`**:
   `DEFAULT_CHARACTER_THRESHOLD`, `DEFAULT_TAG_OUTPUT_CAP`,
   `flatten_alpha_to_rgb`, `make_cpu_session_options`,
@@ -1107,7 +1274,7 @@ CHANGELOG entry.
   re-exporting them at the package root); import them from the submodule that
   defines them (`tagger_engine.core`, `tagger_engine.registry`) if needed.
   They stay unguaranteed there — the submodule itself may change. `__all__`
-  now holds 55 names: the layer A and layer B surface only.
+  now holds 84 names: the layer A and layer B surface only.
 
 ### Behaviour contract
 

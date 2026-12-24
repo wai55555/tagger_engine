@@ -870,19 +870,152 @@ float/float16/double/整数/bool を許容、活性化は `sigmoid` と `none` �
 - `tagger_engine.providers` から: `gpu_runtime_dir`, `gpu_runtime_ready`,
   `gpu_runtime_partial`, `route_from_vendor_ids`, `resolve_runtime_route`,
   `prompt_kind_for_device`, `enumerate_gpu_vendor_ids`, `has_nvidia_gpu`。
-
+- 較正コア（`tagger_engine.calibration` から再輸出）:
+  `CALIBRATION_SCHEMA_VERSION`, `CALIBRATION_MATERIAL_SOURCES`
+  （`original` / `augmented` / `synthetic` / `mixed` / `unknown`）,
+  `CALIBRATION_COMPOSITIONS`（`measured` / `synthetic` / `safe_fallback`）,
+  `CalibrationValues`, `CalibrationSample`, `CalibrationSelection`,
+  `CalibrationAutoResolution`, `CalibrationContext`, `CalibrationApplication`,
+  `CalibrationTransition`, `select_calibration`, `resolve_auto_calibration`,
+  `resolve_batch_workers_with_calibration`, `calibration_payload_problems`,
+  `calibration_save_problems`, `make_calibration_payload`,
+  `serialize_calibration`, `deserialize_calibration`, `apply_calibration`,
+  `calibration_proposal_suppressed`, `transition_calibration_storage`。
+  `resolve_auto_calibration` と `resolve_batch_workers_with_calibration` の
+  `provider_class` は `classify_provider` の語彙（`"gpu"` / `"cpu"`）を渡します。
+  それ以外（`"directml"` など）は表引き失敗として扱います。安全側候補を採用
+  するのは表引きの結果を必要とする自動項目がある場合だけで、明示設定と較正値で
+  両項目が埋まっていれば（固定次元も無ければ）安全側へは倒さず `reason` は
+  `ok` です。候補選択は
+  batch 1〜64・workers 1〜16 のクランプ範囲内のサンプルだけを見て、範囲外
+  サンプルはクランプせず除外します。サンプルは `CalibrationSample` または
+  Mapping で、認めるキーは `batch` / `workers` / `throughput` / `failed` です。
+  成功サンプルの Mapping にそれ以外のキー（`cancelled` や `error` など）がある
+  場合は不正サンプルとして除外します。失敗・キャンセル・エラーは `failed` の
+  真値で表し（`True`・`1`・非空文字列・真値判定が例外を投げる値も失敗とする
+  fail-closed）、失敗サンプルの Mapping は診断キー（`error` など）が付いていても
+  条件が妥当なら失敗条件として記録し、失敗条件とその条件以上（batch/workers の
+  両方が同じか大きい）を除外します。同一条件の重複計測は最大スループットへ集約し、
+  失敗が 1 件でもある条件は失敗として扱います。採用は、呼び出し側が渡す割合
+  （値域検証あり）で最大スループットの膝点に届く最小構成です（判定不能では
+  採用しません）。固定 batch 次元はモデル宣言上限より優先し（上限を超える固定
+  次元も保持）、明示設定・較正値・表引きよりも優先します。固定次元が無いときは
+  モデル宣言上限が自動値と明示値をクランプします。表引きの結果を必要とする
+  自動項目があり、表引きが失敗した場合は安全側候補（`batch=1, workers=1`、
+  固定次元時は `batch=固定次元, workers=1`）を全体確認なしで採用します。
+  明示設定と較正値で両項目が埋まっていれば安全側へは倒さず `reason` は `ok` です。解決結果の `reason` は `ok` / `table_failed_safe`、
+  `batch_source` / `workers_source` は `fixed` / `explicit` / `calibration` /
+  `table` / `safe_fallback` です。保存形式は必須のスキーマ版、アプリ、モデル
+  同一性、実効 provider、onnx_threads、材料の出所区分、batch、workers、構成区分、
+  全体確認有無を持ちます。未知キー・版欠落・未来版・範囲外・NaN/無限大・数値で
+  あるべき位置の bool/文字列・符号化できない文字列（孤立サロゲート）・宣言上限
+  超え（固定次元なし）・固定次元と矛盾する値は適用せず表引きへ戻します。モデル
+  同一性・実効 provider・onnx_threads・固定次元との batch 不一致は旧結果を
+  無効化し、`max_batch` の変更は保存済み batch が新しい上限を超える場合（かつ
+  固定次元が無い場合）だけ、材料の出所区分の変更は context が指定したときだけ
+  無効化します。合成構成は全体確認が通るまで保存しません。`safe_fallback` は
+  全体確認を要求しませんが、安全側候補の定義（workers=1、batch 1 または文脈の
+  固定次元）と一致する場合だけ保存・適用します。固定次元は
+  `context.fixed_batch_dim` からのみ分かるため、固定次元の `safe_fallback`
+  （`batch=固定次元, workers=1`）は context を渡したときだけ保存・適用・提案
+  抑止を通ります（context 省略時は `batch=1, workers=1` のみ）。
+  `calibration_payload_problems`、`calibration_save_problems`、
+  `serialize_calibration`、`apply_calibration`、`calibration_proposal_suppressed`、
+  `transition_calibration_storage` は dict とその JSON 文字列の両方を受け取り、
+  解釈不能・深すぎる入れ子・意味的に不正な入力は不適用に倒します（遷移の
+  payload は常に dict で返します）。`calibration_payload_problems`、
+  `calibration_save_problems`、`serialize_calibration`、
+  `calibration_proposal_suppressed` は `context=None` を条件照合の省略として
+  扱い、`apply_calibration` と `transition_calibration_storage` は実
+  `CalibrationContext` を必須として `None` や非 context を problems 付きの
+  不適用・dropped に倒します。`serialize_calibration` は文字列入力を解釈
+  して dict を直列化するため二重エンコードしません。`deserialize_calibration` は
+  JSON テキストを受け取ります。`make_calibration_payload` と
+  `deserialize_calibration` は形式検証のみで保存可能を意味しません（保存ゲートは
+  `calibration_save_problems` または `serialize_calibration`）。注入する較正値は
+  明示設定と区別する `CalibrationValues` 型で渡し、自動（0）の項目にだけ効きます
+  （片側 `None` は項目ごとに表引きへフォールバック）。明示設定は較正値で
+  上書きしません（固定 batch 次元は別のより高優先の制約で、明示 batch も上書き
+  します）。提案抑止は有効な保存結果（dict または JSON 文字列）または明示設定に
+  よる純粋判定です。保存層の遷移は再較正失敗時に条件が変わっていない旧有効結果
+  だけを保持します。較正が失敗・キャンセル・判定不能だったときは呼び出し側が
+  `new=None` を渡します（`safe_fallback` などの代替 payload を渡すと正当な新結果
+  として旧結果を上書きします）。
+- 較正の子プロセス監督と掃引（`tagger_engine.calibration_sweep` から再輸出）:
+  `SUPERVISION_SCHEMA_VERSION`, `SweepCondition`, `SweepResult`,
+  `SupervisionResult`, `supervision_payload_problems`,
+  `write_supervision_result`, `run_supervised_condition`,
+  `run_calibration_sweep`。`run_supervised_condition` は子プロセスを1つ起動し
+  （シェル・補助プロセスなし、標準入出力・標準エラーは DEVNULL）、呼び出し側が
+  一意に発行する実行識別子・絶対化した結果パス・batch/workers 条件を環境変数で
+  渡します（`run_id` は実行ごとに一意、`result_path` は同時実行で共有しない排他
+  パスが契約）。`env` を指定した場合は環境を丸ごと置換し（`os.environ` を継承
+  しない）、監督用の環境変数を上書き付与します。結果は結果ファイルだけから読み、
+  通常ファイルであること（symlink・FIFO・デバイス・Windows の reparse point・
+  プロトコル上限超過・非 UTF-8・重複 JSON キーは拒否）と、スキーマ版・実行
+  識別子・batch/workers 条件が一致し complete であることを要求します。部分結果・
+  古い結果・識別子不一致・不正結果・非ゼロ終了・error 付き ok 結果は採用せず、
+  結果パスに残る古いファイルは起動前に削除します。結果パスは親ディレクトリだけ
+  解決して最終名を保持した絶対パスにし、そこに既存の symlink があればリンク自体
+  だけを削除してリンク先実ファイルは保持します（後から作られた symlink は拒否）。
+  `SupervisionResult.adopted` は status ok・payload スキーマ・returncode 0（整数）・
+  recovered true（bool）・problems 空を検証し、error を伴う ok payload は採用
+  しません。条件単位タイムアウトは子を
+  terminate し、呼び出し側指定の余裕幅後に kill してタイムアウト失敗を返します。
+  キャンセルは子を終了させ結果ファイルを消して payload を返さず、タイムアウト・
+  キャンセルで回収できなかった場合は problems に明記し `recovered=False` と
+  分かる場合は pid を返します。時計が NaN/無限大を返す／例外を投げる場合も無限
+  待ちせずタイムアウトへ倒し、spawn 後の例外（KeyboardInterrupt を含む）でも子を
+  止めて結果ファイルを消してから再送出します。POSIX では spawn が返す `subprocess.Popen` について、spawn 時にプロセス
+  グループを捕捉しますが採用するのは pgid == 子 pid の場合だけです。監督 kwargs を
+  無視して別グループに入ったカスタム `spawn` や、子を wait して回収してから返す
+  `spawn`（pgid 検証不能）ではグループ信号を使わず直接の子のみを終了し、problems
+  にグループ信号無効を明記、`recovered=False`・不採用として掃引を中断します。
+  実 Popen でないラッパーハンドルは直接の子のみでプロセスグループ保証なしです。
+  本番の spawn は `subprocess.Popen` を返す契約です。
+  タイムアウト・キャンセル時は
+  グループへ SIGTERM → 余裕幅後 SIGKILL を行い、リーダー終了後もグループ残存を
+  確認して終了・回収します。正常終了でも捕捉グループに子孫が残っていれば終了
+  させたうえで invalid（不採用）にします。このグループ検査は捕捉したプロセス
+  グループに残る子孫だけが対象で、setsid/setpgid でグループを離脱した孫は検出
+  できず ok になり得ます。監督者が subreaper の場合、死んだ孫がゾンビとして
+  グループに残りグループ生存確認が成功し続けて grace+recovery を使い切ることが
+  あります（fail-safe 側で孤児化はしません）。Windows は直接の子の terminate/kill
+  のみで、孫プロセスを含むツリー終了は保証しません（Job Object 未導入）。子は
+  孫プロセスを作らない契約ですが Windows では監督側で防止しません。`spawn` は
+  監督 kwargs（POSIX の start_new_session、Windows の creationflags、shell・env・
+  cwd・stdin/stdout/stderr）を遵守し、子を待たず回収せずに返す契約です（子を
+  wait/回収すると pgid 検証不能として不採用）。子生成後に spawn 自身が例外を投げる
+  場合は spawn 側が子を後始末します（監督者はハンドルを受け取れません）。
+  `write_supervision_result` は検証済み結果ファイルを原子的に
+  書きます。`run_calibration_sweep` は呼び出し側が渡す測定 callable を受け
+  （材料の取得・構成・検証はエンジンが行わない）、呼び出し側指定の刻み・天井で
+  最小条件から昇順に掃引します（天井は上限で、刻みが一致した点だけを測る。刻みは
+  天井以下であること）。失敗条件とその条件以上を除外して残りで継続し、予算超過
+  （時計が非有限・例外の場合を含む）は判定不能として payload を返さず、較正の
+  保存ゲートを通った payload だけを返します（合成構成は全体確認必須、安全側採用は
+  全体確認より優先）。キーが存在して非 None の error（空文字を含む）が付いた ok
+  Mapping／子結果、非ゼロまたは欠落した returncode の ok 監督結果、回収不能な子は
+  失敗として扱い、`failed` は真の bool のみ受理します（非 bool は失敗）。回収不能時
+  は掃引を payload なしで中断します。POSIX の pgid 不一致・pgid 検証不能で正常終了
+  した子は status ok にグループの問題と `recovered=False`・`adopted=False` が付き、
+  掃引では失敗として剪定されます。`max_batch` は `context.max_batch` を緩めず締める方向
+  のみ有効です。`rejected` の掃引結果は判定不能な選択（不採用）と payload なしを
+  返します。タイムアウト・余裕幅・回収上限・ポーリング間隔・予算・刻み・天井は
+  固定既定値を持たない検証済み引数です。
 ### 保証外
 
 - 上記以外の名前。特に `tagger_engine.text_io` 全体、アンダースコア始まりの全名前、
-  `tagger_engine.providers` の Layer B 名以外のサブモジュール import は内部実装で
-  予告なく改名され得ます。
+  `tagger_engine.providers`・`tagger_engine.calibration`・
+  `tagger_engine.calibration_sweep` の Layer B 名以外のサブモジュール import は
+  内部実装で予告なく改名され得ます。
 - 次の名前はどちらの層にも含まれず **`__all__` からも削除済み**です:
   `DEFAULT_CHARACTER_THRESHOLD`, `DEFAULT_TAG_OUTPUT_CAP`,
   `flatten_alpha_to_rgb`, `make_cpu_session_options`,
   `normalize_hidden_onnx_value`, `pixai_fallback_entry`, `resampling_filter`。
   0.2.0 で `__all__` から外し、パッケージルート再輸出も止めました。必要なら定義
   サブモジュール（`tagger_engine.core`, `tagger_engine.registry`）から import
-  しますが、そこでも非保証です。`__all__` は現在55名（Layer A/B のみ）。
+  しますが、そこでも非保証です。`__all__` は現在84名（Layer A/B のみ）。
 
 ### 振る舞い契約
 

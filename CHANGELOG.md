@@ -6,6 +6,212 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Calibration core (Layer B, re-exported at the package root from
+  `tagger_engine.calibration`): knee-point candidate selection with explicit
+  clamp ranges, model-declared batch cap, fixed batch dimension, failure
+  pruning, and safe-side adoption when the table lookup fails; a per-app
+  calibration schema with a required schema version, material source category,
+  effective provider and onnx_threads invalidation keys, invalid-value rejection
+  with table fallback, and a full-confirmation save gate for synthetic
+  compositions; calibration injection into automatic settings without
+  overwriting explicit settings; a pure proposal-suppression decision; and a
+  storage transition that keeps the old valid result on recalibration failure
+  only while it remains valid for the current conditions. No material-dependent
+  sample acquisition or measurement values are included.
+- 較正コア（層B、`tagger_engine.calibration` からパッケージルートへ再輸出）:
+  明示クランプ範囲・モデル宣言 batch 上限・固定 batch 次元・失敗条件の除外を
+  守った膝点候補選択と、表引き失敗時の安全側候補採用。アプリごとの保存
+  スキーマ（必須スキーマ版、材料の出所区分、実効 provider、onnx_threads の
+  無効化キー、不正値の拒否と表引きフォールバック、合成構成の全体確認保存
+  ゲート）。明示設定を上書きせず自動項目にだけ効く較正値注入、有効な保存結果
+  または明示設定による提案抑止の純粋判定、再較正失敗時に条件が変わっていない
+  旧有効結果だけを保持する保存層の遷移。材料依存のサンプル取得や実測値は
+  含みません。
+
+- Child process supervision and sweep orchestration (Layer B): added
+  `SUPERVISION_SCHEMA_VERSION`, `SweepCondition`, `SweepResult`,
+  `SupervisionResult`, `supervision_payload_problems`,
+  `write_supervision_result`, `run_supervised_condition` and
+  `run_calibration_sweep`. The supervisor passes a unique run identifier, an
+  absolute result path and condition by environment (`env` replaces the
+  environment completely when supplied), reads results only from a regular
+  result file (stdout/stderr discarded; symlink/FIFO/device/reparse point,
+  oversized, non-UTF-8 and duplicate JSON keys rejected), rejects partial,
+  stale, mismatched, invalid, non-zero-exit and ok-with-error results, enforces
+  per-condition timeouts, cancel termination without saving, bounded recovery
+  waits, finite-clock checks and cleanup on exceptions including
+  KeyboardInterrupt. POSIX captures the process group at spawn, terminates and
+  kills the group on timeout/cancel and drains leftover group members after
+  child exit (leftover descendants make the result invalid); Windows only
+  terminates the direct child and does not guarantee process-tree cleanup (no
+  Job Object integration). The sweep takes a caller-supplied measurement
+  callable, sweeps ascending from the smallest condition, prunes failed
+  conditions and all conditions at or above them while continuing, treats
+  non-empty-error ok results, non-zero-returncode ok supervision results and
+  unrecovered children as failures (unrecovered aborts without payload), stops
+  as undetermined without a payload when the budget is exceeded (non-finite
+  clock counts as exceeded), only tightens `context.max_batch`, requires step
+  values not exceeding ceilings (ceilings are upper bounds), clears the
+  selection on rejected results, and returns a payload only after the
+  calibration save gate (synthetic requires full verification; safe-side
+  fallback takes priority). The result path resolves only its parent directory
+  and keeps the final component (an existing symlink is unlinked itself, never
+  its target), POSIX process-group signalling is used only when pgid equals the
+  child pid (otherwise direct-child signalling only is recorded in problems),
+  the spawn contract requires honouring supervision kwargs (including
+  creationflags on Windows), returning without reaping the child, and cleaning
+  up if spawn raises after child creation. POSIX group signalling is disabled
+  (with recovered=False and sweep abort) when pgid cannot be verified, including
+  a reaped child returned by spawn; a non-Popen wrapper has no process-group
+  guarantee. The docs note that setsid/setpgid escapees are not detected while
+  zombie grandchildren under a subreaper remain visible to group-liveness checks
+  and may consume grace+recovery (fail-safe, no orphan escape). `failed`
+  requires a bool in mappings/samples, `recovered`/`returncode` are type-strict,
+  and `adopted` validates the payload including identity fields (ok+error and
+  ok with empty-string error are not adopted).
+  Steps, ceilings, timeout/grace/recovery/poll and budget are required
+  validated arguments with no fixed numeric defaults. No material acquisition,
+  real-image extraction, measured values or UI were added.
+- 子プロセス監督と掃引オーケストレーション（層B）: `SUPERVISION_SCHEMA_VERSION`、
+  `SweepCondition`、`SweepResult`、`SupervisionResult`、
+  `supervision_payload_problems`、`write_supervision_result`、
+  `run_supervised_condition`、`run_calibration_sweep` を追加。監督は一意な実行
+  識別子・絶対化した結果パス・条件を環境変数で渡し（`env` 指定時は環境を丸ごと
+  置換）、通常ファイルの結果だけを読んで標準出力・標準エラーは捨てます
+  （symlink・FIFO・デバイス・reparse point・上限超過・非 UTF-8・重複 JSON キーは
+  拒否）。部分結果・古い結果・識別子不一致・不正結果・非ゼロ終了・error 付き ok
+  結果を採用せず、条件単位タイムアウト、キャンセル時の終了と非保存、回収待ち
+  上限、時計の有限性チェック、KeyboardInterrupt を含む例外時の子停止と後始末を
+  実装しました。POSIX は spawn 時にプロセスグループを捕捉し、タイムアウト・
+  キャンセル時にグループを terminate/kill し、子終了後の残存グループも回収します
+  （残存した正常終了は invalid）。Windows は直接の子のみ終了し、ツリー終了は
+  保証しません（Job Object 未導入）。掃引は呼び出し側の測定 callable を受け、
+  最小条件から昇順に掃引し、失敗条件とその条件以上を除外して継続し、error 付き
+  ok 結果・非ゼロ returncode の ok 監督結果・回収不能な子を失敗として扱い
+  （回収不能は payload なしで中断）、予算超過（時計が非有限を含む）は判定不能と
+  して payload を返さず、`context.max_batch` は締める方向のみ、刻みは天井以下を
+  要求（天井は上限）、rejected では選択を不採用にし、較正の保存ゲートを通った
+  payload だけを返します（合成構成は全体確認必須、安全側採用は全体確認より優先）。
+  結果パスは親ディレクトリだけ解決して最終名を保持し（既存 symlink はリンク自体
+  のみ削除してリンク先を保持）、POSIX のプロセスグループ信号は pgid == 子 pid の
+  場合だけ使用し（不一致時は直接の子のみ＋problems に明記）、`spawn` は監督
+  kwargs（Windows の creationflags を含む）の遵守・子を回収せず返すこと・子生成後
+  例外時の spawn 側後始末を契約とし、pgid 検証不能（回収済みの子を含む）では
+  グループ信号を無効化して `recovered=False`・掃引中断に倒し、実 Popen でない
+  ラッパーはプロセスグループ保証なしとしました。setsid/setpgid で離脱した孫は
+  検出できず、subreaper 下のゾンビ孫はグループ生存確認に残り grace+recovery を
+  使い切ることがある（fail-safe で孤児化なし）旨を文書化しました。`failed` は
+  Mapping/サンプルとも bool 必須、`recovered`/`returncode` は型厳密、`adopted` は
+  識別子フィールドを含む payload 検証を行い ok+error と空文字 error を不採用に
+  します。
+  刻み・
+  天井・タイムアウト・余裕幅・回収上限・ポーリング間隔・予算は固定既定値のない
+  必須の検証済み引数です。材料の取得・実画像抽出・実測値・UI は追加していません。
+
+### Fixed
+
+- Calibration core hardening: `safe_fallback` saved/applied values must match the
+  safe-side candidate definition (workers=1, batch=1 or the fixed batch
+  dimension); failed sample flags are judged by truthiness (fail-closed), not
+  only `True`; deeply nested JSON and huge integer inputs no longer leak
+  `RecursionError`/`OverflowError` and fall back to not-applied; JSON string
+  payloads are accepted consistently at every calibration entry point (including
+  storage transitions and proposal suppression); a fixed batch dimension takes
+  precedence over the declared `max_batch` across selection, resolution and
+  validation; unknown payload keys are rejected; the material source and
+  composition vocabularies are exported and documented; resolution source/reason
+  values are unified (`fixed`, `ok`, `table_failed_safe`). Tests cover the knee
+  minimum/threshold properties, one-sided `None` calibration values, all
+  material source categories, and frozen public signatures/defaults.
+- 較正コアの堅牢化: `safe_fallback` は安全側候補の定義（workers=1、batch=1
+  または固定 batch 次元）に一致する値だけを保存・適用する。失敗サンプルの
+  フラグは `True` だけでなく真値で判定する（fail-closed）。深い入れ子の JSON と
+  巨大整数入力で `RecursionError` / `OverflowError` を漏らさず不適用へ倒す。
+  JSON 文字列 payload を全入口（保存層遷移・提案抑止を含む）で一貫して受け取る。
+  固定 batch 次元を選択・解決・検証の全経路で宣言 `max_batch` より優先する。
+  未知キー付き payload を拒否する。材料の出所区分と構成区分の語彙を輸出し
+  文書化する。解決結果の source / reason を統一する（`fixed`、`ok`、
+  `table_failed_safe`）。膝点の最小性・閾値到達、片側 `None` の較正値、全材料
+  出所区分、公開署名・既定値の固定テストを追加。
+
+- Calibration payload and contract fixes: `serialize_calibration` now parses a
+  JSON string payload and serializes the dict (no double encoding); lone
+  surrogates are rejected by validation and by serialization; sample mappings
+  accept only `batch`/`workers`/`throughput`/`failed`: a successful mapping
+  sample with other keys is invalid and excluded, while a failed mapping sample
+  with a valid condition and a truthy `failed` value is still recorded as a
+  failed condition even with diagnostic keys (failure/cancellation/error are
+  represented by a truthy `failed` value including values whose truthiness
+  raises); fixed-dimension
+  `safe_fallback` (batch=fixed dimension, workers=1) requires a context;
+  resolution documents the `provider_class` vocabulary (`gpu`/`cpu` from
+  `classify_provider`); storage transitions document passing `new=None` on
+  failed/cancelled/undetermined recalibration; README wording for out-of-range
+  samples (excluded, not clamped), `max_batch` invalidation scope and explicit
+  settings versus fixed dimensions was aligned with the implementation. Tests
+  pin the knee minimum/threshold properties with non-vacuous coverage counters,
+  raising truthiness, unknown sample keys, fixed-dimension safe fallback,
+  surrogate rejection, deep nesting at every entry point, serialize round-trips
+  and result dataclass signatures.
+- 較正 payload と契約の修正: `serialize_calibration` は JSON 文字列入力を解釈
+  して dict を直列化する（二重エンコードしない）。孤立サロゲートは検証と
+  直列化で拒否する。Mapping サンプルが認めるキーは `batch` / `workers` /
+  `throughput` / `failed` だけ（成功サンプルに他のキーがあれば不正として除外し、
+  失敗サンプルは条件が妥当で `failed` が真値なら診断キーが付いていても失敗条件
+  として記録する。失敗・キャンセル・エラーは `failed` の真値で表し、真値判定が
+  例外を投げる値も失敗）。固定次元の `safe_fallback`（batch=固定次元、workers=1）は context
+  が必要。解決系の `provider_class` 語彙（`classify_provider` の `gpu`/`cpu`）
+  を文書化。保存層の遷移は再較正の失敗・キャンセル・判定不能時に `new=None`
+  を渡す規約を文書化。README の範囲外サンプル（クランプせず除外）、
+  `max_batch` 無効化の範囲、明示設定と固定次元の関係の記述を実装に合わせた。
+  膝点の最小性・閾値到達の非空転カウンタ、真値判定の例外、未知サンプル
+  キー、固定次元の安全側フォールバック、サロゲート拒否、全入口の深い入れ子、
+  serialize 往復、結果 dataclass の署名をテストで固定。
+
+- Calibration failed-sample pruning and diagnostics fixes: a failed mapping
+  sample with a valid condition is recorded as a failed condition even when
+  unknown diagnostic keys (such as `error`) are present, so it still prunes its
+  own condition and every condition at or above it; successful mapping samples
+  with unknown keys remain excluded. Unknown key names in diagnostics are
+  ASCII-escaped (lone surrogates never make problem or error messages
+  unencodable), including unknown keys whose `str` raises. A
+  non-`CalibrationContext` context never leaks `AttributeError`:
+  `calibration_payload_problems`, `calibration_save_problems`,
+  `serialize_calibration` and `calibration_proposal_suppressed` return problems
+  or `ValueError`; `apply_calibration` and `transition_calibration_storage`
+  require a real `CalibrationContext` and treat `None` or any non-context value
+  as not-applied / dropped for measured and `safe_fallback` payloads (the other
+  four entry points keep `context=None` as omitting the condition check).
+  Unreadable mappings are diagnosed without leaking exceptions.
+  README/docstrings/CHANGELOG wording was
+  aligned (provider_class applies to the resolve functions only, safe-side
+  fallback only for automatic items needing the table result, safe-side
+  candidate `batch`, fixed-dimension candidate spelling). Tests pin failed
+  samples with unknown keys versus successful ones, surrogate unknown keys,
+  non-context objects at every entry point, and dataclass frozen/field-order/
+  defaults/kw_only shape for the result types.
+- 較正の失敗サンプル剪定と診断の修正: 失敗サンプルの Mapping は条件が妥当なら
+  未知の診断キー（`error` など）が付いていても失敗条件として記録し、その条件
+  自身と条件以上の全構成を剪定します。成功サンプルの Mapping の未知キーは引き
+  続き除外します。診断に現れる未知キー名は ASCII エスケープし、孤立サロゲート
+  が問題・エラー文字列を符号化不能にしません。
+  `CalibrationContext` でない context（`None` を含み、`str` が例外を投げる未知
+  キー名や読めない Mapping も例外を漏らさず診断）は `AttributeError` を漏らし
+  ません。`calibration_payload_problems`、`calibration_save_problems`、
+  `serialize_calibration`、`calibration_proposal_suppressed` は problems
+  （serialize は `ValueError`）を返し、`apply_calibration` と
+  `transition_calibration_storage` は実 `CalibrationContext` を必須として
+  `None`・非 context を measured / `safe_fallback` の両 payload で不適用・
+  dropped に倒します（残り4入口は `context=None` を条件照合の省略として維持）。
+  README・
+  docstring・CHANGELOG の記述を合わせました（`provider_class` は解決系のみ、
+  安全側フォールバックは表引き結果を必要とする自動項目のみ、安全側候補の
+  `batch`、固定次元候補の表記）。未知キー付き失敗サンプルと成功サンプル、
+  サロゲートの未知キー、全入口の非 context オブジェクト、結果型 dataclass の
+  frozen・フィールド順・既定値・kw_only をテストで固定します。
+
 ## [0.4.2] - 2026-12-21
 
 ### Added

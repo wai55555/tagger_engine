@@ -97,15 +97,44 @@ LAYER_A_CAPTIONER_ATTRIBUTES = frozenset({
 
 # 層B: 配布統合API（モジュール直下）。
 LAYER_B = frozenset({
+    "CALIBRATION_COMPOSITIONS",
+    "CALIBRATION_MATERIAL_SOURCES",
+    "CALIBRATION_SCHEMA_VERSION",
+    "CalibrationApplication",
+    "CalibrationAutoResolution",
+    "CalibrationContext",
+    "CalibrationSample",
+    "CalibrationSelection",
+    "CalibrationTransition",
+    "CalibrationValues",
     "GPU_PROVIDER_NAMES",
+    "SUPERVISION_SCHEMA_VERSION",
+    "SweepCondition",
+    "SweepResult",
+    "SupervisionResult",
+    "apply_calibration",
+    "calibration_payload_problems",
+    "calibration_proposal_suppressed",
+    "calibration_save_problems",
     "classify_provider",
+    "deserialize_calibration",
     "last_runtime_fallback_reason",
+    "make_calibration_payload",
     "make_session",
     "preload_gpu_dlls",
     "prepare_failure_reason",
     "prepare_runtime",
+    "resolve_auto_calibration",
+    "resolve_batch_workers_with_calibration",
     "resolve_providers",
+    "run_calibration_sweep",
+    "run_supervised_condition",
+    "select_calibration",
+    "serialize_calibration",
     "set_default_base_dir",
+    "supervision_payload_problems",
+    "transition_calibration_storage",
+    "write_supervision_result",
 })
 
 # 層B のうち tagger_engine.providers 側で保証する名前。
@@ -180,7 +209,17 @@ NON_API_TOKENS = {
         "onnxruntime", "attention_mask", "input_ids", "inputs_embeds",
         "pixel_values", "cpu", "fstat",
     }),
-    "layer_b": frozenset({"base_dir", "models_root", "onnxruntime"}),
+    "layer_b": frozenset({
+        "base_dir", "models_root", "onnxruntime",
+        # 較正の語彙・フィールド名・引数名（API 名ではない）。
+        "None", "True", "augmented", "batch_source", "calibration", "explicit",
+        "fixed", "measured", "mixed", "ok", "original", "reason",
+        "safe_fallback", "synthetic", "table", "table_failed_safe", "unknown",
+        "workers_source",
+        "batch", "cancelled", "error", "failed", "max_batch",
+        "provider_class", "throughput", "workers",
+        "env", "problems", "recovered", "rejected", "result_path", "run_id", "spawn",
+    }),
     "not_guaranteed": frozenset({"__all__"}),
 }
 
@@ -250,7 +289,7 @@ def _captioner_member_exists(name: str) -> bool:
 def test_all_matches_the_declared_name_set():
     assert set(tagger_engine.__all__) == EXPECTED_ALL
     # 重複が混じると集合比較が通ってしまうため、並びの長さでも固定する。
-    assert len(tagger_engine.__all__) == len(EXPECTED_ALL) == 55
+    assert len(tagger_engine.__all__) == len(EXPECTED_ALL) == 84
     # 保証外名は __all__ に入らない（0.2.0 の整理）。
     assert sorted(UNGUARANTEED_BUT_IMPORTABLE & set(tagger_engine.__all__)) == []
 
