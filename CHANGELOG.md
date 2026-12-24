@@ -120,14 +120,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `load_calibration_material` and `fetch_calibration_material`.
   The generator deterministically creates 24 intentional calibration test charts
   (4 resolutions above 448px model input x 3 formats x 2 compression tiers,
-  16,977,003 bytes / 16.19 MiB total) with a versioned manifest containing
-  SHA256, format/resolution/compression composition, and visual targets
-  (color checker, grayscale wedge, resolution wedges, Siemens star, compression
-  texture, fine grain, grid, alignment bars). Decode cost (PIL open+load+RGB
-  convert, ms per megapixel) was measured against a local 88-image real set:
-  aggregate ratio mean 0.93x, median 1.09x, overall 0.93x, but per-format
-  ratios are 0.48x (JPEG, 2 real files), 1.44x (PNG, 82) and 0.74x (WebP, 4),
-  so format-wise decode-cost equivalence is not established or claimed.
+  13,353,282 bytes / 12.74 MiB total, chart algorithm version 2) with a
+  versioned manifest containing SHA256, format/resolution/compression
+  composition, and visual targets (color checker, grayscale wedge, resolution
+  wedges, Siemens star, compression texture, fine grain, grid, alignment bars).
+  Format compression and chart complexity were rebalanced for decode-cost
+  equivalence: JPEG quality 74/78 progressive 4:4:4 (grain 0.30), PNG
+  compress_level 8/9 (grain 0.14), WebP lossless and quality 98 (grain 0.50),
+  keeping 8 JPEG / 8 PNG / 8 WebP and shared resolutions/variants. Decode cost
+  (PIL open+load+RGB convert, ms per megapixel) was measured against the same
+  local 88-image real set: representative per-format median ratios 0.97x
+  (JPEG, 2 real files), 1.13x (PNG, 82) and 1.01x (WebP, 4), aggregate median
+  1.13x / mean 1.08x / total 1.08x; over five runs the per-format median ratios
+  were JPEG 0.97x (0.94x-0.98x), PNG 1.14x (1.13x-1.16x), WebP 0.99x
+  (0.95x-1.01x) and overall 1.14x (1.13x-1.16x), all within 0.8x-1.25x. The
+  intended workload is the mixed-format chart set averaged over its format
+  composition, documented in README.
   Retrieval enforces https-only manifest URLs (no query/fragment) and rejects
   redirects to non-https URLs in the default opener (https-to-https redirects
   are allowed), safe ASCII file names, declared file count/file/total byte
@@ -163,14 +171,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `verify_material_files`、`generate_calibration_charts`、
   `load_calibration_material`、`fetch_calibration_material` を追加。生成器は
   意図を持った較正専用テストチャート 24 ファイル（448px 級入力より大きい
-  4 解像度 × 3 形式 × 2 圧縮、合計 16,977,003 バイト / 16.19 MiB）を決定論的に
-  生成し、版・SHA256・形式/解像度/圧縮構成を含むマニフェストを出します
-  （カラーチェッカー、グレースケール段階、解像度ウェッジ、ジーメンススター、
-  圧縮テクスチャ、微細グレイン、グリッド、位置合わせバー）。ローカル実画像
-  88 枚とのデコードコスト（PIL open+load+RGB convert、ms/Mpx）実測は全体比が
-  平均 0.93x・中央値 1.09x・総時間/総画素 0.93x ですが、形式別比は JPEG 0.48x
-  （実画像2枚）・PNG 1.44x（82枚）・WebP 0.74x（4枚）で形式別の同等性は成立
-  せず、同等とは主張しません。取得は manifest_url を https のみ（query/fragment
+  4 解像度 × 3 形式 × 2 圧縮、合計 13,353,282 バイト / 12.74 MiB、チャート
+  アルゴリズム版 2）を決定論的に生成し、版・SHA256・形式/解像度/圧縮構成を
+  含むマニフェストを出します（カラーチェッカー、グレースケール段階、解像度
+  ウェッジ、ジーメンススター、圧縮テクスチャ、微細グレイン、グリッド、位置合わせ
+  バー）。形式別のデコードコスト同等化のため圧縮とチャート複雑さを再配分し、
+  JPEG は quality 74/78 プログレッシブ 4:4:4（グレイン 0.30）、PNG は
+  compress_level 8/9（0.14）、WebP は lossless と quality 98（0.50）、形式
+  構成は 8 JPEG / 8 PNG / 8 WebP のまま解像度・variant を共通にしました。
+  同じローカル実画像 88 枚とのデコードコスト（PIL open+load+RGB convert、
+  ms/Mpx）実測は代表計測の形式別中央値比が JPEG 0.97x（実画像2枚）・PNG 1.13x
+  （82枚）・WebP 1.01x（4枚）、全体が中央値 1.13x・平均 1.08x・総時間/総画素
+  1.08x。5 回計測の中央値比は JPEG 0.97x（0.94x〜0.98x）・PNG 1.14x
+  （1.13x〜1.16x）・WebP 0.99x（0.95x〜1.01x）・全体 1.14x（1.13x〜1.16x）で、
+  すべて 0.8x〜1.25x 内です。想定ワークロードは形式構成の平均で効く前提である
+  旨を README に明記しました。取得は manifest_url を https のみ（query/fragment
   なし）とし、既定 opener は https 以外へのリダイレクトも拒否（https→https は
   許可）、ファイル名を安全な ASCII 名に限定し、宣言ファイル数・1ファイル・合計の
   上限（64 件・64 MiB・256 MiB）と読み込み中の上限打ち切り、既定 timeout（30

@@ -43,11 +43,12 @@ MANIFEST_URL = (
 def _small_specs() -> list[CalibrationChartSpec]:
     return [
         CalibrationChartSpec(width=128, height=96, format="JPEG",
-                             compression="jpeg_quality=70", variant=0),
+                             compression="jpeg_quality=74_progressive_444",
+                             variant=0),
         CalibrationChartSpec(width=128, height=96, format="PNG",
-                             compression="png_compress_level=1", variant=0),
+                             compression="png_compress_level=8", variant=0),
         CalibrationChartSpec(width=96, height=64, format="WEBP",
-                             compression="webp_quality=70", variant=1),
+                             compression="webp_lossless", variant=1),
     ]
 
 
@@ -78,6 +79,13 @@ def _server_from_release(
     return fetcher, calls, mapping
 
 
+@pytest.fixture(scope="module")
+def default_charts(tmp_path_factory):
+    """既定 24 ファイル構成をテストモジュールで 1 回だけ生成して共有する。"""
+    directory = tmp_path_factory.mktemp("default-charts")
+    return generate_calibration_charts(directory, version="1")
+
+
 # --- 公開面・副作用 ---------------------------------------------------------
 
 def test_material_names_are_reexported_and_import_has_no_side_effects(tmp_path):
@@ -95,7 +103,7 @@ def test_material_names_are_reexported_and_import_has_no_side_effects(tmp_path):
         assert getattr(tagger_engine, name) is getattr(material_module, name)
         assert name in tagger_engine.__all__
     assert MATERIAL_MANIFEST_SCHEMA_VERSION == 1
-    assert CHART_ALGORITHM_VERSION == 1
+    assert CHART_ALGORITHM_VERSION == 2
     assert CALIBRATION_MATERIAL_PROVENANCES == (
         "generated_test_charts", "extracted_real")
     assert material_source_for_provenance("generated_test_charts") == "synthetic"
@@ -132,16 +140,19 @@ def test_default_chart_specs_composition_table():
     by_format: dict[str, list[str]] = {}
     for spec in specs:
         by_format.setdefault(spec.format, []).append(spec.compression)
-    assert sorted(set(by_format["JPEG"])) == ["jpeg_quality=70", "jpeg_quality=92"]
+    assert sorted(set(by_format["JPEG"])) == [
+        "jpeg_quality=74_progressive_444", "jpeg_quality=78_progressive_444"]
     assert sorted(set(by_format["PNG"])) == [
-        "png_compress_level=1", "png_compress_level=9"]
-    assert sorted(set(by_format["WEBP"])) == ["webp_quality=70", "webp_quality=92"]
+        "png_compress_level=8", "png_compress_level=9"]
+    assert sorted(set(by_format["WEBP"])) == [
+        "webp_lossless", "webp_quality=98"]
 
 
 # --- 生成・決定論性・チャート設計 -------------------------------------------
 
-def test_generate_default_charts_manifest_and_verify(tmp_path):
-    material = generate_calibration_charts(tmp_path / "charts", version="1")
+def test_generate_default_charts_manifest_and_verify(default_charts):
+    material = default_charts
+    assert material.base_dir.name
     assert isinstance(material, CalibrationMaterial)
     assert material.version == "1"
     assert material.provenance == "generated_test_charts"
@@ -198,18 +209,18 @@ def test_generate_rejects_invalid_specs_and_version(tmp_path):
             tmp_path / "bad-spec", version="v1", specs=bad_specs)
     for kwargs in (
         {"width": 0, "height": 64, "format": "PNG",
-         "compression": "png_compress_level=1"},
+         "compression": "png_compress_level=8"},
         {"width": True, "height": 64, "format": "PNG",
-         "compression": "png_compress_level=1"},
+         "compression": "png_compress_level=8"},
         {"width": 64, "height": 9000, "format": "PNG",
-         "compression": "png_compress_level=1"},
+         "compression": "png_compress_level=8"},
         {"width": 64, "height": 64, "format": "GIF", "compression": "x"},
         {"width": 64, "height": 64, "format": "JPEG",
-         "compression": "png_compress_level=1"},
+         "compression": "png_compress_level=8"},
         {"width": 64, "height": 64, "format": "PNG",
-         "compression": "png_compress_level=1", "variant": -1},
+         "compression": "png_compress_level=8", "variant": -1},
         {"width": 64, "height": 64, "format": "PNG",
-         "compression": "png_compress_level=1", "variant": True},
+         "compression": "png_compress_level=8", "variant": True},
     ):
         with pytest.raises(ValueError):
             CalibrationChartSpec(**kwargs)
@@ -645,9 +656,10 @@ def test_default_chart_specs_is_exact_product():
     for variant, (width, height) in enumerate(
             ((640, 480), (1024, 768), (1280, 720), (1600, 1200))):
         for fmt, compressions in (
-            ("JPEG", ("jpeg_quality=70", "jpeg_quality=92")),
-            ("PNG", ("png_compress_level=1", "png_compress_level=9")),
-            ("WEBP", ("webp_quality=70", "webp_quality=92")),
+            ("JPEG", ("jpeg_quality=74_progressive_444",
+                      "jpeg_quality=78_progressive_444")),
+            ("PNG", ("png_compress_level=8", "png_compress_level=9")),
+            ("WEBP", ("webp_lossless", "webp_quality=98")),
         ):
             for compression in compressions:
                 expected.append((width, height, fmt, compression, variant))
@@ -656,9 +668,10 @@ def test_default_chart_specs_is_exact_product():
     assert len(specs) == 24
     from collections import Counter
     assert Counter(s.compression for s in specs) == {
-        "jpeg_quality=70": 4, "jpeg_quality=92": 4,
-        "png_compress_level=1": 4, "png_compress_level=9": 4,
-        "webp_quality=70": 4, "webp_quality=92": 4,
+        "jpeg_quality=74_progressive_444": 4,
+        "jpeg_quality=78_progressive_444": 4,
+        "png_compress_level=8": 4, "png_compress_level=9": 4,
+        "webp_lossless": 4, "webp_quality=98": 4,
     }
     assert Counter(s.variant for s in specs) == {0: 6, 1: 6, 2: 6, 3: 6}
 
@@ -692,7 +705,7 @@ def test_generated_material_rejects_non_default_composition(tmp_path):
     release = tmp_path / "release"
     one = [CalibrationChartSpec(
         width=128, height=96, format="PNG",
-        compression="png_compress_level=1", variant=0)]
+        compression="png_compress_level=8", variant=0)]
     material = generate_calibration_charts(
         release, version="v1", specs=one)
     # 生成自体は期待仕様明示で可能。
@@ -723,7 +736,7 @@ def test_generated_material_rejects_non_default_composition(tmp_path):
     # 期待仕様と違う内容は失敗。
     other = [CalibrationChartSpec(
         width=160, height=96, format="PNG",
-        compression="png_compress_level=1", variant=0)]
+        compression="png_compress_level=8", variant=0)]
     mismatch = fetch_calibration_material(
         manifest_url=MANIFEST_URL, version="v1",
         cache_dir=tmp_path / "cache3", fetcher=fetcher, expected_specs=other)
@@ -731,9 +744,8 @@ def test_generated_material_rejects_non_default_composition(tmp_path):
     assert mismatch.material is None
 
 
-def test_manifest_problems_enforces_limits(tmp_path):
-    generated = generate_calibration_charts(tmp_path / "release", version="1")
-    manifest = generated.manifest
+def test_manifest_problems_enforces_limits(default_charts):
+    manifest = default_charts.manifest
     assert material_manifest_problems(manifest) == []
     over_files = copy.deepcopy(manifest)
     entries = over_files["files"]
@@ -1272,9 +1284,9 @@ def test_https_redirect_handler_rejects_non_https_location():
 
 
 def test_generated_default_composition_rejects_wrong_label_name_or_variant(
-    tmp_path,
+    default_charts,
 ):
-    material = generate_calibration_charts(tmp_path / "release", version="1")
+    material = default_charts
     base = material.manifest
     assert len(base["files"]) == 24
     assert material_manifest_problems(base) == []
@@ -1308,7 +1320,7 @@ def test_generated_default_composition_rejects_wrong_label_name_or_variant(
     wrong_format = copy.deepcopy(base)
     entry = wrong_format["files"][0]
     entry["format"] = "PNG"
-    entry["compression"] = "png_compress_level=1"
+    entry["compression"] = "png_compress_level=8"
     entry["name"] = entry["name"].rsplit(".", 1)[0] + ".png"
     wrong_format["composition"] = material_module._composition_for_files(
         wrong_format["files"])
@@ -1319,7 +1331,7 @@ def test_generated_default_composition_rejects_wrong_label_name_or_variant(
     assert material_manifest_problems(wrong_variant, expected_specs=(
         CalibrationChartSpec(
             width=640, height=480, format="JPEG",
-            compression="jpeg_quality=70", variant=0),
+            compression="jpeg_quality=74_progressive_444", variant=0),
     ))  # 件数不一致で拒否
 
 
@@ -1431,3 +1443,94 @@ def test_measure_tool_rejects_bad_real_side_inputs(tmp_path):
         capture_output=True, text=True, encoding="utf-8", timeout=60, check=False)
     assert proc4.returncode == 2
     assert "does not exist" in proc4.stderr
+
+
+# --- 形式構成の再配分（デコードコスト同等化）固定 ---------------------------
+
+def test_format_reallocation_pins_compression_and_grain():
+    # 形式別の圧縮設定（JPEG 74/78 プログレッシブ 4:4:4、PNG 8/9、WebP lossless+q98）
+    # と、形式別デコードコストを実画像へ寄せるためのグレイン振幅を固定する。
+    assert material_module._ALLOWED_COMPRESSION == {
+        "JPEG": (
+            "jpeg_quality=74_progressive_444",
+            "jpeg_quality=78_progressive_444",
+        ),
+        "PNG": ("png_compress_level=8", "png_compress_level=9"),
+        "WEBP": ("webp_lossless", "webp_quality=98"),
+    }
+    assert material_module._CHART_GRAIN_BY_FORMAT == {
+        "JPEG": 0.30, "PNG": 0.14, "WEBP": 0.50,
+    }
+    assert CHART_ALGORITHM_VERSION == 2
+    # 全形式が 2 段階の圧縮を持ち、形式構成は 8/8/8 のまま。
+    specs = default_chart_specs()
+    formats = [s.format for s in specs]
+    assert formats.count("JPEG") == 8
+    assert formats.count("PNG") == 8
+    assert formats.count("WEBP") == 8
+    per_res_format = {}
+    for s in specs:
+        key = (s.width, s.height, s.format)
+        per_res_format[key] = per_res_format.get(key, 0) + 1
+        assert s.compression in material_module._ALLOWED_COMPRESSION[s.format]
+    assert set(per_res_format.values()) == {2}
+    # 解像度・variant は形式間で共通（同一解像度の全形式が同じ variant）。
+    for s in specs:
+        assert s.variant == ((640, 480), (1024, 768), (1280, 720),
+                             (1600, 1200)).index((s.width, s.height))
+
+
+def test_render_grain_controls_format_complexity_and_validates():
+    import importlib
+
+    Image = importlib.import_module("PIL.Image")
+    sharp = render_calibration_chart(160, 120, variant=0, grain=0.0)
+    light = render_calibration_chart(160, 120, variant=0, grain=0.14)
+    heavy = render_calibration_chart(160, 120, variant=0, grain=0.50)
+    assert sharp.tobytes() != light.tobytes()
+    assert light.tobytes() != heavy.tobytes()
+    # 同じ grain の再描画は同一バイト列（決定論性）。
+    assert heavy.tobytes() == render_calibration_chart(
+        160, 120, variant=0, grain=0.50).tobytes()
+    # grain が大きいほどユニーク色数が増える（微細グレインの複雑さが単調）。
+    def _colors(image):
+        return len(image.getcolors(maxcolors=1_000_000) or [])
+    assert _colors(heavy) > _colors(light) > _colors(sharp)
+    # 既定 grain=1.0 は最大振幅で、どの形式別グレインより複雑。
+    default = render_calibration_chart(160, 120, variant=0)
+    assert _colors(default) > _colors(heavy)
+    for bad in (-0.1, float("nan"), float("inf"), True, "0.3"):
+        with pytest.raises(ValueError):
+            render_calibration_chart(64, 64, grain=bad)
+    assert isinstance(sharp, Image.Image)
+
+
+def test_generated_default_charts_use_format_specific_grain(default_charts):
+    # 既定生成は形式別グレインを使い、同一解像度でも PNG と JPEG/WebP で
+    # 符号化前の画素が異なる（形式別のデコードコスト調整が効いている）。
+    material = default_charts
+    by_format: dict[str, list] = {}
+    for entry in material.manifest["files"]:
+        by_format.setdefault(entry["format"], []).append(entry)
+    assert {k: len(v) for k, v in by_format.items()} == {
+        "JPEG": 8, "PNG": 8, "WEBP": 8}
+    assert material.manifest["chart_algorithm_version"] == 2
+    # 同じ 640x480 variant の画素を grain 既定 vs 形式指定で描画したものは一致しない。
+    png_pixels = render_calibration_chart(
+        640, 480, variant=0, grain=0.14).tobytes()
+    jpeg_pixels = render_calibration_chart(
+        640, 480, variant=0, grain=0.30).tobytes()
+    webp_pixels = render_calibration_chart(
+        640, 480, variant=0, grain=0.50).tobytes()
+    assert len({png_pixels, jpeg_pixels, webp_pixels}) == 3
+    # 生成された PNG は lossless の指定どおり、同解像度の他形式より大きい。
+    png_bytes = sum(e["bytes"] for e in by_format["PNG"])
+    jpeg_bytes = sum(e["bytes"] for e in by_format["JPEG"])
+    assert png_bytes > jpeg_bytes > 0
+    # 各形式に 2 つの圧縮ラベルが 4 枚ずつ。
+    for fmt, entries in by_format.items():
+        labels = [e["compression"] for e in entries]
+        assert sorted(set(labels)) == sorted(
+            material_module._ALLOWED_COMPRESSION[fmt])
+        for label in set(labels):
+            assert labels.count(label) == 4

@@ -9,7 +9,10 @@
   解像度ウェッジ、ジーメンススター、圧縮ストレス用テクスチャ、細かい較正グレイン、
   位置合わせバー）で、無意味なノイズ画像群ではない。形式は JPEG / PNG / WebP、
   解像度は 640x480 / 1024x768 / 1280x720 / 1600x1200（すべて 448px 級モデル
-  入力より大きい原画像帯を含む）、圧縮は形式ごとに 2 段階。
+  入力より大きい原画像帯を含む）、圧縮は形式ごとに 2 段階（JPEG は quality
+  74/78 のプログレッシブ 4:4:4、PNG は compress_level 8/9、WebP は lossless と
+  quality 98）。形式別のデコードコストを実画像へ寄せるため、形式ごとにチャートの
+  微細グレイン振幅を変える（JPEG 0.30 / PNG 0.14 / WebP 0.50）。
 - 取得・検証は結果ファイルではなくマニフェストと各画像の SHA256 を検証し、
   失敗・オフライン・破損時は material=None の失敗を返して較正を判定不能にする
   （呼び出し側は表引き自動値で処理する）。キャッシュは版ごとに分け、同じ版では
@@ -56,7 +59,7 @@ from .calibration import CALIBRATION_MATERIAL_SOURCES
 MATERIAL_MANIFEST_SCHEMA_VERSION = 1
 
 #: テストチャート生成アルゴリズムの版（決定論性の識別子）。
-CHART_ALGORITHM_VERSION = 1
+CHART_ALGORITHM_VERSION = 2
 
 #: 材料の出所区分（生成テストチャート／実画像抽出）。
 CALIBRATION_MATERIAL_PROVENANCES = ("generated_test_charts", "extracted_real")
@@ -83,6 +86,18 @@ _WINDOWS_RESERVED = frozenset({
 _CHUNK_BYTES = 1 << 16
 _ALLOWED_FORMATS = ("JPEG", "PNG", "WEBP")
 _FORMAT_EXTENSIONS = {"JPEG": (".jpg", ".jpeg"), "PNG": (".png",), "WEBP": (".webp",)}
+_ALLOWED_COMPRESSION = {
+    "JPEG": (
+        "jpeg_quality=74_progressive_444",
+        "jpeg_quality=78_progressive_444",
+    ),
+    "PNG": ("png_compress_level=8", "png_compress_level=9"),
+    "WEBP": ("webp_lossless", "webp_quality=98"),
+}
+#: 形式別デコードコストを実画像へ寄せるための形式別チャート複雑さ（微細グレイン
+#: 振幅）。JPEG は 4:4:4 プログレッシブ、PNG は低グレイン、WebP は高グレインで
+#: 符号化し、形式別の 1 画素あたりデコード時間を同等範囲へ調整する。
+_CHART_GRAIN_BY_FORMAT = {"JPEG": 0.30, "PNG": 0.14, "WEBP": 0.50}
 _ALLOWED_MANIFEST_KEYS = frozenset({
     "schema_version",
     "version",
@@ -192,12 +207,7 @@ class CalibrationChartSpec:
             raise ValueError("height must be an integer in 16..8192")
         if self.format not in _ALLOWED_FORMATS:
             raise ValueError("format must be JPEG, PNG or WEBP")
-        allowed_compression = {
-            "JPEG": ("jpeg_quality=70", "jpeg_quality=92"),
-            "PNG": ("png_compress_level=1", "png_compress_level=9"),
-            "WEBP": ("webp_quality=70", "webp_quality=92"),
-        }[self.format]
-        if self.compression not in allowed_compression:
+        if self.compression not in _ALLOWED_COMPRESSION[self.format]:
             raise ValueError("compression is not supported for the format")
         if not _is_int(self.variant) or self.variant < 0:
             raise ValueError("variant must be a non-negative integer")
@@ -207,18 +217,17 @@ def default_chart_specs() -> tuple[CalibrationChartSpec, ...]:
     """既定のテストチャート構成表（4解像度 × 3形式 × 2圧縮 = 24ファイル）。
 
     解像度: 640x480, 1024x768, 1280x720, 1600x1200（448px級入力より大きい帯を含む）。
-    圧縮: JPEG/WebP は quality 70 と 92、PNG は lossless compress_level 1 と 9。
-    同一解像度の画像は同じテストチャート画素を各形式・圧縮で符号化したもの。
+    圧縮: JPEG は quality 74/78 のプログレッシブ 4:4:4、PNG は lossless
+    compress_level 8/9、WebP は lossless と quality 98。形式ごとにチャートの
+    微細グレイン振幅を変え（JPEG 0.30 / PNG 0.14 / WebP 0.50）、形式別の
+    デコードコストを実画像の形式別実測へ近づける。解像度・variant は形式間で
+    共通で、実画像と同じく形式構成の平均で効く想定。
     """
     resolutions = ((640, 480), (1024, 768), (1280, 720), (1600, 1200))
     specs: list[CalibrationChartSpec] = []
     for variant, (width, height) in enumerate(resolutions):
-        for fmt, compressions in (
-            ("JPEG", ("jpeg_quality=70", "jpeg_quality=92")),
-            ("PNG", ("png_compress_level=1", "png_compress_level=9")),
-            ("WEBP", ("webp_quality=70", "webp_quality=92")),
-        ):
-            for compression in compressions:
+        for fmt in ("JPEG", "PNG", "WEBP"):
+            for compression in _ALLOWED_COMPRESSION[fmt]:
                 specs.append(CalibrationChartSpec(
                     width=width, height=height, format=fmt,
                     compression=compression, variant=variant))
@@ -236,13 +245,21 @@ def _chart_palette() -> tuple[tuple[int, int, int], ...]:
     )
 
 
-def render_calibration_chart(width: int, height: int, *, variant: int = 0) -> Any:
+def render_calibration_chart(
+    width: int,
+    height: int,
+    *,
+    variant: int = 0,
+    grain: float = 1.0,
+) -> Any:
     """テストチャート画像を決定論的に描画して Pillow Image を返す。
 
     色チェッカー、グレースケール段階、カラーグラデーション、解像度ウェッジ、
     ジーメンススター、圧縮ストレステクスチャ、細かい較正グレイン、位置合わせバーを
-    含む、較正専用と分かる構成のチャート。乱数は固定 seed の決定論的生成器だけを
-    使う。Pillow/NumPy は呼び出し時に遅延 import する。
+    含む、較正専用と分かる構成のチャート。``grain`` は微細グレインの振幅係数で、
+    既定生成では形式別（JPEG 0.30 / PNG 0.14 / WebP 0.50）に調整して形式別の
+    デコードコストを実画像へ寄せる。乱数は固定 seed の決定論的生成器だけを使う。
+    Pillow/NumPy は呼び出し時に遅延 import する。
     """
     if not _is_int(width) or not (16 <= width <= 8192):
         raise ValueError("width must be an integer in 16..8192")
@@ -250,6 +267,9 @@ def render_calibration_chart(width: int, height: int, *, variant: int = 0) -> An
         raise ValueError("height must be an integer in 16..8192")
     if not _is_int(variant) or variant < 0:
         raise ValueError("variant must be a non-negative integer")
+    if (not isinstance(grain, (int, float)) or isinstance(grain, bool)
+            or not math.isfinite(float(grain)) or float(grain) < 0):
+        raise ValueError("grain must be a finite non-negative number")
     # 上限 8192x8192 は float64 作業配列で数 GB を要する。既定構成は最大
     # 1600x1200（約 46 MB の作業配列）で、8192 級は明示的な大容量環境専用。
     np = importlib.import_module("numpy")
@@ -339,8 +359,9 @@ def render_calibration_chart(width: int, height: int, *, variant: int = 0) -> An
     tw = max(1, tx1 - tx0)
     th = max(1, ty1 - ty0)
     rng = np.random.default_rng(1234 + variant)
-    grain = rng.integers(0, 256, size=(max(1, th // 2), max(1, tw // 2)), dtype=np.uint8)
-    grain_img = Image.fromarray(grain, mode="L").resize(
+    texture = rng.integers(
+        0, 256, size=(max(1, th // 2), max(1, tw // 2)), dtype=np.uint8)
+    grain_img = Image.fromarray(texture, mode="L").resize(
         (tw, th), Image.Resampling.NEAREST)
     garr = np.asarray(grain_img, dtype=np.float64)
     arr[ty0:ty1, tx0:tx1, 0] = garr
@@ -351,7 +372,7 @@ def render_calibration_chart(width: int, height: int, *, variant: int = 0) -> An
     rng2 = np.random.default_rng(9000 + variant)
     coarse = rng2.integers(-4, 5, size=(height, width, 3), dtype=np.int16)
     channel_shift = rng2.integers(-3, 4, size=(height, width, 1), dtype=np.int16)
-    arr = arr + coarse * 0.6 + channel_shift
+    arr = arr + float(grain) * (coarse * 0.6 + channel_shift)
 
     # 6) 位置合わせマーカーバー（四隅の向き）
     bar = max(4, margin * 2)
@@ -362,13 +383,18 @@ def render_calibration_chart(width: int, height: int, *, variant: int = 0) -> An
 
 def _save_chart(image: Any, path: Path, spec: CalibrationChartSpec) -> None:
     if spec.format == "JPEG":
-        quality = 70 if spec.compression == "jpeg_quality=70" else 92
-        image.save(path, format="JPEG", quality=quality, optimize=False, progressive=False)
+        quality = 74 if spec.compression == "jpeg_quality=74_progressive_444" else 78
+        image.save(
+            path, format="JPEG", quality=quality, optimize=False,
+            progressive=True, subsampling=0)
     elif spec.format == "WEBP":
-        quality = 70 if spec.compression == "webp_quality=70" else 92
-        image.save(path, format="WEBP", quality=quality, method=4)
+        if spec.compression == "webp_lossless":
+            image.save(
+                path, format="WEBP", lossless=True, quality=80, method=4)
+        else:
+            image.save(path, format="WEBP", quality=98, method=4)
     else:
-        level = 1 if spec.compression == "png_compress_level=1" else 9
+        level = 8 if spec.compression == "png_compress_level=8" else 9
         image.save(path, format="PNG", compress_level=level, optimize=False)
 
 
@@ -767,15 +793,16 @@ def generate_calibration_charts(
         raise ValueError("output_dir must be a directory or a non-symlink path")
     root.mkdir(parents=True, exist_ok=True)
 
-    rendered: dict[tuple[int, int, int], Any] = {}
+    rendered: dict[tuple[int, int, int, float], Any] = {}
     entries: list[dict[str, Any]] = []
     paths: list[Path] = []
     for index, spec in enumerate(spec_list, start=1):
-        key = (spec.width, spec.height, spec.variant)
+        grain = _CHART_GRAIN_BY_FORMAT.get(spec.format, 1.0)
+        key = (spec.width, spec.height, spec.variant, round(grain, 6))
         image = rendered.get(key)
         if image is None:
             image = render_calibration_chart(
-                spec.width, spec.height, variant=spec.variant)
+                spec.width, spec.height, variant=spec.variant, grain=grain)
             rendered[key] = image
         name = chart_names[index - 1]
         path = root / name
