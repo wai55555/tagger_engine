@@ -1092,6 +1092,31 @@ CHANGELOG entry.
 - From `tagger_engine.providers`: `gpu_runtime_dir`, `gpu_runtime_ready`,
   `gpu_runtime_partial`, `route_from_vendor_ids`, `resolve_runtime_route`,
   `prompt_kind_for_device`, `enumerate_gpu_vendor_ids`, `has_nvidia_gpu`.
+- Calibration core (`tagger_engine.calibration`, re-exported at the package
+  root): `CALIBRATION_SCHEMA_VERSION`, `CalibrationValues`, `CalibrationSample`,
+  `CalibrationSelection`, `CalibrationAutoResolution`, `CalibrationContext`,
+  `CalibrationApplication`, `CalibrationTransition`, `select_calibration`,
+  `resolve_auto_calibration`, `resolve_batch_workers_with_calibration`,
+  `calibration_payload_problems`, `calibration_save_problems`,
+  `make_calibration_payload`, `serialize_calibration`, `deserialize_calibration`,
+  `apply_calibration`, `calibration_proposal_suppressed`,
+  `transition_calibration_storage`. Candidate selection clamps batch to 1..64 and
+  workers to 1..16, respects a model-declared batch cap and a fixed batch
+  dimension, prunes a failed condition and conditions at or above it, and adopts
+  the smallest configuration reaching the caller-supplied knee fraction of the
+  maximum throughput (undetermined cases return no adoption). A table-lookup
+  failure adopts the safe-side candidate without requiring full confirmation.
+  Saved results carry a required schema version, app, model identity, effective
+  provider, onnx_threads, material source category, batch, workers, composition
+  and full_verification; model identity, effective provider and onnx_threads
+  mismatches (and other condition changes) invalidate an old result, semantically
+  invalid values are not applied and fall back to the table lookup, and a
+  synthetic composition is not saved until it has full confirmation. Injected
+  calibration values use the distinct `CalibrationValues` type and apply only to
+  automatic (0) items; explicit settings are never overwritten. Proposal
+  suppression is a pure decision over a valid saved result or explicit settings,
+  and storage transitions keep an old valid result on recalibration failure only
+  while it is still valid for the current conditions.
 
 ### Not guaranteed
 
@@ -1107,7 +1132,7 @@ CHANGELOG entry.
   re-exporting them at the package root); import them from the submodule that
   defines them (`tagger_engine.core`, `tagger_engine.registry`) if needed.
   They stay unguaranteed there — the submodule itself may change. `__all__`
-  now holds 55 names: the layer A and layer B surface only.
+  now holds 74 names: the layer A and layer B surface only.
 
 ### Behaviour contract
 

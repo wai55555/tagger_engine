@@ -60,10 +60,19 @@ Qt 非依存。公開面は README の「Public API contract」節で宣言し�
   ``gpu_runtime_partial`` / ``route_from_vendor_ids`` /
   ``resolve_runtime_route`` / ``prompt_kind_for_device`` /
   ``enumerate_gpu_vendor_ids`` / ``has_nvidia_gpu``
+- 較正コア（``tagger_engine.calibration`` から再輸出）: ``CALIBRATION_SCHEMA_VERSION`` /
+  ``CalibrationValues`` / ``CalibrationSample`` / ``CalibrationSelection`` /
+  ``CalibrationAutoResolution`` / ``CalibrationContext`` / ``CalibrationApplication`` /
+  ``CalibrationTransition`` / ``select_calibration`` / ``resolve_auto_calibration`` /
+  ``resolve_batch_workers_with_calibration`` / ``calibration_payload_problems`` /
+  ``calibration_save_problems`` / ``make_calibration_payload`` /
+  ``serialize_calibration`` / ``deserialize_calibration`` / ``apply_calibration`` /
+  ``calibration_proposal_suppressed`` / ``transition_calibration_storage``
 
 保証外:
 - 上記以外の名前、``tagger_engine.text_io`` 全体、層B に挙げた
-  ``tagger_engine.providers`` 以外のサブモジュール直接参照、アンダースコア名。
+  ``tagger_engine.providers`` と ``tagger_engine.calibration`` 以外の
+  サブモジュール直接参照、アンダースコア名。
 - 0.2.0 で次の名前を ``__all__`` から外し、パッケージ直下への再輸出も
   やめた（定義元のサブモジュールからは直接 import できるが保証外）:
   ``DEFAULT_CHARACTER_THRESHOLD`` / ``DEFAULT_TAG_OUTPUT_CAP`` /
@@ -79,6 +88,27 @@ from pathlib import Path
 from typing import Any
 
 from . import core as _core
+from .calibration import (
+    CALIBRATION_SCHEMA_VERSION,
+    CalibrationApplication,
+    CalibrationAutoResolution,
+    CalibrationContext,
+    CalibrationSample,
+    CalibrationSelection,
+    CalibrationTransition,
+    CalibrationValues,
+    apply_calibration,
+    calibration_payload_problems,
+    calibration_proposal_suppressed,
+    calibration_save_problems,
+    deserialize_calibration,
+    make_calibration_payload,
+    resolve_auto_calibration,
+    resolve_batch_workers_with_calibration,
+    select_calibration,
+    serialize_calibration,
+    transition_calibration_storage,
+)
 from .captioner import (
     CaptionerBuildResult,
     CaptionerConfig,
@@ -163,9 +193,17 @@ def ort_version() -> str:
 
 
 __all__ = [
+    "CALIBRATION_SCHEMA_VERSION",
     "GPU_PROVIDER_NAMES",
     "PREPROCESS_VERSION",
     "BuildResult",
+    "CalibrationApplication",
+    "CalibrationAutoResolution",
+    "CalibrationContext",
+    "CalibrationSample",
+    "CalibrationSelection",
+    "CalibrationTransition",
+    "CalibrationValues",
     "CaptionerBuildResult",
     "CaptionerConfig",
     "EngineItemContext",
@@ -184,14 +222,19 @@ __all__ = [
     "TagResult",
     "TaggingResults",
     "__version__",
+    "apply_calibration",
     "auto_batch_value",
     "auto_workers_value",
     "build_captioner",
     "build_captioner_config",
     "build_inference_config",
     "build_tagger",
+    "calibration_payload_problems",
+    "calibration_proposal_suppressed",
+    "calibration_save_problems",
     "classify_provider",
     "collect_tag_results",
+    "deserialize_calibration",
     "discover_labels_csv",
     "discover_models",
     "duplicate_output_indices",
@@ -201,6 +244,7 @@ __all__ = [
     "iter_tag_results",
     "last_runtime_fallback_reason",
     "load_selected_tags",
+    "make_calibration_payload",
     "make_session",
     "model_default_limit",
     "model_default_threshold",
@@ -210,14 +254,19 @@ __all__ = [
     "prepare_runtime",
     "preprocess_version",
     "primary_onnx_file_name",
+    "resolve_auto_calibration",
     "resolve_batch_workers",
+    "resolve_batch_workers_with_calibration",
     "resolve_providers",
     "run_tagging",
     "seed_thresholds_limits",
+    "select_calibration",
+    "serialize_calibration",
     "set_default_base_dir",
     "set_log_fn",
     "tagger_identity",
     "thresholds_limits_for_tagger",
+    "transition_calibration_storage",
 ]
 
 

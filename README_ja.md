@@ -870,6 +870,26 @@ float/float16/double/整数/bool を許容、活性化は `sigmoid` と `none` �
 - `tagger_engine.providers` から: `gpu_runtime_dir`, `gpu_runtime_ready`,
   `gpu_runtime_partial`, `route_from_vendor_ids`, `resolve_runtime_route`,
   `prompt_kind_for_device`, `enumerate_gpu_vendor_ids`, `has_nvidia_gpu`。
+- 較正コア（`tagger_engine.calibration` から再輸出）:
+  `CALIBRATION_SCHEMA_VERSION`, `CalibrationValues`, `CalibrationSample`,
+  `CalibrationSelection`, `CalibrationAutoResolution`, `CalibrationContext`,
+  `CalibrationApplication`, `CalibrationTransition`, `select_calibration`,
+  `resolve_auto_calibration`, `resolve_batch_workers_with_calibration`,
+  `calibration_payload_problems`, `calibration_save_problems`,
+  `make_calibration_payload`, `serialize_calibration`, `deserialize_calibration`,
+  `apply_calibration`, `calibration_proposal_suppressed`,
+  `transition_calibration_storage`。候補選択は batch 1〜64・workers 1〜16 の
+  クランプ範囲、モデル宣言上限、固定 batch 次元を守り、失敗条件とその条件以上を
+  除外し、呼び出し側が渡す割合（値域検証あり）で最大スループットの膝点に届く
+  最小構成を採用します（判定不能では採用しません）。表引きの構成が失敗した場合は
+  安全側候補を全体確認なしで採用します。保存形式は必須のスキーマ版、アプリ、
+  モデル同一性、実効 provider、onnx_threads、材料の出所区分、batch、workers、
+  構成区分、全体確認有無を持ち、モデル同一性・実効 provider・onnx_threads などの
+  条件変化で旧結果を無効化し、意味的に不正な値は適用せず表引きへ戻します。
+  合成構成は全体確認が通るまで保存しません。注入する較正値は明示設定と区別する
+  `CalibrationValues` 型で渡し、自動（0）の項目にだけ効かせ、明示設定を上書き
+  しません。提案抑止は有効な保存結果または明示設定による純粋判定で、保存層の遷移は
+  再較正失敗時に条件が変わっていない旧有効結果だけを保持します。
 
 ### 保証外
 
@@ -882,7 +902,7 @@ float/float16/double/整数/bool を許容、活性化は `sigmoid` と `none` �
   `normalize_hidden_onnx_value`, `pixai_fallback_entry`, `resampling_filter`。
   0.2.0 で `__all__` から外し、パッケージルート再輸出も止めました。必要なら定義
   サブモジュール（`tagger_engine.core`, `tagger_engine.registry`）から import
-  しますが、そこでも非保証です。`__all__` は現在55名（Layer A/B のみ）。
+  しますが、そこでも非保証です。`__all__` は現在74名（Layer A/B のみ）。
 
 ### 振る舞い契約
 

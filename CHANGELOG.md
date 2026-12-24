@@ -6,6 +6,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Calibration core (Layer B, re-exported at the package root from
+  `tagger_engine.calibration`): knee-point candidate selection with explicit
+  clamp ranges, model-declared batch cap, fixed batch dimension, failure
+  pruning, and safe-side adoption when the table lookup fails; a per-app
+  calibration schema with a required schema version, material source category,
+  effective provider and onnx_threads invalidation keys, invalid-value rejection
+  with table fallback, and a full-confirmation save gate for synthetic
+  compositions; calibration injection into automatic settings without
+  overwriting explicit settings; a pure proposal-suppression decision; and a
+  storage transition that keeps the old valid result on recalibration failure
+  only while it remains valid for the current conditions. No material-dependent
+  sample acquisition or measurement values are included.
+- 較正コア（層B、`tagger_engine.calibration` からパッケージルートへ再輸出）:
+  明示クランプ範囲・モデル宣言 batch 上限・固定 batch 次元・失敗条件の除外を
+  守った膝点候補選択と、表引き失敗時の安全側候補採用。アプリごとの保存
+  スキーマ（必須スキーマ版、材料の出所区分、実効 provider、onnx_threads の
+  無効化キー、不正値の拒否と表引きフォールバック、合成構成の全体確認保存
+  ゲート）。明示設定を上書きせず自動項目にだけ効く較正値注入、有効な保存結果
+  または明示設定による提案抑止の純粋判定、再較正失敗時に条件が変わっていない
+  旧有効結果だけを保持する保存層の遷移。材料依存のサンプル取得や実測値は
+  含みません。
+
 ## [0.4.2] - 2026-12-21
 
 ### Added

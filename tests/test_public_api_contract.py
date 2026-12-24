@@ -97,15 +97,34 @@ LAYER_A_CAPTIONER_ATTRIBUTES = frozenset({
 
 # 層B: 配布統合API（モジュール直下）。
 LAYER_B = frozenset({
+    "CALIBRATION_SCHEMA_VERSION",
+    "CalibrationApplication",
+    "CalibrationAutoResolution",
+    "CalibrationContext",
+    "CalibrationSample",
+    "CalibrationSelection",
+    "CalibrationTransition",
+    "CalibrationValues",
     "GPU_PROVIDER_NAMES",
+    "apply_calibration",
+    "calibration_payload_problems",
+    "calibration_proposal_suppressed",
+    "calibration_save_problems",
     "classify_provider",
+    "deserialize_calibration",
     "last_runtime_fallback_reason",
+    "make_calibration_payload",
     "make_session",
     "preload_gpu_dlls",
     "prepare_failure_reason",
     "prepare_runtime",
+    "resolve_auto_calibration",
+    "resolve_batch_workers_with_calibration",
     "resolve_providers",
+    "select_calibration",
+    "serialize_calibration",
     "set_default_base_dir",
+    "transition_calibration_storage",
 })
 
 # 層B のうち tagger_engine.providers 側で保証する名前。
@@ -250,7 +269,7 @@ def _captioner_member_exists(name: str) -> bool:
 def test_all_matches_the_declared_name_set():
     assert set(tagger_engine.__all__) == EXPECTED_ALL
     # 重複が混じると集合比較が通ってしまうため、並びの長さでも固定する。
-    assert len(tagger_engine.__all__) == len(EXPECTED_ALL) == 55
+    assert len(tagger_engine.__all__) == len(EXPECTED_ALL) == 74
     # 保証外名は __all__ に入らない（0.2.0 の整理）。
     assert sorted(UNGUARANTEED_BUT_IMPORTABLE & set(tagger_engine.__all__)) == []
 
