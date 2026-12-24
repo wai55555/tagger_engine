@@ -256,8 +256,12 @@ class SupervisionResult:
 
     @property
     def adopted(self) -> bool:
-        return (self.status == "ok" and self.payload is not None
-                and not self.problems and self.recovered)
+        if (self.status != "ok" or not isinstance(self.payload, Mapping)
+                or self.problems or self.recovered is not True
+                or not _is_int(self.returncode) or self.returncode != 0):
+            return False
+        return not supervision_payload_problems(
+            self.payload, run_id=self.run_id, batch=self.batch, workers=self.workers)
 
     @property
     def failed(self) -> bool:
@@ -447,16 +451,28 @@ def _pid_of(process: Any) -> int | None:
     return None
 
 
-def _process_group_id(process: Any) -> int | None:
+def _process_group_id(process: Any) -> tuple[int | None, str | None]:
+    """POSIX の実 Popen についてだけ、pgid == pid のときだけグループを採用する。"""
     if os.name != "posix" or not isinstance(process, subprocess.Popen):
-        return None
+        return None, None
     pid = _pid_of(process)
     if pid is None:
-        return None
+        return None, "child pid unavailable; process group signalling disabled"
     try:
-        return int(os.getpgid(pid))
-    except Exception:  # noqa: BLE001 - すでに終了していても pgid は pid
-        return pid
+        pgid = int(os.getpgid(pid))
+    except ProcessLookupError:
+        # 子がすでに終了した場合、pgid==pid のグループが残っていればそれだけを
+        # 採用し、残っていなければグループ信号は不要（子は既にいない）。
+        if _group_alive(pid):
+            return pid, None
+        return None, None
+    except Exception:  # noqa: BLE001 - 検証できないグループは使わない
+        return None, f"child process group could not be verified (pid={pid}); group signalling disabled"
+    if pgid != pid:
+        return None, (
+            f"child process group mismatch (pid={pid}, pgid={pgid}); "
+            "group signalling disabled")
+    return pid, None
 
 
 def _group_alive(process_group_id: int | None) -> bool:
@@ -592,11 +608,21 @@ def run_supervised_condition(
       使わない（DEVNULL へ捨てる）。symlink・FIFO・デバイス・上限超過・重複 JSON
       キー・非 UTF-8 は採用しない。``result_path`` は開始時に絶対パス化する。
     - ``shell=False`` で起動し、補助プロセスは作らない。子は孫プロセスを作らない
-      契約。POSIX では spawn 時にプロセスグループを捕捉し、タイムアウト／キャンセル
-      時はグループへ SIGTERM → grace 後 SIGKILL を行い、リーダー終了後もグループ
-      残存を確認する。正常終了でもグループが残存していれば終了させたうえで
-      invalid（不採用）にする。Windows は直接の子の terminate/kill のみで、
-      孫プロセスを含むツリー終了は保証しない。
+      契約。``spawn`` は start_new_session / shell / env / cwd / stdin/stdout/stderr
+      の kwargs を遵守する契約とし、子生成後に例外を投げる場合は spawn 側が子を
+      後始末する（監督者はハンドルを受け取れないため後始末できない）。
+    - POSIX では spawn 時にプロセスグループを捕捉し（pgid == pid の場合だけ採用。
+      カスタム spawn が kwargs を無視して pgid が一致しない場合はグループ信号を
+      使わず直接プロセスのみを終了し、problems に明記する）、タイムアウト／
+      キャンセル時はグループへ SIGTERM → grace 後 SIGKILL を行い、リーダー終了後も
+      グループ残存を確認する。正常終了でもグループが残存していれば終了させたうえで
+      invalid（不採用）にする。このグループ検査は捕捉したプロセスグループに残る
+      子孫だけが対象で、孫が setsid/setpgid でグループを離脱した場合は検出できない
+      （そのような孫が残っていても ok になり得る）。監督者が subreaper の場合、
+      死んだ孫がゾンビとしてグループに残り killpg(pgid, 0) が成功し続けて
+      grace+recovery を使い切ることがある（fail-safe 側で孤児化はしない）。
+      Windows は直接の子の terminate/kill のみで、孫プロセスを含むツリー終了は
+      保証しない。
     - 起動前に同じパスにある古い結果ファイルを削除し、古い実行の結果を採用しない。
     - 条件単位タイムアウトとキャンセルでは子（POSIX はグループ）を終了させ、
       回収できない場合は problems に明記する。時計が NaN/無限大を返す場合も
@@ -626,7 +652,10 @@ def run_supervised_condition(
         raise ValueError("result_path must be a path")  # noqa: TRY004
     if isinstance(result_path, str) and not result_path:
         raise ValueError("result_path must not be empty")
-    result_file = Path(result_path).resolve()
+    raw_result_path = Path(result_path)
+    if not raw_result_path.name or raw_result_path.name in (".", ".."):
+        raise ValueError("result_path must name a result file")
+    result_file = raw_result_path.parent.resolve() / raw_result_path.name
     if cwd is not None and not isinstance(cwd, (str, os.PathLike)):
         raise ValueError("cwd must be a path or None")
     env_copy: dict[str, str] | None = None
@@ -706,8 +735,15 @@ def run_supervised_condition(
             problems=(f"spawn failed: {type(exc).__name__}",),
             returncode=None, recovered=True, pid=None)
 
-    process_group_id = _process_group_id(process)
+    process_group_id, group_problem = _process_group_id(process)
     process_pid = _pid_of(process)
+
+    def _with_group_problem(problems: tuple[str, ...] | list[str]) -> tuple[str, ...]:
+        values = list(problems)
+        if group_problem:
+            values.append(group_problem)
+        return tuple(values)
+
     try:
         start_now = _safe_now(clock)
         deadline = None if start_now is None else start_now + timeout
@@ -723,7 +759,8 @@ def run_supervised_condition(
                     problems.append("process did not exit within the recovery bound")
                 return SupervisionResult(
                     run_id=run_id, batch=condition.batch, workers=condition.workers,
-                    status="cancelled", payload=None, problems=tuple(problems),
+                    status="cancelled", payload=None,
+                    problems=_with_group_problem(problems),
                     returncode=_safe_poll(process), recovered=recovered, pid=process_pid)
             returncode = _safe_poll(process)
             if returncode is not None:
@@ -740,7 +777,8 @@ def run_supervised_condition(
                     problems.append("process did not exit within the recovery bound")
                 return SupervisionResult(
                     run_id=run_id, batch=condition.batch, workers=condition.workers,
-                    status="timeout", payload=None, problems=tuple(problems),
+                    status="timeout", payload=None,
+                    problems=_with_group_problem(problems),
                     returncode=_safe_poll(process) if recovered else None,
                     recovered=recovered, pid=process_pid)
             sleep(min(poll_interval, max(0.0, deadline - now)))
@@ -756,7 +794,8 @@ def run_supervised_condition(
                 problems.append("process did not exit within the recovery bound")
             return SupervisionResult(
                 run_id=run_id, batch=condition.batch, workers=condition.workers,
-                status="cancelled", payload=None, problems=tuple(problems),
+                status="cancelled", payload=None,
+                problems=_with_group_problem(problems),
                 returncode=returncode, recovered=recovered, pid=process_pid)
 
         if _group_alive(process_group_id):
@@ -770,14 +809,16 @@ def run_supervised_condition(
                 problems.append("descendant processes did not exit within the recovery bound")
             return SupervisionResult(
                 run_id=run_id, batch=condition.batch, workers=condition.workers,
-                status="invalid", payload=None, problems=tuple(problems),
+                status="invalid", payload=None,
+                problems=_with_group_problem(problems),
                 returncode=returncode, recovered=recovered, pid=process_pid)
 
         raw_payload, read_problems = _read_result_file(result_file)
         if read_problems:
             return SupervisionResult(
                 run_id=run_id, batch=condition.batch, workers=condition.workers,
-                status="invalid", payload=None, problems=tuple(read_problems),
+                status="invalid", payload=None,
+                problems=_with_group_problem(read_problems),
                 returncode=returncode, recovered=True, pid=process_pid)
         payload_problems = supervision_payload_problems(
             raw_payload, run_id=run_id, batch=condition.batch,
@@ -785,26 +826,29 @@ def run_supervised_condition(
         if payload_problems:
             return SupervisionResult(
                 run_id=run_id, batch=condition.batch, workers=condition.workers,
-                status="invalid", payload=None, problems=tuple(payload_problems),
+                status="invalid", payload=None,
+                problems=_with_group_problem(payload_problems),
                 returncode=returncode, recovered=True, pid=process_pid)
         assert isinstance(raw_payload, dict)
         child_status = raw_payload.get("status")
         if child_status == "failed":
             error = raw_payload.get("error")
+            base_problems = (error,) if isinstance(error, str) and error else ()
             return SupervisionResult(
                 run_id=run_id, batch=condition.batch, workers=condition.workers,
                 status="failed", payload=raw_payload,
-                problems=(error,) if isinstance(error, str) and error else (),
+                problems=_with_group_problem(base_problems),
                 returncode=returncode, recovered=True, pid=process_pid)
         if returncode != 0:
             return SupervisionResult(
                 run_id=run_id, batch=condition.batch, workers=condition.workers,
                 status="invalid", payload=None,
-                problems=(f"child exited with code {returncode}",),
+                problems=_with_group_problem([f"child exited with code {returncode}"]),
                 returncode=returncode, recovered=True, pid=process_pid)
         return SupervisionResult(
             run_id=run_id, batch=condition.batch, workers=condition.workers,
-            status="ok", payload=raw_payload, problems=(),
+            status="ok", payload=raw_payload,
+            problems=_with_group_problem([]),
             returncode=returncode, recovered=True, pid=process_pid)
     except BaseException:
         try:
@@ -826,10 +870,10 @@ def _condition_result(
     if isinstance(outcome, SupervisionResult):
         if outcome.status == "cancelled":
             return "cancelled", None, outcome.problems or ("cancelled",)
-        if not outcome.recovered:
+        if outcome.recovered is not True:
             return "aborted", None, outcome.problems or ("process was not recovered",)
         if (outcome.status == "ok" and outcome.adopted
-                and outcome.returncode == 0
+                and _is_int(outcome.returncode) and outcome.returncode == 0
                 and _as_int(outcome.batch) == condition.batch
                 and _as_int(outcome.workers) == condition.workers
                 and isinstance(outcome.payload, Mapping)):
@@ -850,10 +894,8 @@ def _condition_result(
                 or _as_int(outcome.workers) != condition.workers):
             return "failed", CalibrationSample(
                 batch=condition.batch, workers=condition.workers, failed=True), ()
-        try:
-            failed = bool(outcome.failed)
-        except Exception:  # noqa: BLE001
-            failed = True
+        failed_value = outcome.failed
+        failed = failed_value if isinstance(failed_value, bool) else True
         throughput = _as_positive_float(outcome.throughput)
         if failed or throughput is None:
             return "failed", CalibrationSample(
@@ -869,19 +911,15 @@ def _condition_result(
         except Exception:  # noqa: BLE001
             return "failed", CalibrationSample(
                 batch=condition.batch, workers=condition.workers, failed=True), ()
-        try:
-            raw_failed = data.get("failed", False)
-            failed = bool(raw_failed)
-        except Exception:  # noqa: BLE001
-            failed = True
+        raw_failed = data.get("failed", False)
+        failed = raw_failed if isinstance(raw_failed, bool) else True
         if failed:
             return "failed", CalibrationSample(
                 batch=condition.batch, workers=condition.workers, failed=True), ()
         if any(key not in _ALLOWED_MEASUREMENT_KEYS for key in data):
             return "failed", CalibrationSample(
                 batch=condition.batch, workers=condition.workers, failed=True), ()
-        error_value = data.get("error")
-        if "error" in data and error_value not in (None, ""):
+        if "error" in data and data.get("error") is not None:
             return "failed", CalibrationSample(
                 batch=condition.batch, workers=condition.workers, failed=True), ()
         outcome_batch = _as_int(data.get("batch", condition.batch))

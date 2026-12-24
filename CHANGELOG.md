@@ -56,10 +56,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   values not exceeding ceilings (ceilings are upper bounds), clears the
   selection on rejected results, and returns a payload only after the
   calibration save gate (synthetic requires full verification; safe-side
-  fallback takes priority). Steps, ceilings, timeout/grace/recovery/poll and
-  budget are required validated arguments with no fixed numeric defaults. No
-  material acquisition, real-image extraction, measured values or UI were
-  added.
+  fallback takes priority). The result path resolves only its parent directory
+  and keeps the final component (an existing symlink is unlinked itself, never
+  its target), POSIX process-group signalling is used only when pgid equals the
+  child pid (otherwise direct-child signalling only is recorded in problems),
+  the spawn contract requires honouring supervision kwargs and cleaning up if
+  spawn raises after child creation, and the docs note that setsid/setpgid
+  escapees and zombie grandchildren under a subreaper are not detected (zombies
+  may consume grace+recovery fail-safe). `failed`/`recovered`/`returncode` are
+  type-strict and `adopted` validates the payload (ok+error is not adopted).
+  Steps, ceilings, timeout/grace/recovery/poll and budget are required
+  validated arguments with no fixed numeric defaults. No material acquisition,
+  real-image extraction, measured values or UI were added.
 - 子プロセス監督と掃引オーケストレーション（層B）: `SUPERVISION_SCHEMA_VERSION`、
   `SweepCondition`、`SweepResult`、`SupervisionResult`、
   `supervision_payload_problems`、`write_supervision_result`、
@@ -80,9 +88,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   して payload を返さず、`context.max_batch` は締める方向のみ、刻みは天井以下を
   要求（天井は上限）、rejected では選択を不採用にし、較正の保存ゲートを通った
   payload だけを返します（合成構成は全体確認必須、安全側採用は全体確認より優先）。
-  刻み・天井・タイムアウト・余裕幅・回収上限・ポーリング間隔・予算は固定既定値の
-  ない必須の検証済み引数です。材料の取得・実画像抽出・実測値・UI は追加して
-  いません。
+  結果パスは親ディレクトリだけ解決して最終名を保持し（既存 symlink はリンク自体
+  のみ削除してリンク先を保持）、POSIX のプロセスグループ信号は pgid == 子 pid の
+  場合だけ使用し（不一致時は直接の子のみ＋problems に明記）、`spawn` は監督
+  kwargs の遵守と子生成後例外時の spawn 側後始末を契約とし、setsid/setpgid で
+  離脱した孫や subreaper 下のゾンビ孫は検出できない（ゾンビは grace+recovery を
+  使い切るが fail-safe）旨を文書化しました。`failed`/`recovered`/`returncode` は
+  型厳密にし、`adopted` は payload を検証して ok+error を採用しません。刻み・
+  天井・タイムアウト・余裕幅・回収上限・ポーリング間隔・予算は固定既定値のない
+  必須の検証済み引数です。材料の取得・実画像抽出・実測値・UI は追加していません。
 
 ### Fixed
 

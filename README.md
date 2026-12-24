@@ -1198,7 +1198,12 @@ CHANGELOG entry.
   whose schema version, run id and batch/workers condition match is adopted.
   Partial, stale, mismatched, invalid, non-zero-exit and ok-with-error results
   are rejected; a stale file already present at the result path is cleared
-  before spawning. A per-condition timeout terminates the child, waits for the
+  before spawning. The result path is made absolute by resolving only its
+  parent directory and keeping the final component: an existing symlink at that
+  path is unlinked itself (never its target), and a symlink created later is
+  rejected. `SupervisionResult.adopted` validates status ok, payload schema,
+  returncode 0 (integer), recovered true (bool) and empty problems; an ok
+  payload carrying an error is not adopted. A per-condition timeout terminates the child, waits for the
   caller-supplied grace period and then kills it, returning a timeout failure.
   Cancellation terminates the child, removes the result file and returns no
   payload; recovery failure on timeout or cancellation is reported in
@@ -1206,12 +1211,24 @@ CHANGELOG entry.
   NaN/infinity or raising falls to timeout without infinite waiting, and any
   exception after spawn (including KeyboardInterrupt) stops the child, removes
   the result file and re-raises. On POSIX the supervisor captures the process
-  group at spawn, sends SIGTERM to the group and SIGKILL after the grace period
-  on timeout/cancel, and also drains/kills leftover group members after a child
-  exits; a normal exit that leaves descendants is invalid (not adopted). On
-  Windows only the direct child is terminated/killed: descendant/process-tree
+  group at spawn only when pgid equals the child pid; a custom `spawn` that
+  ignores the supervision kwargs and lands in another process group gets no
+  group signalling (direct child only) and problems records that group
+  signalling is disabled. It sends SIGTERM to the group and SIGKILL after the
+  grace period on timeout/cancel, and also drains/kills leftover group members
+  after a child exits; a normal exit that leaves descendants in the captured
+  group is invalid (not adopted). This group check is limited to descendants
+  that stay in the captured process group: a grandchild that leaves via
+  setsid/setpgid is not detected and its exit may still be ok. When the
+  supervisor is a subreaper, zombie grandchildren can keep the group-liveness
+  check succeeding and consume grace+recovery (fail-safe, no orphan escape).
+  On Windows only the direct child is terminated/killed: descendant/process-tree
   cleanup is not guaranteed (no Job Object integration). The child contract is
   not to create grandchildren; the supervisor does not prevent that on Windows.
+  The `spawn` contract requires honouring the supervision kwargs
+  (start_new_session, shell, env, cwd, stdin/stdout/stderr), and if spawn raises
+  after creating the child the spawn implementation must clean the child up
+  (the supervisor never receives a handle).
   `write_supervision_result` writes a validated result file atomically.
   `run_calibration_sweep` takes a caller-supplied measurement callable (the
   engine does not acquire, compose or validate material), sweeps ascending from

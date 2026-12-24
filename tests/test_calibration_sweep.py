@@ -1109,6 +1109,9 @@ def test_supervisor_clock_nan_and_exception_do_not_wait_forever(tmp_path):
     )
     assert result.status == "timeout"
     assert result.adopted is False
+    assert result.recovered is False
+    assert process.terminate_calls >= 1
+    assert process.kill_calls >= 1
 
 
 def test_sweep_rejects_error_bearing_ok_results_and_nonzero_returncode(tmp_path):
@@ -1194,7 +1197,7 @@ def test_supervisor_rejects_fifo_result_without_blocking(tmp_path):
 
 
 @pytest.mark.skipif(not Path("/dev/zero").exists(), reason="needs /dev/zero")
-def test_supervisor_rejects_symlink_device_and_oversized_result(tmp_path):
+def test_supervisor_rejects_symlink_device_result(tmp_path):
     def symlink_spawn(command: Any, **kwargs: Any) -> Any:
         os.symlink("/dev/zero", kwargs["env"][ENV_RESULT_PATH])
         return _FakeProcess()
@@ -1208,6 +1211,8 @@ def test_supervisor_rejects_symlink_device_and_oversized_result(tmp_path):
     assert symlinked.adopted is False
     assert symlinked.payload is None
 
+
+def test_supervisor_rejects_oversized_result_any_platform(tmp_path):
     oversized_path = tmp_path / "oversized.json"
 
     def oversized_spawn(command: Any, **kwargs: Any) -> Any:
@@ -1542,6 +1547,8 @@ def test_supervisor_result_payload_edge_cases_and_duplicate_json(tmp_path):
          b'"complete":true,"status":"ok","throughput":NaN}'),
         (b'{"schema_version":1,"run_id":"run-1","run_id":"run-2","batch":1,'
          b'"workers":1,"complete":true,"status":"ok","throughput":1.0}'),
+        (b'{"schema_version":1,"run_id":"run-1","run_id":"run-1","batch":1,'
+         b'"workers":1,"complete":true,"status":"ok","throughput":1.0}'),
         b"\xff\xfe\x00not-utf8",
     ]
     for index, raw in enumerate(cases):
@@ -1599,3 +1606,189 @@ def test_sweep_mapping_bool_batch_is_not_accepted_as_one():
     assert result.status == "undetermined"
     assert result.payload is None
     assert result.samples and result.samples[0].failed is True
+
+
+def test_supervisor_does_not_delete_symlink_target(tmp_path):
+    if not hasattr(os, "symlink"):
+        pytest.skip("symlink unsupported")
+    target = tmp_path / "target.json"
+    target.write_text("keep-this", encoding="utf-8")
+    link = tmp_path / "result.json"
+    try:
+        os.symlink(target, link)
+    except OSError:
+        pytest.skip("symlink not permitted")
+    records: list[dict[str, Any]] = []
+
+    def spawn(command: Any, **kwargs: Any) -> Any:
+        records.append({"kwargs": kwargs})
+        env = kwargs["env"]
+        # 古い symlink はリンク自体が消え、リンク先は保持されている。
+        link_path = Path(env[ENV_RESULT_PATH])
+        assert not link_path.is_symlink()
+        assert target.read_text(encoding="utf-8") == "keep-this"
+        assert env[ENV_RESULT_PATH] == str(link)
+        write_supervision_result(
+            link_path,
+            run_id=env[ENV_RUN_ID],
+            batch=int(env[ENV_BATCH]),
+            workers=int(env[ENV_WORKERS]),
+            status="ok",
+            throughput=5.0,
+        )
+        return _FakeProcess()
+
+    result = run_supervised_condition(
+        run_id="symlink-target",
+        command=["fake-child"],
+        batch=1,
+        workers=1,
+        result_path=link,
+        timeout_s=2.0,
+        terminate_grace_s=0.5,
+        recovery_timeout_s=0.5,
+        poll_interval_s=0.05,
+        spawn=spawn,
+    )
+    assert result.status == "ok"
+    assert result.adopted is True
+    assert target.read_text(encoding="utf-8") == "keep-this"
+    assert target.exists()
+    assert link.exists() and not link.is_symlink()
+    assert records
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process group test")
+def test_supervisor_disables_group_signalling_on_pgid_mismatch(tmp_path):
+    def ignoring_spawn(command: Any, **kwargs: Any) -> Any:
+        # start_new_session 等の kwargs を意図的に無視し、監督者と同じグループで起動する。
+        return subprocess.Popen(
+            list(command), stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    result = run_supervised_condition(
+        run_id="pgid-mismatch",
+        command=[sys.executable, "-c", "import time; time.sleep(30)"],
+        batch=1,
+        workers=1,
+        result_path=tmp_path / "result.json",
+        timeout_s=0.2,
+        terminate_grace_s=0.3,
+        recovery_timeout_s=0.3,
+        poll_interval_s=0.05,
+        spawn=ignoring_spawn,
+    )
+    # 監督者自身のグループへ killpg していれば pytest ごと落ちる。ここまで来れば生存。
+    assert result.status == "timeout"
+    assert result.adopted is False
+    assert any("group signalling disabled" in p for p in result.problems)
+    assert result.recovered is True
+
+
+def test_supervision_result_adopted_is_strict():
+    valid_payload = _result_payload(run_id="r", batch=2, workers=1, throughput=10.0)
+    good = SupervisionResult(
+        run_id="r", batch=2, workers=1, status="ok", payload=valid_payload,
+        returncode=0, recovered=True)
+    assert good.adopted is True
+
+    # ok + error はプロパティ単体でも不採用。
+    error_payload = _result_payload(
+        run_id="r", batch=2, workers=1, throughput=10.0, error="OOM")
+    error_result = SupervisionResult(
+        run_id="r", batch=2, workers=1, status="ok", payload=error_payload,
+        returncode=0, recovered=True)
+    assert error_result.adopted is False
+
+    for kwargs in (
+        {"returncode": False},
+        {"returncode": True},
+        {"returncode": 1},
+        {"returncode": None},
+        {"returncode": 0, "recovered": False},
+        {"returncode": 0, "recovered": "false"},
+        {"returncode": 0, "recovered": 1},
+        {"returncode": 0, "problems": ("warning",)},
+        {"returncode": 0, "payload": None},
+        {"returncode": 0, "status": "failed"},
+    ):
+        base = {
+            "run_id": "r", "batch": 2, "workers": 1, "status": "ok",
+            "payload": valid_payload, "returncode": 0, "recovered": True,
+        }
+        base.update(kwargs)
+        assert SupervisionResult(**base).adopted is False, kwargs
+
+    # スイープの採用判定も戻り値の型・真偽値を厳密に扱う。
+    def bool_returncode(condition: SweepCondition) -> SupervisionResult:
+        return SupervisionResult(
+            run_id="r", batch=condition.batch, workers=condition.workers,
+            status="ok",
+            payload=_result_payload(
+                run_id="r", batch=condition.batch, workers=condition.workers,
+                throughput=10.0),
+            returncode=False,
+        )
+
+    bool_result = _sweep(bool_returncode, batch_ceiling=1, workers_ceiling=1)
+    assert bool_result.status == "undetermined"
+
+    def str_recovered(condition: SweepCondition) -> SupervisionResult:
+        bad_recovered: Any = "false"
+        return SupervisionResult(
+            run_id="r", batch=condition.batch, workers=condition.workers,
+            status="ok",
+            payload=_result_payload(
+                run_id="r", batch=condition.batch, workers=condition.workers,
+                throughput=10.0),
+            returncode=0, recovered=bad_recovered,
+        )
+
+    str_recovered_result = _sweep(str_recovered, batch_ceiling=1, workers_ceiling=1)
+    assert str_recovered_result.status == "undetermined"
+    assert str_recovered_result.reason == "unrecovered_process"
+
+
+@pytest.mark.parametrize("bad_failed", [[], "", 0, None, "false"])
+def test_sweep_mapping_and_sample_failed_require_bool(bad_failed):
+    def measure_mapping(condition: SweepCondition) -> Any:
+        return {"batch": condition.batch, "workers": condition.workers,
+                "throughput": 10.0, "failed": bad_failed}
+
+    mapping = _sweep(measure_mapping, batch_ceiling=1, workers_ceiling=1)
+    assert mapping.status == "undetermined"
+    assert mapping.payload is None
+    assert mapping.samples and mapping.samples[0].failed is True
+
+    def measure_sample(condition: SweepCondition) -> CalibrationSample:
+        sample = CalibrationSample(
+            batch=condition.batch, workers=condition.workers, throughput=10.0)
+        object.__setattr__(sample, "failed", bad_failed)
+        return sample
+
+    from_sample = _sweep(measure_sample, batch_ceiling=1, workers_ceiling=1)
+    assert from_sample.status == "undetermined"
+    assert from_sample.payload is None
+    assert from_sample.samples and from_sample.samples[0].failed is True
+
+
+@pytest.mark.parametrize("error_value", ["", "OOM", 0, False, []])
+def test_sweep_mapping_any_present_error_is_failed(error_value):
+    def measure(condition: SweepCondition) -> Any:
+        return {"batch": condition.batch, "workers": condition.workers,
+                "throughput": 10.0, "error": error_value}
+
+    result = _sweep(measure, batch_ceiling=1, workers_ceiling=1)
+    assert result.status == "undetermined"
+    assert result.payload is None
+    assert result.samples and result.samples[0].failed is True
+
+
+def test_sweep_mapping_failed_false_and_absent_error_still_adopted():
+    def measure(condition: SweepCondition) -> Any:
+        return {"batch": condition.batch, "workers": condition.workers,
+                "throughput": 10.0, "failed": False, "error": None}
+
+    result = _sweep(measure, batch_ceiling=1, workers_ceiling=1)
+    assert result.status == "ok"
+    assert result.adopted is True

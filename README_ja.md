@@ -955,19 +955,33 @@ float/float16/double/整数/bool を許容、活性化は `sigmoid` と `none` �
   プロトコル上限超過・非 UTF-8・重複 JSON キーは拒否）と、スキーマ版・実行
   識別子・batch/workers 条件が一致し complete であることを要求します。部分結果・
   古い結果・識別子不一致・不正結果・非ゼロ終了・error 付き ok 結果は採用せず、
-  結果パスに残る古いファイルは起動前に削除します。条件単位タイムアウトは子を
+  結果パスに残る古いファイルは起動前に削除します。結果パスは親ディレクトリだけ
+  解決して最終名を保持した絶対パスにし、そこに既存の symlink があればリンク自体
+  だけを削除してリンク先実ファイルは保持します（後から作られた symlink は拒否）。
+  `SupervisionResult.adopted` は status ok・payload スキーマ・returncode 0（整数）・
+  recovered true（bool）・problems 空を検証し、error を伴う ok payload は採用
+  しません。条件単位タイムアウトは子を
   terminate し、呼び出し側指定の余裕幅後に kill してタイムアウト失敗を返します。
   キャンセルは子を終了させ結果ファイルを消して payload を返さず、タイムアウト・
   キャンセルで回収できなかった場合は problems に明記し `recovered=False` と
   分かる場合は pid を返します。時計が NaN/無限大を返す／例外を投げる場合も無限
   待ちせずタイムアウトへ倒し、spawn 後の例外（KeyboardInterrupt を含む）でも子を
   止めて結果ファイルを消してから再送出します。POSIX では spawn 時にプロセス
-  グループを捕捉し、タイムアウト・キャンセル時はグループへ SIGTERM → 余裕幅後
-  SIGKILL を行い、リーダー終了後もグループ残存を確認して終了・回収します。正常
-  終了でも子孫が残っていれば終了させたうえで invalid（不採用）にします。Windows
-  は直接の子の terminate/kill のみで、孫プロセスを含むツリー終了は保証しません
-  （Job Object 未導入）。子は孫プロセスを作らない契約ですが Windows では監督側で
-  防止しません。`write_supervision_result` は検証済み結果ファイルを原子的に
+  グループを捕捉しますが採用するのは pgid == 子 pid の場合だけです。監督 kwargs を
+  無視して別グループに入ったカスタム `spawn` ではグループ信号を使わず直接の子のみを
+  終了し、problems にグループ信号無効を明記します。タイムアウト・キャンセル時は
+  グループへ SIGTERM → 余裕幅後 SIGKILL を行い、リーダー終了後もグループ残存を
+  確認して終了・回収します。正常終了でも捕捉グループに子孫が残っていれば終了
+  させたうえで invalid（不採用）にします。このグループ検査は捕捉したプロセス
+  グループに残る子孫だけが対象で、setsid/setpgid でグループを離脱した孫は検出
+  できず ok になり得ます。監督者が subreaper の場合、死んだ孫がゾンビとして
+  グループに残りグループ生存確認が成功し続けて grace+recovery を使い切ることが
+  あります（fail-safe 側で孤児化はしません）。Windows は直接の子の terminate/kill
+  のみで、孫プロセスを含むツリー終了は保証しません（Job Object 未導入）。子は
+  孫プロセスを作らない契約ですが Windows では監督側で防止しません。`spawn` は
+  監督 kwargs（start_new_session・shell・env・cwd・stdin/stdout/stderr）を遵守
+  する契約で、子生成後に spawn 自身が例外を投げる場合は spawn 側が子を後始末します
+  （監督者はハンドルを受け取れません）。`write_supervision_result` は検証済み結果ファイルを原子的に
   書きます。`run_calibration_sweep` は呼び出し側が渡す測定 callable を受け
   （材料の取得・構成・検証はエンジンが行わない）、呼び出し側指定の刻み・天井で
   最小条件から昇順に掃引します（天井は上限で、刻みが一致した点だけを測る。刻みは
