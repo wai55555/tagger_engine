@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import platform
 import statistics
 import sys
@@ -20,11 +21,26 @@ from pathlib import Path
 EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
 
 
+def _cpu_info() -> str | None:
+    """CPU モデル名をベストエフォートで返す（Linux は /proc/cpuinfo）。"""
+    try:
+        proc = Path("/proc/cpuinfo")
+        if proc.is_file():
+            for line in proc.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.lower().startswith("model name"):
+                    return line.split(":", 1)[1].strip()
+    except OSError:
+        return None
+    return platform.processor() or None
+
+
 def _environment() -> dict:
     info: dict = {
         "python": platform.python_version(),
         "platform": platform.platform(),
         "machine": platform.machine(),
+        "cpu": _cpu_info(),
+        "logical_cpus": os.cpu_count(),
     }
     try:
         from PIL import Image
@@ -137,6 +153,8 @@ def _bench(paths: list[Path], repeats: int) -> dict:
                 "mean_time_ms": statistics.mean([r["time_ms"] for r in fmt_rows]),
                 "median_ms_per_megapixel": statistics.median(
                     [r["ms_per_megapixel"] for r in fmt_rows]),
+                "mean_ms_per_megapixel": statistics.mean(
+                    [r["ms_per_megapixel"] for r in fmt_rows]),
                 "mean_bytes": statistics.mean([r["bytes"] for r in fmt_rows]),
             }
             for fmt, fmt_rows in sorted(by_format.items())
@@ -176,7 +194,9 @@ def main(argv: list[str] | None = None) -> int:
             "ratio_median_ms_per_megapixel": _ratio(
                 chart["median_ms_per_megapixel"],
                 real["median_ms_per_megapixel"]),
-            "ratio_mean_ms_per_megapixel": None,
+            "ratio_mean_ms_per_megapixel": _ratio(
+                chart["mean_ms_per_megapixel"],
+                real["mean_ms_per_megapixel"]),
             "ratio_mean_time_ms": _ratio(
                 chart["mean_time_ms"], real["mean_time_ms"]),
         }

@@ -126,25 +126,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   texture, fine grain, grid, alignment bars). Decode cost (PIL open+load+RGB
   convert, ms per megapixel) was measured against a local 88-image real set:
   aggregate ratio mean 0.93x, median 1.09x, overall 0.93x, but per-format
-  ratios are 0.48x (JPEG, 2 real files), 1.44x (PNG) and 0.74x (WebP), so
-  format-wise decode-cost equivalence is not established or claimed.
-  Retrieval enforces https-only manifest URLs (no query/fragment), safe ASCII
-  file names, declared file count/file/total byte limits (64 files, 64 MiB per
-  file, 256 MiB total), streaming abort on limit overflow, default timeouts (30
-  s per request, 300 s overall deadline), actual image decode verification
-  (transcoded/truncated bodies rejected), per-version cache without refetching
-  the same version, and failed results with no material so calibration is
-  undetermined and table automatic values are used; retrieval time is returned
-  separately as elapsed_s. Generated-test-chart material is pinned to the
-  default 24-file specs (or caller-supplied expected_specs) and manifest names
-  colliding with chart names are rejected; generated output is re-verified
-  before return. Material provenance maps generated_test_charts to synthetic
-  and extracted_real to original and can be passed to the sweep so saved
-  results keep the material source category. The decode measurement tool now
-  rejects missing/empty/unreadable inputs and reports per-format ratios,
-  resolution distributions and the measured environment. No Release
-  publishing, tagging, upload, network at import, real-image extraction or
-  Layer A changes are included.
+  ratios are 0.48x (JPEG, 2 real files), 1.44x (PNG, 82) and 0.74x (WebP, 4),
+  so format-wise decode-cost equivalence is not established or claimed.
+  Retrieval enforces https-only manifest URLs (no query/fragment) and rejects
+  redirects to non-https URLs in the default opener (https-to-https redirects
+  are allowed), safe ASCII file names, declared file count/file/total byte
+  limits (64 files, 64 MiB per file, 256 MiB total), streaming abort on limit
+  overflow, default timeouts (30 s per request, 300 s overall deadline) with
+  the overall deadline enforced during reading (remaining time lowered into the
+  response socket timeout per chunk, `read1` where available, slow-drip bodies
+  aborted at the deadline), actual image decode verification
+  (transcoded/truncated bodies rejected; 8192x8192 temporarily needs about
+  201 MB of RGB pixels plus working memory), per-version cache without
+  refetching the same version, and failed results with no material so
+  calibration is undetermined and table automatic values are used; retrieval
+  time is returned separately as elapsed_s. Generated-test-chart material is
+  pinned to the default 24-file specs (or caller-supplied expected_specs),
+  including rejecting self-consistent 24-file manifests with a changed
+  compression label, file name, variant or format, and manifest names colliding
+  with chart names are rejected; generated output is re-verified before return
+  (the manifest is replaced atomically; image files are written in place one by
+  one, so the set is not atomic across a crash during regeneration).
+  Material provenance maps generated_test_charts to synthetic and
+  extracted_real to original and can be passed to the sweep so saved results
+  keep the material source category. The decode measurement tool rejects
+  missing/empty/unreadable inputs on both chart and real sides and reports
+  per-format median/mean ms/Mpx ratios (charts / real), resolution
+  distributions and the measured environment including cpu and logical_cpus.
+  No Release publishing, tagging, upload, network at import, real-image
+  extraction or Layer A changes are included.
 - 較正材料テストチャート（層B）: `MATERIAL_MANIFEST_SCHEMA_VERSION`、
   `CHART_ALGORITHM_VERSION`、`CALIBRATION_MATERIAL_PROVENANCES`、
   `CalibrationChartSpec`、`CalibrationMaterial`、`CalibrationMaterialFetch`、
@@ -159,20 +169,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   圧縮テクスチャ、微細グレイン、グリッド、位置合わせバー）。ローカル実画像
   88 枚とのデコードコスト（PIL open+load+RGB convert、ms/Mpx）実測は全体比が
   平均 0.93x・中央値 1.09x・総時間/総画素 0.93x ですが、形式別比は JPEG 0.48x
-  （実画像2枚）・PNG 1.44x・WebP 0.74x で形式別の同等性は成立せず、同等とは
-  主張しません。取得は manifest_url を https のみ（query/fragment なし）、
-  ファイル名を安全な ASCII 名に限定し、宣言ファイル数・1ファイル・合計の上限
-  （64 件・64 MiB・256 MiB）と読み込み中の上限打ち切り、既定 timeout（30 秒／
-  全体 300 秒）、実際の画像デコード確認（切り詰め画像拒否）を追加。版ごとに
-  キャッシュして同じ版は再取得せず、失敗・破損・オフラインは material=None の
-  失敗で較正を判定不能として表引き自動値へ戻し、取得時間を elapsed_s で別途
-  返します。生成テストチャートは既定 24 ファイル仕様（または呼び出し側の
-  expected_specs）へ固定し、チャート名と衝突する manifest_name を拒否し、返却
-  前に再検証します。材料出所は generated_test_charts → synthetic、
-  extracted_real → original に対応し、掃引へ渡すと保存結果の material_source
-  に残ります。計測ツールは不存在・空・読取不能をエラー終了とし、形式別比・
-  解像度分布・実測環境を出力します。Release 公開・タグ・アップロード・import 時
-  ネットワーク・実画像抽出・層A変更は含みません。
+  （実画像2枚）・PNG 1.44x（82枚）・WebP 0.74x（4枚）で形式別の同等性は成立
+  せず、同等とは主張しません。取得は manifest_url を https のみ（query/fragment
+  なし）とし、既定 opener は https 以外へのリダイレクトも拒否（https→https は
+  許可）、ファイル名を安全な ASCII 名に限定し、宣言ファイル数・1ファイル・合計の
+  上限（64 件・64 MiB・256 MiB）と読み込み中の上限打ち切り、既定 timeout（30
+  秒／全体 300 秒）を追加。全体期限は読み込み中にも強制し、チャンクごとに残り
+  時間を応答ソケットの timeout へ反映、可能なら `read1` を使い、低速 drip でも
+  期限超過で打ち切ります。実際の画像デコード確認（切り詰め画像拒否、8192x8192
+  は RGB 画素で約 201MB＋作業領域）も実施。版ごとにキャッシュして同じ版は再取得
+  せず、失敗・破損・オフラインは material=None の失敗で較正を判定不能として表引き
+  自動値へ戻し、取得時間を elapsed_s で別途返します。生成テストチャートは既定 24
+  ファイル仕様（または呼び出し側の expected_specs）へ固定し、24 件のままでも圧縮
+  ラベル・ファイル名・variant・形式が違う自己整合マニフェストを拒否し、チャート名と
+  衝突する manifest_name も拒否、返却前に再検証します（マニフェストは原子的に置換、
+  画像は 1 枚ずつ in-place のため再生成中のクラッシュで集合は非原子的）。材料出所は
+  generated_test_charts → synthetic、extracted_real → original に対応し、掃引へ
+  渡すと保存結果の material_source に残ります。計測ツールはチャート側・実画像側とも
+  不存在・空・読取不能をエラー終了とし、形式別の中央値/平均 ms/Mpx 比（charts /
+  real）・解像度分布・cpu と logical_cpus を含む実測環境を出力します。Release 公開・
+  タグ・アップロード・import 時ネットワーク・実画像抽出・層A変更は含みません。
 
 ### Fixed
 

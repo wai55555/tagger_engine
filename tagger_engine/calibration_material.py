@@ -15,12 +15,16 @@
   （呼び出し側は表引き自動値で処理する）。キャッシュは版ごとに分け、同じ版では
   再取得しない。取得・検証の所要時間は ``elapsed_s`` で別途返し、較正本体の
   予算には含めない。
-- 取得の信頼境界と上限: manifest_url は https のみ（query/fragment なし）、
-  ファイル名はマニフェスト側の安全な ASCII 名。ファイル数・1ファイル・合計の
-  上限を宣言値と読み込み中の両方で検査し、既定 fetcher は既定 timeout
-  （30 秒）と全体期限（既定 300 秒）で打ち切る。カスタム fetcher には timeout を
-  渡さないため、期限管理は呼び出し側の責務。マニフェスト自体の署名検証は行わず、
-  完全性はリリース資産の HTTPS 配信と SHA256 照合に依存する。
+- 取得の信頼境界と上限: manifest_url は https のみ（query/fragment なし）で、
+  既定 fetcher は https 以外へのリダイレクトも拒否する。ファイル名はマニフェスト
+  側の安全な ASCII 名。ファイル数・1ファイル・合計の上限を宣言値と読み込み中の
+  両方で検査し、既定 fetcher はチャンクごとに残り時間をソケット timeout へ反映
+  して全体期限（既定 300 秒）を読み込み中にも強制する（1 リクエストの timeout
+  既定 30 秒）。カスタム fetcher には timeout を渡さないため、期限管理は呼び出し
+  側の責務。マニフェスト自体の署名検証は行わず、完全性はリリース資産の HTTPS
+  配信と SHA256 照合に依存する。検証時は画像を実デコードするため、8192x8192 の
+  ような大寸法では RGB 画素で約 201MB と作業領域を要する（マニフェストの寸法上限
+  は 1 辺 8192、検証は 1 ファイルずつ順次デコード）。
 - ``generated_test_charts`` は構成を固定する（既定 4解像度×3形式×2圧縮=24 または
   呼び出し側が ``expected_specs`` で明示）。``extracted_real`` は構成を固定しない。
   ``chart_algorithm_version`` は両方の出所でスキーマ必須項目として同じ値を要求する。
@@ -654,7 +658,11 @@ def verify_material_files(
     verify_image_headers: bool = True,
     expected_specs: Sequence[CalibrationChartSpec] | None = None,
 ) -> list[str]:
-    """マニフェストと実ファイル（サイズ・SHA256・形式・寸法・デコード）を照合する。"""
+    """マニフェストと実ファイル（サイズ・SHA256・形式・寸法・デコード）を照合する。
+
+    画像は実際に ``image.load()`` でデコードするため、大寸法画像では RGB 画素
+    分のメモリを一時的に要する（1 辺 8192 で約 201MB、1 ファイルずつ順次）。
+    """
     problems = material_manifest_problems(manifest, expected_specs=expected_specs)
     if problems:
         return problems
@@ -727,7 +735,10 @@ def generate_calibration_charts(
     出力先は既存ディレクトリへの追記で、旧ファイルの削除は行わない（利用者の
     既存ファイルを消さないため）。symlink の出力先・チャート・マニフェストは
     拒否し、マニフェストは一時ファイルから置換、返却前にマニフェストと全画像を
-    再検証する。8192x8192 級の仕様は作業配列で数 GB を要するため大容量環境専用。
+    再検証する。画像ファイル群は個別に in-place 書き込みするため集合としての
+    原子性はなく、再生成中のクラッシュで旧材料が混在し得る（集合の入れ替えは
+    新しいディレクトリへ生成してから行う）。8192x8192 級の仕様は作業配列で数 GB
+    を要するため大容量環境専用。
     """
     version_value = _validate_version(version)
     name_problem = _safe_file_name_problem(manifest_name, "manifest_name")
@@ -925,25 +936,101 @@ def load_calibration_material(
     return material, []
 
 
+def _make_redirect_handler() -> Any:
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+
+    class _Handler(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            absolute = urllib.parse.urljoin(req.full_url, str(newurl))
+            parsed = urllib.parse.urlsplit(absolute)
+            if parsed.scheme.lower() != "https":
+                raise urllib.error.URLError(
+                    "redirect to a non-https URL is not allowed")
+            return super().redirect_request(
+                req, fp, code, msg, headers, absolute)
+
+    return _Handler()
+
+
+_HTTPS_OPENER: Any = None
+
+
+def _open_url(url: str, timeout_s: float) -> Any:
+    """https 限定の opener で URL を開く（リダイレクトも https のみ許可）。"""
+    global _HTTPS_OPENER
+    import urllib.request
+
+    if _HTTPS_OPENER is None:
+        _HTTPS_OPENER = urllib.request.build_opener(_make_redirect_handler())
+    return _HTTPS_OPENER.open(url, timeout=timeout_s)
+
+
+def _response_socket(response: Any) -> Any:
+    """HTTP 応答の基底ソケットをベストエフォートで取得する。"""
+    try:
+        return response.fp.raw._sock  # type: ignore[no-any-return]
+    except Exception:  # noqa: BLE001 - 実装依存の属性探索
+        return None
+
+
+def _apply_response_timeout(response: Any, timeout_s: float) -> None:
+    """読み込みごとの残り時間をソケットのタイムアウトへ反映する。"""
+    sock = _response_socket(response)
+    if sock is not None:
+        try:
+            sock.settimeout(max(0.001, timeout_s))
+        except Exception:  # noqa: BLE001, S110 - best-effort socket tuning
+            pass
+
+
 def _default_fetcher(
     url: str,
     timeout_s: float,
     max_bytes: int,
+    deadline: float | None,
 ) -> bytes:
-    """既定 fetcher。読み込み中に max_bytes を超えたら打ち切る。"""
-    import urllib.request
+    """既定 fetcher。読み込み中に上限超過・全体期限超過で打ち切る。
 
+    urlopen の timeout はソケットの無通信タイムアウトで、少しずつ届く低速応答
+    ではリセットされるため、チャンクごとに残り時間をソケットへ設定し直し、
+    期限を過ぎたら ``ValueError`` で打ち切る。``read1`` が使える応答では
+    バッファ満杯まで待たずに読む。
+    """
     chunks: list[bytes] = []
     total = 0
-    with urllib.request.urlopen(url, timeout=timeout_s) as response:
+    with _open_url(url, timeout_s) as response:
         while True:
-            chunk = response.read(_CHUNK_BYTES)
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ValueError("material fetch deadline exceeded")
+                _apply_response_timeout(response, min(timeout_s, remaining))
+            reader = getattr(response, "read1", None)
+            try:
+                if callable(reader):
+                    raw_chunk = reader(_CHUNK_BYTES)
+                else:
+                    raw_chunk = response.read(_CHUNK_BYTES)
+                if not raw_chunk:
+                    chunk = b""
+                elif isinstance(raw_chunk, (bytes, bytearray)):
+                    chunk = bytes(raw_chunk)
+                else:
+                    chunk = bytes(raw_chunk)  # type: ignore[arg-type]
+            except (TimeoutError, OSError) as exc:
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise ValueError("material fetch deadline exceeded") from exc
+                raise
             if not chunk:
                 break
             total += len(chunk)
             if total > max_bytes:
                 raise ValueError("response exceeds the allowed byte limit")
             chunks.append(chunk)
+            if deadline is not None and time.monotonic() > deadline:
+                raise ValueError("material fetch deadline exceeded")
     return b"".join(chunks)
 
 
@@ -964,7 +1051,7 @@ def _fetch_url_bytes(
             DEFAULT_MATERIAL_FETCH_TIMEOUT_S if timeout_s is None else timeout_s)
         if remaining is not None:
             effective_timeout = min(effective_timeout, max(0.001, remaining))
-        data = _default_fetcher(url, effective_timeout, max_bytes)
+        data = _default_fetcher(url, effective_timeout, max_bytes, deadline)
     else:
         # カスタム fetcher には timeout を渡さない。呼び出し側が自身で期限を
         # 管理する必要がある（モジュール docstring と README に明記）。

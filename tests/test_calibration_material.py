@@ -731,9 +731,9 @@ def test_generated_material_rejects_non_default_composition(tmp_path):
     assert mismatch.material is None
 
 
-def test_manifest_problems_enforces_limits():
-    manifest = json.loads(
-        (Path("/tmp/mat_recheck") / "manifest.json").read_text(encoding="utf-8"))
+def test_manifest_problems_enforces_limits(tmp_path):
+    generated = generate_calibration_charts(tmp_path / "release", version="1")
+    manifest = generated.manifest
     assert material_manifest_problems(manifest) == []
     over_files = copy.deepcopy(manifest)
     entries = over_files["files"]
@@ -816,15 +816,15 @@ def test_fetch_default_fetcher_stops_reading_at_limit(monkeypatch, tmp_path):
     created = {}
     opened = []
 
-    def fake_urlopen(url, timeout=None):
+    def fake_open(url, timeout=None):
         response = HugeResponse()
         created["response"] = response
         opened.append((url, timeout))
         return response
 
-    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr(material_module, "_open_url", fake_open)
     result = fetch_calibration_material(
-        manifest_url=MANIFEST_URL, version="v1",
+        manifest_url=MANIFEST_URL, version="v2",
         cache_dir=tmp_path / "cache")
     assert result.status == "failed"
     assert result.material is None
@@ -835,8 +835,201 @@ def test_fetch_default_fetcher_stops_reading_at_limit(monkeypatch, tmp_path):
     assert created["response"].reads <= expected_reads
     assert opened[0][0] == MANIFEST_URL
     assert opened[0][1] == material_module.DEFAULT_MATERIAL_FETCH_TIMEOUT_S
-    assert "material fetch failed" in result.problems[0] or result.problems
+    assert result.problems
 
+
+def test_fetch_default_fetcher_enforces_overall_deadline_during_drip(
+    monkeypatch, tmp_path,
+):
+    """低速 drip 応答でも読み込み中に全体期限で打ち切る。"""
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(material_module.time, "monotonic", lambda: clock["now"])
+
+    class FakeSocket:
+        def __init__(self):
+            self.timeouts = []
+
+        def settimeout(self, value):
+            self.timeouts.append(value)
+
+    class DripResponse:
+        def __init__(self):
+            self.sock = FakeSocket()
+            self.reads = 0
+            self.closed = False
+            self.fp = type("FP", (), {
+                "raw": type("RAW", (), {"_sock": self.sock})()})()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.closed = True
+            return False
+
+        def read1(self, size):
+            self.reads += 1
+            # 1 チャンクごとに 40 秒進む低速 drip（timeout より間隔は短い）。
+            clock["now"] += 40.0
+            return b"x" * 16
+
+    created = {}
+    opened = []
+
+    def fake_open(url, timeout=None):
+        response = DripResponse()
+        created["response"] = response
+        opened.append((url, timeout))
+        return response
+
+    monkeypatch.setattr(material_module, "_open_url", fake_open)
+    result = fetch_calibration_material(
+        manifest_url=MANIFEST_URL, version="v2",
+        cache_dir=tmp_path / "cache", max_fetch_s=100.0)
+    assert result.status == "failed"
+    assert result.material is None
+    assert any("deadline" in p for p in result.problems)
+    # 100 秒期限なので 3 チャンク前後で終わり、無期限に読み続けない。
+    assert created["response"].reads <= 4
+    assert created["response"].closed is True
+    # 読み込みごとに残り時間がソケット timeout へ反映される（100→60→20）。
+    assert created["response"].sock.timeouts[0] == 30.0
+    assert created["response"].sock.timeouts[1] == 30.0
+    assert abs(created["response"].sock.timeouts[2] - 20.0) < 1e-6
+    # urlopen へは既定 timeout と残り時間の小さい方が渡る。
+    assert opened[0][1] == material_module.DEFAULT_MATERIAL_FETCH_TIMEOUT_S
+
+
+def test_fetch_default_fetcher_detects_deadline_after_read_and_timeout_errors(
+    monkeypatch, tmp_path,
+):
+    clock = {"now": 500.0}
+    monkeypatch.setattr(material_module.time, "monotonic", lambda: clock["now"])
+
+    class SlowResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read1(self, size):
+            clock["now"] += 60.0
+            return b"x" * 16
+
+    calls = {"n": 0}
+
+    def fake_open(url, timeout=None):
+        calls["n"] += 1
+        return SlowResponse()
+
+    monkeypatch.setattr(material_module, "_open_url", fake_open)
+    result = fetch_calibration_material(
+        manifest_url=MANIFEST_URL, version="v2",
+        cache_dir=tmp_path / "cache", timeout_s=5.0, max_fetch_s=50.0)
+    assert result.status == "failed"
+    assert result.material is None
+    # 1 回の read で期限を超えてもチャンク後チェックで打ち切る。
+    assert calls["n"] == 1
+    assert any("deadline" in p for p in result.problems)
+
+    # ソケットタイムアウトで deadline を過ぎている場合は deadline として報告。
+    clock["now"] = 1000.0
+
+    class TimeoutAtDeadline:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read1(self, size):
+            clock["now"] += 100.0
+            raise TimeoutError("timed out")
+
+    monkeypatch.setattr(
+        material_module, "_open_url", lambda url, timeout=None: TimeoutAtDeadline())
+    result2 = fetch_calibration_material(
+        manifest_url=MANIFEST_URL, version="v2",
+        cache_dir=tmp_path / "cache2", timeout_s=5.0, max_fetch_s=20.0)
+    assert result2.status == "failed"
+    assert any("deadline" in p for p in result2.problems)
+
+
+def test_fetch_explicit_timeout_and_remaining_time_propagation(
+    monkeypatch, tmp_path,
+):
+    clock = {"now": 2000.0}
+    monkeypatch.setattr(material_module.time, "monotonic", lambda: clock["now"])
+    opened = []
+
+    class EmptyResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read1(self, size):
+            return b""
+
+    def fake_open(url, timeout=None):
+        opened.append((url, timeout))
+        return EmptyResponse()
+
+    monkeypatch.setattr(material_module, "_open_url", fake_open)
+    result = fetch_calibration_material(
+        manifest_url=MANIFEST_URL, version="v2",
+        cache_dir=tmp_path / "cache", timeout_s=7.0, max_fetch_s=100.0)
+    # マニフェスト応答が空なので失敗するが、timeout の伝播を確認できる。
+    assert result.status == "failed"
+    assert opened[0][1] == 7.0
+
+    # 全体期限の残りが timeout_s より短ければ残り時間へ絞る。
+    clock["now"] = 3000.0
+    opened.clear()
+    release = tmp_path / "release-remaining"
+    material = _generate_small(release, version="v4")
+    manifest_bytes = (release / "manifest.json").read_bytes()
+    base_url = MANIFEST_URL.rsplit("/", 1)[0]
+    file_map = {
+        f"{base_url}/{entry['name']}": (release / entry["name"]).read_bytes()
+        for entry in material.manifest["files"]
+    }
+    file_map[MANIFEST_URL] = manifest_bytes
+
+    class ChunkResponse:
+        def __init__(self, data: bytes):
+            self.data = data
+            self.offset = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read1(self, size):
+            chunk = self.data[self.offset:self.offset + size]
+            self.offset += len(chunk)
+            return chunk
+
+    def advancing_open(url, timeout=None):
+        opened.append((url, timeout))
+        clock["now"] += 0.25
+        return ChunkResponse(file_map[url])
+
+    monkeypatch.setattr(material_module, "_open_url", advancing_open)
+    # 期限 1 秒、timeout 30 秒 → open 時の残り 1 秒、後のファイル取得はさらに絞る。
+    result2 = fetch_calibration_material(
+        manifest_url=MANIFEST_URL, version="v4",
+        cache_dir=tmp_path / "cache2", max_fetch_s=1.0,
+        expected_specs=_small_specs())
+    assert result2.status == "failed"
+    assert opened[0][1] == 1.0
+    assert any("deadline" in p for p in result2.problems)
+    if len(opened) > 1 and len(opened) <= 4:
+        assert all(entry[1] < 1.0 for entry in opened[1:])
 
 def test_fetch_custom_fetcher_exceeding_limit_or_deadline_fails(tmp_path):
     release = tmp_path / "release"
@@ -887,7 +1080,10 @@ def test_generate_rejects_manifest_name_collision_and_bad_paths(tmp_path):
     target = tmp_path / "target"
     target.mkdir()
     link = tmp_path / "link"
-    link.symlink_to(target)
+    try:
+        link.symlink_to(target)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink not permitted")
     with pytest.raises(ValueError):
         generate_calibration_charts(link, version="v1", specs=specs)
     # 生成後に返却値が実ファイルと一致している（再検証済み）。
@@ -1051,3 +1247,187 @@ def test_measure_tool_rejects_missing_empty_and_unreadable(tmp_path):
     time_ms = charts_stats["median_time_ms"]
     megapixels = 64 * 48 / 1_000_000.0
     assert abs(ms - time_ms / megapixels) < 1e-6
+
+
+def test_https_redirect_handler_rejects_non_https_location():
+    import urllib.error
+    import urllib.request
+
+    handler = material_module._make_redirect_handler()
+
+    request = urllib.request.Request(MANIFEST_URL)
+    for location in (
+            "http://example.invalid/evil.json",
+            "ftp://example.invalid/evil.json",
+            "file:///etc/passwd"):
+        with pytest.raises(urllib.error.URLError):
+            handler.redirect_request(
+                request, None, 302, "Found", {}, location)
+    # https へのリダイレクトは許可される（GitHub Release の https→https を壊さない）。
+    allowed = handler.redirect_request(
+        request, None, 302, "Found", {},
+        "https://objects.githubusercontent.com/asset?token=abc")
+    assert isinstance(allowed, urllib.request.Request)
+    assert allowed.full_url.startswith("https://objects.githubusercontent.com/")
+
+
+def test_generated_default_composition_rejects_wrong_label_name_or_variant(
+    tmp_path,
+):
+    material = generate_calibration_charts(tmp_path / "release", version="1")
+    base = material.manifest
+    assert len(base["files"]) == 24
+    assert material_manifest_problems(base) == []
+
+    # 24 件のまま自己整合のまま、圧縮ラベルだけ 1 件差し替え。
+    wrong_compression = copy.deepcopy(base)
+    first = wrong_compression["files"][0]
+    first["compression"] = "jpeg_quality=50"
+    wrong_compression["composition"] = material_module._composition_for_files(
+        wrong_compression["files"])
+    assert any("expected generated chart spec" in p
+               for p in material_manifest_problems(wrong_compression))
+
+    # 24 件のまま自己整合のまま、ファイル名だけ差し替え。
+    wrong_name = copy.deepcopy(base)
+    wrong_name["files"][0]["name"] = "chart-99-640x480-jpeg-jpeg-quality70.jpg"
+    wrong_name["composition"] = material_module._composition_for_files(
+        wrong_name["files"])
+    assert any("expected generated chart spec" in p
+               for p in material_manifest_problems(wrong_name))
+
+    # 24 件のまま自己整合のまま、variant だけ差し替え。
+    wrong_variant = copy.deepcopy(base)
+    wrong_variant["files"][0]["variant"] = 9
+    wrong_variant["composition"] = material_module._composition_for_files(
+        wrong_variant["files"])
+    assert any("expected generated chart spec" in p
+               for p in material_manifest_problems(wrong_variant))
+
+    # 形式だけ差し替え（拡張子は形式に合わせて自己整合を保つ）。
+    wrong_format = copy.deepcopy(base)
+    entry = wrong_format["files"][0]
+    entry["format"] = "PNG"
+    entry["compression"] = "png_compress_level=1"
+    entry["name"] = entry["name"].rsplit(".", 1)[0] + ".png"
+    wrong_format["composition"] = material_module._composition_for_files(
+        wrong_format["files"])
+    assert any("expected generated chart spec" in p
+               for p in material_manifest_problems(wrong_format))
+
+    # 期待仕様を明示すればその構成を許可する。
+    assert material_manifest_problems(wrong_variant, expected_specs=(
+        CalibrationChartSpec(
+            width=640, height=480, format="JPEG",
+            compression="jpeg_quality=70", variant=0),
+    ))  # 件数不一致で拒否
+
+
+def test_measure_tool_ratio_values_and_direction_are_pinned(tmp_path):
+    import importlib
+    import subprocess as sp
+
+    Image = importlib.import_module("PIL.Image")
+    tool = ROOT / "tools" / "measure_calibration_chart_decode.py"
+    charts = tmp_path / "charts"
+    charts.mkdir()
+    real = tmp_path / "real"
+    real.mkdir()
+    # 同じ画像・同じ形式なら比は 1x 方向（charts / real）。
+    Image.new("RGB", (64, 48), (10, 20, 30)).save(charts / "a.png")
+    Image.new("RGB", (64, 48), (40, 50, 60)).save(real / "r.png")
+    proc = sp.run(
+        [sys.executable, str(tool), "--charts-dir", str(charts),
+         "--real-dir", str(real), "--repeats", "1"],
+        capture_output=True, text=True, encoding="utf-8", timeout=120, check=False)
+    assert proc.returncode == 0, proc.stderr
+    payload = json.loads(proc.stdout)
+    ratio = payload["ratio_by_format"]["PNG"]
+    assert ratio["chart_count"] == 1
+    assert ratio["real_count"] == 1
+    assert ratio["ratio_mean_ms_per_megapixel"] is not None
+    assert ratio["ratio_median_ms_per_megapixel"] is not None
+    chart_ms = payload["charts"]["by_format"]["PNG"]["median_ms_per_megapixel"]
+    real_ms = payload["real"]["by_format"]["PNG"]["median_ms_per_megapixel"]
+    assert ratio["ratio_median_ms_per_megapixel"] == pytest.approx(
+        chart_ms / real_ms)
+    assert ratio["ratio_mean_ms_per_megapixel"] == pytest.approx(
+        payload["charts"]["by_format"]["PNG"]["mean_ms_per_megapixel"]
+        / payload["real"]["by_format"]["PNG"]["mean_ms_per_megapixel"])
+    # 向きは charts / real（小さい画像を charts に置けば 1x 付近、拡大すれば増える）。
+    assert 0.2 <= ratio["ratio_median_ms_per_megapixel"] <= 5.0
+    assert payload["ratio_median_ms_per_megapixel"] == pytest.approx(
+        payload["charts"]["median_ms_per_megapixel"]
+        / payload["real"]["median_ms_per_megapixel"])
+    assert payload["ratio_mean_ms_per_megapixel"] == pytest.approx(
+        payload["charts"]["mean_ms_per_megapixel"]
+        / payload["real"]["mean_ms_per_megapixel"])
+    env = payload["environment"]
+    assert env["cpu"] and env["logical_cpus"]
+    assert env["pillow"] and env["numpy"] and env["python"]
+
+    # charts 側が 4 倍のピクセル数なら ms/Mpx 比は概ね 1x のまま、
+    # charts を巨大にした分だけ時間は増えるが画像あたり cost は正規化される。
+    big_charts = tmp_path / "big-charts"
+    big_charts.mkdir()
+    Image.new("RGB", (128, 96), (10, 20, 30)).save(big_charts / "a.png")
+    proc2 = sp.run(
+        [sys.executable, str(tool), "--charts-dir", str(big_charts),
+         "--real-dir", str(real), "--repeats", "1"],
+        capture_output=True, text=True, encoding="utf-8", timeout=120, check=False)
+    assert proc2.returncode == 0, proc2.stderr
+    payload2 = json.loads(proc2.stdout)
+    ratio2 = payload2["ratio_by_format"]["PNG"]
+    assert ratio2["ratio_median_ms_per_megapixel"] == pytest.approx(
+        payload2["charts"]["by_format"]["PNG"]["median_ms_per_megapixel"]
+        / payload2["real"]["by_format"]["PNG"]["median_ms_per_megapixel"])
+    assert payload2["charts"]["resolutions"] == {"128x96": 1}
+    assert payload2["real"]["resolutions"] == {"64x48": 1}
+
+
+def test_measure_tool_rejects_bad_real_side_inputs(tmp_path):
+    import importlib
+    import subprocess as sp
+
+    Image = importlib.import_module("PIL.Image")
+    tool = ROOT / "tools" / "measure_calibration_chart_decode.py"
+    charts = tmp_path / "charts"
+    charts.mkdir()
+    Image.new("RGB", (64, 48), (10, 20, 30)).save(charts / "a.png")
+
+    # real 側が不存在
+    proc = sp.run(
+        [sys.executable, str(tool), "--charts-dir", str(charts),
+         "--real-dir", str(tmp_path / "absent")],
+        capture_output=True, text=True, encoding="utf-8", timeout=60, check=False)
+    assert proc.returncode == 2
+    assert "does not exist" in proc.stderr
+    # real 側が空
+    empty = tmp_path / "empty-real"
+    empty.mkdir()
+    proc2 = sp.run(
+        [sys.executable, str(tool), "--charts-dir", str(charts),
+         "--real-dir", str(empty)],
+        capture_output=True, text=True, encoding="utf-8", timeout=60, check=False)
+    assert proc2.returncode == 2
+    assert "no real images" in proc2.stderr
+    # real 側が読取不能画像
+    bad = tmp_path / "bad-real"
+    bad.mkdir()
+    (bad / "bad.jpg").write_bytes(b"not an image")
+    proc3 = sp.run(
+        [sys.executable, str(tool), "--charts-dir", str(charts),
+         "--real-dir", str(bad)],
+        capture_output=True, text=True, encoding="utf-8", timeout=60, check=False)
+    assert proc3.returncode == 2
+    assert "cannot be read" in proc3.stderr
+    # real 側が複数ディレクトリで片方不存在でも失敗
+    real = tmp_path / "real"
+    real.mkdir()
+    Image.new("RGB", (64, 48), (40, 50, 60)).save(real / "r.png")
+    proc4 = sp.run(
+        [sys.executable, str(tool), "--charts-dir", str(charts),
+         "--real-dir", str(real), "--real-dir", str(tmp_path / "absent")],
+        capture_output=True, text=True, encoding="utf-8", timeout=60, check=False)
+    assert proc4.returncode == 2
+    assert "does not exist" in proc4.stderr

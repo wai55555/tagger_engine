@@ -2164,9 +2164,10 @@ process. The real set was passed with repeated `--real-dir` arguments; real
 images are not bundled or fetched by this repository. Units below are
 **milliseconds per megapixel** (ms/Mpx).
 
-Measurement environment: Python 3.12.3, Pillow 13.0.0, NumPy 2.5.5,
-Linux-6.18.40.1-microsoft-standard-WSL2 x86_64 (glibc 2.39), 13th Gen Intel
-Core i5-13600KF (20 logical CPUs).
+Measurement environment (also emitted by the tool's `environment` object as
+`python`/`platform`/`machine`/`cpu`/`logical_cpus`/`pillow`/`numpy`): Python
+3.12.3, Pillow 13.0.0, NumPy 2.5.5, Linux-6.18.40.1-microsoft-standard-WSL2
+x86_64 (glibc 2.39), 13th Gen Intel Core i5-13600KF (20 logical CPUs).
 
 Real-image resolution distribution: 1100x606 x70, 1100x688 x7, 520x420 x2, and
 one each of 1002x1029, 1289x1077, 1342x1080, 1915x1080, 1930x1074, 915x1001,
@@ -2183,11 +2184,16 @@ one each of 1002x1029, 1289x1077, 1342x1080, 1915x1080, 1930x1074, 915x1001,
 
 Per-format comparison (median ms/Mpx; the real set has only 2 JPEG and 4 WebP):
 
-| Format | Charts (n) | Charts ms/Mpx | Real (n) | Real ms/Mpx | Ratio median ms/Mpx | Ratio mean time |
-|---|---:|---:|---:|---:|---:|---:|
-| JPEG | 8 | 3.65 | 2 | 7.67 | 0.48x | 0.26x |
-| PNG | 8 | 16.21 | 82 | 11.22 | 1.44x | 2.08x |
-| WebP | 8 | 12.24 | 4 | 16.59 | 0.74x | 0.55x |
+| Format | Charts (n) | Charts ms/Mpx | Real (n) | Real ms/Mpx | Ratio median ms/Mpx |
+|---|---:|---:|---:|---:|---:|
+| JPEG | 8 | 3.65 | 2 | 7.67 | 0.48x |
+| PNG | 8 | 16.21 | 82 | 11.22 | 1.44x |
+| WebP | 8 | 12.24 | 4 | 16.59 | 0.74x |
+
+(The tool also reports per-format mean-ms/Mpx ratio and mean-time ratio; the
+table above uses the median ms/Mpx ratio, which is a normalized per-pixel
+comparison. Unnormalized mean-time ratios are not shown here because they mix
+image size with format cost.)
 
 The aggregate per-megapixel ratio is close to 1x (mean 0.93x, median 1.09x,
 overall 0.93x), **but the per-format ratios are not equivalent** (0.48x-1.44x)
@@ -2215,7 +2221,9 @@ calibration as undetermined, not save a result, and use the table automatic
 values.
 
 Trust boundary and limits: `manifest_url` must be `https` with no query or
-fragment; chart file names are safe ASCII names from the manifest joined to
+fragment, and the default fetcher's opener also rejects redirects to any
+non-https URL (https-to-https redirects such as GitHub Release asset redirects
+are allowed); chart file names are safe ASCII names from the manifest joined to
 the manifest's base URL; manifest files may declare at most 64 entries, 64 MiB
 per file and 256 MiB in total (`MAX_MATERIAL_FILES`,
 `MAX_MATERIAL_FILE_BYTES`, `MAX_MATERIAL_TOTAL_BYTES`). Declared overruns fail
@@ -2223,10 +2231,17 @@ before any file download; the default fetcher also aborts while reading when a
 response exceeds the manifest/file size limit, using a per-request timeout of
 30 s (`DEFAULT_MATERIAL_FETCH_TIMEOUT_S` when `timeout_s` is omitted) and an
 overall fetch deadline of 300 s (`DEFAULT_MATERIAL_MAX_FETCH_S` when
-`max_fetch_s` is omitted). A custom `fetcher` is not passed a timeout and must
-manage its own deadlines; the limit and deadline checks still apply after it
-returns. The manifest itself is not signed; integrity relies on the HTTPS
-Release asset delivery plus SHA256 verification. The cache is keyed by version
+`max_fetch_s` is omitted). The overall deadline is enforced **during** reading:
+each chunk recomputes the remaining time and updates the response socket
+timeout to the smaller of the per-request timeout and the remaining time, reads
+with `read1` when available (so a buffered `read` cannot block past the
+deadline), and aborts with a deadline failure once it has passed even for a
+slow drip response. A custom `fetcher` is not passed a timeout and must manage
+its own deadlines; the limit and deadline checks still apply after it returns.
+The manifest itself is not signed; integrity relies on the HTTPS Release asset
+delivery plus SHA256 verification. Verification decodes each image body with
+`image.load()`, so a large image such as 8192x8192 temporarily needs about
+201 MB of RGB pixels plus working memory (files are decoded one at a time). The cache is keyed by version
 and a valid cached version is never re-downloaded; a changed version fetches a
 new cache directory. Cache corruption fails permanently for that version until
 the cache directory `cache_dir/<version>/` is removed and the fetch is retried.
@@ -2247,7 +2262,12 @@ schema field for both provenances and currently must equal 1; for
 the image generator. The generator writes into the target directory without
 deleting existing files (`generate_calibration_charts` is an explicit offline
 authoring tool; the manifest is replaced atomically and generated output is
-re-verified before returning).
+re-verified before returning). The image files themselves are written in place
+one by one, so the set is not atomic across a crash during regeneration: old
+and new images can be mixed until a full rerun (to swap a whole set atomically,
+generate into a new directory first). Generating at 8192x8192 needs several GB
+for the working arrays (the default specs max out at 1600x1200), so it is for
+large-memory environments.
 
 ## License
 
