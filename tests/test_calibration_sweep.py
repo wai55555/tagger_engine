@@ -73,6 +73,7 @@ class _FakeProcess:
         returncode: int = 0,
         ignore_terminate: bool = False,
         ignore_kill: bool = False,
+        pid: int | None = None,
     ) -> None:
         self.exit_after_polls = exit_after_polls
         self.returncode = returncode
@@ -83,6 +84,7 @@ class _FakeProcess:
         self.terminate_calls = 0
         self.kill_calls = 0
         self.poll_exception = False
+        self.pid = pid
 
     def poll(self) -> int | None:
         if self.poll_exception:
@@ -540,11 +542,12 @@ def test_supervisor_real_child_process_writes_only_result_file(tmp_path):
 def _sweep(
     measure: Any,
     *,
-    clock: _Clock | None = None,
+    clock: Any = None,
     context: CalibrationContext | None = None,
     **overrides: Any,
 ) -> SweepResult:
     clock = clock or _Clock()
+    clock_fn = clock if callable(clock) else clock.time
     kwargs: dict[str, Any] = {
         "measure": measure,
         "context": context or _context(),
@@ -555,7 +558,7 @@ def _sweep(
         "workers_ceiling": 2,
         "budget_s": 120.0,
         "knee_fraction": 0.8,
-        "clock": clock.time,
+        "clock": clock_fn,
     }
     kwargs.update(overrides)
     return run_calibration_sweep(**kwargs)
@@ -698,6 +701,7 @@ def test_sweep_accepts_calibration_sample_mapping_and_supervision_result():
             payload=_result_payload(
                 run_id="r", batch=condition.batch, workers=condition.workers,
                 throughput=throughput),
+            returncode=0,
         )
 
     result = _sweep(
@@ -908,3 +912,690 @@ def test_sweep_response_types_have_pinned_shapes():
         run_id="r", batch=1, workers=1, status="timeout", payload=None)
     assert timeout.failed is True
     assert timeout.adopted is False
+
+
+# --- レビュー指摘（P1/P2/P3）の回帰テスト -----------------------------------
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _wait_pid_gone(pid: int, timeout: float = 3.0) -> bool:
+    import time as _time
+    deadline = _time.monotonic() + timeout
+    while _time.monotonic() < deadline:
+        if not _pid_alive(pid):
+            return True
+        # ゾンビは消滅扱い（PID1 の回収待ち）。
+        try:
+            with open(f"/proc/{pid}/stat", encoding="utf-8") as handle:
+                fields = handle.read().split()
+            if len(fields) > 2 and fields[2] == "Z":
+                return True
+        except OSError:
+            return True
+        _time.sleep(0.05)
+    return not _pid_alive(pid)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process group test")
+def test_supervisor_timeout_kills_sigterm_ignoring_grandchild(tmp_path):
+    pid_file = tmp_path / "grandchild.pid"
+    result_path = tmp_path / "result.json"
+    code = (
+        "import os, pathlib, signal, subprocess, sys, time\n"
+        "gc = subprocess.Popen([sys.executable, '-c', "
+        "'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)'])\n"
+        "pathlib.Path(os.environ['GC_PID_FILE']).write_text(str(gc.pid), encoding='utf-8')\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "time.sleep(60)\n"
+    )
+    env = dict(os.environ)
+    env["GC_PID_FILE"] = str(pid_file)
+    result = run_supervised_condition(
+        run_id="grandchild-timeout",
+        command=[sys.executable, "-c", code],
+        batch=1,
+        workers=1,
+        result_path=result_path,
+        timeout_s=1.5,
+        terminate_grace_s=0.3,
+        recovery_timeout_s=1.0,
+        poll_interval_s=0.05,
+        env=env,
+    )
+    assert result.status == "timeout"
+    assert result.adopted is False
+    assert result.payload is None
+    assert result.recovered is True
+    assert result.pid is not None
+    assert not result_path.exists()
+    assert pid_file.exists()
+    grandchild_pid = int(pid_file.read_text(encoding="utf-8"))
+    assert _wait_pid_gone(grandchild_pid), "grandchild survived timeout cleanup"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process group test")
+def test_supervisor_kills_leftover_grandchild_after_normal_exit(tmp_path):
+    pid_file = tmp_path / "grandchild.pid"
+    result_path = tmp_path / "result.json"
+    code = (
+        "import json, os, pathlib, subprocess, sys\n"
+        "gc = subprocess.Popen([sys.executable, '-c', "
+        "'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)'])\n"
+        "pathlib.Path(os.environ['GC_PID_FILE']).write_text(str(gc.pid), encoding='utf-8')\n"
+        "path = pathlib.Path(os.environ['TAGGER_ENGINE_CALIBRATION_RESULT_PATH'])\n"
+        "payload = {\n"
+        "    'schema_version': 1,\n"
+        "    'run_id': os.environ['TAGGER_ENGINE_CALIBRATION_RUN_ID'],\n"
+        "    'batch': int(os.environ['TAGGER_ENGINE_CALIBRATION_BATCH']),\n"
+        "    'workers': int(os.environ['TAGGER_ENGINE_CALIBRATION_WORKERS']),\n"
+        "    'complete': True, 'status': 'ok', 'throughput': 12.0,\n"
+        "}\n"
+        "path.write_text(json.dumps(payload), encoding='utf-8')\n"
+    )
+    env = dict(os.environ)
+    env["GC_PID_FILE"] = str(pid_file)
+    result = run_supervised_condition(
+        run_id="grandchild-normal-exit",
+        command=[sys.executable, "-c", code],
+        batch=1,
+        workers=1,
+        result_path=result_path,
+        timeout_s=10.0,
+        terminate_grace_s=0.3,
+        recovery_timeout_s=1.0,
+        poll_interval_s=0.05,
+        env=env,
+    )
+    assert result.status == "invalid"
+    assert result.adopted is False
+    assert result.payload is None
+    assert result.recovered is True
+    assert any("descendant" in p for p in result.problems)
+    assert not result_path.exists()
+    grandchild_pid = int(pid_file.read_text(encoding="utf-8"))
+    assert _wait_pid_gone(grandchild_pid), "grandchild survived normal-exit cleanup"
+
+
+def test_supervisor_keyboard_interrupt_stops_child_and_reraises(tmp_path):
+    result_path = tmp_path / "result.json"
+    records: list[dict[str, Any]] = []
+    process = _FakeProcess(
+        exit_after_polls=None, ignore_terminate=True, ignore_kill=True, pid=777)
+    clock = _Clock()
+
+    def spawn(command: Any, **kwargs: Any) -> Any:
+        records.append({"kwargs": kwargs})
+        Path(kwargs["env"][ENV_RESULT_PATH]).write_text("partial", encoding="utf-8")
+        return process
+
+    def sleep(seconds: float) -> None:
+        raise KeyboardInterrupt()
+
+    with pytest.raises(KeyboardInterrupt):
+        run_supervised_condition(
+            run_id="ki-run",
+            command=["fake-child"],
+            batch=1,
+            workers=1,
+            result_path=result_path,
+            timeout_s=5.0,
+            terminate_grace_s=0.5,
+            recovery_timeout_s=0.5,
+            poll_interval_s=0.25,
+            spawn=spawn,
+            clock=clock.time,
+            sleep=sleep,
+        )
+    assert process.terminate_calls >= 1
+    assert process.kill_calls >= 1
+    assert not result_path.exists()
+
+
+def test_supervisor_clock_nan_and_exception_do_not_wait_forever(tmp_path):
+    for clock in (lambda: float("nan"), lambda: float("inf")):
+        process = _FakeProcess(
+            exit_after_polls=None, ignore_terminate=True, ignore_kill=True, pid=555)
+        records: list[dict[str, Any]] = []
+        spawn = _spawn_recording(records, process=process)
+        clock_obj = _Clock()
+        result = run_supervised_condition(
+            run_id="nan-clock",
+            command=["fake-child"],
+            batch=1,
+            workers=1,
+            result_path=tmp_path / "result.json",
+            timeout_s=1.0,
+            terminate_grace_s=0.5,
+            recovery_timeout_s=0.5,
+            poll_interval_s=0.25,
+            spawn=spawn,
+            clock=clock,
+            sleep=clock_obj.sleep,
+        )
+        assert result.status == "timeout"
+        assert result.adopted is False
+        assert result.recovered is False
+        assert process.terminate_calls >= 1
+        assert process.kill_calls >= 1
+        assert len(clock_obj.sleeps) <= 2
+
+    def raising_clock() -> float:
+        raise RuntimeError("clock failed")
+
+    process = _FakeProcess(exit_after_polls=None, ignore_terminate=True, ignore_kill=True)
+    records = []
+    spawn = _spawn_recording(records, process=process)
+    result = run_supervised_condition(
+        run_id="raising-clock",
+        command=["fake-child"],
+        batch=1,
+        workers=1,
+        result_path=tmp_path / "result2.json",
+        timeout_s=1.0,
+        terminate_grace_s=0.5,
+        recovery_timeout_s=0.5,
+        poll_interval_s=0.25,
+        spawn=spawn,
+        clock=raising_clock,
+        sleep=_Clock().sleep,
+    )
+    assert result.status == "timeout"
+    assert result.adopted is False
+
+
+def test_sweep_rejects_error_bearing_ok_results_and_nonzero_returncode(tmp_path):
+    # (a) mapping with non-empty error and no failed flag is a failure.
+    def error_mapping(condition: SweepCondition) -> Any:
+        return {"batch": condition.batch, "workers": condition.workers,
+                "throughput": 10.0, "error": "OOM"}
+
+    mapping_result = _sweep(error_mapping, batch_ceiling=1, workers_ceiling=1)
+    assert mapping_result.status == "undetermined"
+    assert mapping_result.payload is None
+    assert mapping_result.samples and mapping_result.samples[0].failed is True
+
+    # (b) supervision payload with status ok and error is invalid.
+    ok_with_error = _result_payload(error="OOM")
+    assert supervision_payload_problems(
+        ok_with_error, run_id="run-1", batch=2, workers=1)
+    records: list[dict[str, Any]] = []
+    spawn = _spawn_recording(records, payload=ok_with_error)
+    supervised = _supervise(tmp_path, spawn=spawn)
+    assert supervised.status == "invalid"
+    assert supervised.adopted is False
+    assert supervised.payload is None
+
+    # (c) SupervisionResult with returncode != 0 (or None) is not adopted.
+    for returncode in (1, None):
+        def bad_returncode(condition: SweepCondition, rc: int | None = returncode) -> SupervisionResult:
+            return SupervisionResult(
+                run_id="r", batch=condition.batch, workers=condition.workers,
+                status="ok",
+                payload=_result_payload(
+                    run_id="r", batch=condition.batch, workers=condition.workers,
+                    throughput=10.0),
+                returncode=rc,
+            )
+        sweep_result = _sweep(bad_returncode, batch_ceiling=1, workers_ceiling=1)
+        assert sweep_result.status == "undetermined"
+        assert sweep_result.payload is None
+        assert sweep_result.samples and sweep_result.samples[0].failed is True
+
+
+def test_sweep_max_batch_argument_only_tightens_context_cap():
+    calls: list[tuple[int, int]] = []
+
+    def measure(condition: SweepCondition) -> CalibrationSample:
+        calls.append((condition.batch, condition.workers))
+        return CalibrationSample(
+            batch=condition.batch, workers=condition.workers, throughput=10.0)
+
+    result = _sweep(
+        measure, context=_context(max_batch=2), batch_ceiling=4,
+        workers_ceiling=1, max_batch=64, knee_fraction=1.0)
+    assert calls == [(1, 1), (2, 1)]
+    assert result.status == "ok"
+    assert result.payload is not None
+    assert result.payload["batch"] <= 2
+
+
+@pytest.mark.skipif(os.name == "nt" or not hasattr(os, "mkfifo"), reason="POSIX FIFO test")
+def test_supervisor_rejects_fifo_result_without_blocking(tmp_path):
+    result_path = tmp_path / "result.json"
+
+    def spawn(command: Any, **kwargs: Any) -> Any:
+        os.mkfifo(kwargs["env"][ENV_RESULT_PATH])
+        return _FakeProcess()
+
+    result = run_supervised_condition(
+        run_id="fifo-run",
+        command=["fake-child"],
+        batch=1,
+        workers=1,
+        result_path=result_path,
+        timeout_s=2.0,
+        terminate_grace_s=0.5,
+        recovery_timeout_s=0.5,
+        poll_interval_s=0.05,
+        spawn=spawn,
+    )
+    assert result.status == "invalid"
+    assert result.adopted is False
+    assert result.payload is None
+    assert any("regular file" in problem for problem in result.problems)
+
+
+@pytest.mark.skipif(not Path("/dev/zero").exists(), reason="needs /dev/zero")
+def test_supervisor_rejects_symlink_device_and_oversized_result(tmp_path):
+    def symlink_spawn(command: Any, **kwargs: Any) -> Any:
+        os.symlink("/dev/zero", kwargs["env"][ENV_RESULT_PATH])
+        return _FakeProcess()
+
+    symlinked = run_supervised_condition(
+        run_id="symlink-run", command=["fake-child"], batch=1, workers=1,
+        result_path=tmp_path / "symlink.json", timeout_s=2.0,
+        terminate_grace_s=0.5, recovery_timeout_s=0.5, poll_interval_s=0.05,
+        spawn=symlink_spawn)
+    assert symlinked.status == "invalid"
+    assert symlinked.adopted is False
+    assert symlinked.payload is None
+
+    oversized_path = tmp_path / "oversized.json"
+
+    def oversized_spawn(command: Any, **kwargs: Any) -> Any:
+        Path(kwargs["env"][ENV_RESULT_PATH]).write_bytes(
+            b"{" + b" " * (sweep_module.MAX_SUPERVISION_RESULT_BYTES + 1) + b"}")
+        return _FakeProcess()
+
+    oversized = run_supervised_condition(
+        run_id="big-run", command=["fake-child"], batch=1, workers=1,
+        result_path=oversized_path, timeout_s=2.0,
+        terminate_grace_s=0.5, recovery_timeout_s=0.5, poll_interval_s=0.05,
+        spawn=oversized_spawn)
+    assert oversized.status == "invalid"
+    assert oversized.adopted is False
+    assert oversized.payload is None
+    assert any("too large" in problem for problem in oversized.problems)
+
+
+def test_supervisor_cancel_recovery_failure_is_reported_with_pid(tmp_path):
+    process = _FakeProcess(
+        exit_after_polls=None, ignore_terminate=True, ignore_kill=True, pid=4321)
+    records: list[dict[str, Any]] = []
+    clock = _Clock()
+    spawn = _spawn_recording(records, process=process, payload=_result_payload())
+    result = run_supervised_condition(
+        run_id="cancel-unrecovered",
+        command=["fake-child"],
+        batch=2,
+        workers=1,
+        result_path=tmp_path / "result.json",
+        timeout_s=10.0,
+        terminate_grace_s=0.5,
+        recovery_timeout_s=0.5,
+        poll_interval_s=0.25,
+        cancel_checker=lambda: clock.now >= 0.25,
+        spawn=spawn,
+        clock=clock.time,
+        sleep=clock.sleep,
+    )
+    assert result.status == "cancelled"
+    assert result.adopted is False
+    assert result.payload is None
+    assert result.recovered is False
+    assert result.pid == 4321
+    assert any("recovery bound" in problem for problem in result.problems)
+    assert process.terminate_calls >= 1
+    assert process.kill_calls >= 1
+    assert not (tmp_path / "result.json").exists()
+
+
+def test_supervisor_validation_errors_before_spawn(tmp_path):
+    calls: list[Any] = []
+
+    def spawn(command: Any, **kwargs: Any) -> Any:
+        calls.append(command)
+        return _FakeProcess()
+
+    base: dict[str, Any] = {
+        "run_id": "run-1",
+        "command": ["fake-child"],
+        "batch": 1,
+        "workers": 1,
+        "result_path": tmp_path / "result.json",
+        "timeout_s": 1.0,
+        "terminate_grace_s": 0.5,
+        "recovery_timeout_s": 0.5,
+        "poll_interval_s": 0.25,
+        "spawn": spawn,
+    }
+    cases = [
+        {"timeout_s": 0}, {"timeout_s": -1}, {"timeout_s": float("nan")},
+        {"timeout_s": float("inf")}, {"timeout_s": True}, {"timeout_s": "1"},
+        {"terminate_grace_s": 0}, {"terminate_grace_s": float("nan")},
+        {"recovery_timeout_s": 0}, {"recovery_timeout_s": float("inf")},
+        {"poll_interval_s": 0}, {"poll_interval_s": float("nan")},
+        {"poll_interval_s": True},
+        {"run_id": ""}, {"run_id": "\ud800"},
+        {"command": "python"}, {"command": []}, {"command": [""]},
+        {"env": {"A": 1}}, {"env": ["x"]}, {"result_path": ""},
+        {"spawn": 3}, {"cancel_checker": 3}, {"clock": 3}, {"sleep": "x"},
+    ]
+    for override in cases:
+        kwargs = dict(base)
+        kwargs.update(override)
+        with pytest.raises(ValueError):
+            run_supervised_condition(**kwargs)
+    assert calls == []
+
+
+def test_sweep_step_grid_ceiling_and_step_validation():
+    calls: list[tuple[int, int]] = []
+
+    def measure(condition: SweepCondition) -> CalibrationSample:
+        calls.append((condition.batch, condition.workers))
+        return CalibrationSample(
+            batch=condition.batch, workers=condition.workers, throughput=10.0)
+
+    # 刻み2・天井4では 1,3 のみ（4 は格子に届かないが天井は上限として扱う）。
+    result = _sweep(
+        measure, batch_step=2, workers_step=2, batch_ceiling=4,
+        workers_ceiling=4, knee_fraction=1.0)
+    assert sorted(calls) == [(1, 1), (1, 3), (3, 1), (3, 3)]
+    assert result.status == "ok"
+    calls.clear()
+    with pytest.raises(ValueError):
+        _sweep(measure, batch_step=5, batch_ceiling=4)
+    with pytest.raises(ValueError):
+        _sweep(measure, workers_step=5, workers_ceiling=4)
+    assert calls == []
+
+
+def test_sweep_pruning_final_selection_and_payload_are_asserted():
+    calls: list[tuple[int, int]] = []
+
+    def measure(condition: SweepCondition) -> Any:
+        calls.append((condition.batch, condition.workers))
+        if (condition.batch, condition.workers) == (2, 1):
+            return {"batch": 2, "workers": 1, "failed": True}
+        return CalibrationSample(
+            batch=condition.batch, workers=condition.workers,
+            throughput=float(condition.batch * 10 + condition.workers))
+
+    result = _sweep(
+        measure, batch_ceiling=3, workers_ceiling=3, knee_fraction=0.5)
+    assert result.status == "ok"
+    assert result.adopted is True
+    assert result.selection.values is not None
+    assert (result.selection.values.batch, result.selection.values.workers) == (1, 1)
+    assert result.payload is not None
+    assert result.payload["batch"] == 1
+    assert result.payload["workers"] == 1
+    assert (2, 1) in calls
+    assert (3, 1) not in calls
+    assert (1, 3) in calls
+
+
+def test_supervisor_timeout_discards_complete_result_file(tmp_path):
+    process = _FakeProcess(exit_after_polls=None)
+    records: list[dict[str, Any]] = []
+    clock = _Clock()
+    spawn = _spawn_recording(records, process=process, payload=_result_payload())
+    result = _supervise(
+        tmp_path, spawn=spawn, clock=clock, timeout_s=0.5,
+        terminate_grace_s=0.25, recovery_timeout_s=0.25, poll_interval_s=0.25)
+    assert result.status == "timeout"
+    assert result.adopted is False
+    assert result.payload is None
+    assert not (tmp_path / "result.json").exists()
+
+
+def test_supervisor_cancel_checker_exception_and_cancel_after_exit(tmp_path):
+    calls: list[Any] = []
+
+    def spawn(command: Any, **kwargs: Any) -> Any:
+        calls.append(command)
+        return _FakeProcess()
+
+    def raising_cancel() -> bool:
+        raise RuntimeError("cancel check failed")
+
+    result = _supervise(
+        tmp_path, spawn=spawn, cancel_checker=raising_cancel)
+    assert result.status == "cancelled"
+    assert result.payload is None
+    assert calls == []
+
+    process = _FakeProcess()
+    records: list[dict[str, Any]] = []
+    spawn2 = _spawn_recording(records, process=process, payload=_result_payload())
+    state = {"checks": 0}
+
+    def cancel_after_exit() -> bool:
+        state["checks"] += 1
+        return state["checks"] >= 3
+
+    exited = _supervise(
+        tmp_path, spawn=spawn2, cancel_checker=cancel_after_exit)
+    assert exited.status == "cancelled"
+    assert exited.payload is None
+    assert exited.adopted is False
+    assert not (tmp_path / "result.json").exists()
+
+
+def test_supervisor_stale_cleanup_failure_is_invalid(tmp_path):
+    result_path = tmp_path / "result.json"
+    result_path.mkdir()
+    calls: list[Any] = []
+
+    def spawn(command: Any, **kwargs: Any) -> Any:
+        calls.append(command)
+        return _FakeProcess()
+
+    result = _supervise(tmp_path, spawn=spawn)
+    assert result.status == "invalid"
+    assert result.payload is None
+    assert result.adopted is False
+    assert calls == []
+    assert any("stale" in problem for problem in result.problems)
+
+
+def test_sweep_budget_boundary_and_pre_measure_check():
+    clock = _Clock()
+    calls: list[tuple[int, int]] = []
+
+    def measure(condition: SweepCondition) -> CalibrationSample:
+        calls.append((condition.batch, condition.workers))
+        clock.now += 5.0
+        return CalibrationSample(
+            batch=condition.batch, workers=condition.workers,
+            throughput=float(condition.batch * 10 + condition.workers))
+
+    # 経過 == budget は超過ではない。2回目で超過し payload を返さない。
+    result = _sweep(
+        measure, clock=clock, batch_ceiling=2, workers_ceiling=1,
+        budget_s=5.0, knee_fraction=0.5)
+    assert result.status == "undetermined"
+    assert result.reason == "budget_exceeded"
+    assert result.budget_exceeded is True
+    assert result.payload is None
+    assert calls == [(1, 1), (2, 1)]
+    assert len(result.samples) == 1
+
+    # 測定前の予算判定: cancel_checker の副作用で時計が進み超過する。
+    clock2 = _Clock()
+    calls2: list[tuple[int, int]] = []
+
+    def measure2(condition: SweepCondition) -> CalibrationSample:
+        calls2.append((condition.batch, condition.workers))
+        return CalibrationSample(
+            batch=condition.batch, workers=condition.workers, throughput=10.0)
+
+    def advance_cancel() -> bool:
+        clock2.now += 6.0
+        return False
+
+    pre = _sweep(
+        measure2, clock=clock2, cancel_checker=advance_cancel,
+        batch_ceiling=2, workers_ceiling=1, budget_s=5.0, knee_fraction=0.5)
+    assert pre.status == "undetermined"
+    assert pre.reason == "budget_exceeded"
+    assert pre.payload is None
+    assert calls2 == []
+
+    # clock が NaN の場合は予算超過として即判定不能。
+    nan_result = _sweep(
+        measure2, clock=lambda: float("nan"), batch_ceiling=2,
+        workers_ceiling=1, budget_s=5.0, knee_fraction=0.5)
+    assert nan_result.status == "undetermined"
+    assert nan_result.budget_exceeded is True
+    assert nan_result.payload is None
+
+
+def test_supervisor_env_cwd_and_result_path_resolution(tmp_path, monkeypatch):
+    child_cwd = tmp_path / "child-cwd"
+    child_cwd.mkdir()
+    monkeypatch.chdir(tmp_path)
+    records: list[dict[str, Any]] = []
+
+    def spawn(command: Any, **kwargs: Any) -> Any:
+        records.append({"command": list(command), "kwargs": kwargs})
+        env = kwargs["env"]
+        write_supervision_result(
+            env[ENV_RESULT_PATH],
+            run_id=env[ENV_RUN_ID],
+            batch=int(env[ENV_BATCH]),
+            workers=int(env[ENV_WORKERS]),
+            status="ok",
+            throughput=7.0,
+        )
+        return _FakeProcess()
+
+    # 相対 result_path は開始時に絶対パス化され、子の cwd に依らず同じファイルになる。
+    result = run_supervised_condition(
+        run_id="env-run",
+        command=["fake-child"],
+        batch=1,
+        workers=1,
+        result_path="relative-result.json",
+        timeout_s=2.0,
+        terminate_grace_s=0.5,
+        recovery_timeout_s=0.5,
+        poll_interval_s=0.1,
+        cwd=child_cwd,
+        env={"CUSTOM": "1", ENV_RUN_ID: "old-run", ENV_BATCH: "99"},
+        spawn=spawn,
+    )
+    assert result.status == "ok"
+    assert result.adopted is True
+    kwargs = records[0]["kwargs"]
+    env = kwargs["env"]
+    assert env[ENV_RUN_ID] == "env-run"
+    assert env[ENV_BATCH] == "1"
+    assert env[ENV_WORKERS] == "1"
+    assert env["CUSTOM"] == "1"
+    assert env[ENV_RESULT_PATH] == str((tmp_path / "relative-result.json").resolve())
+    assert Path(env[ENV_RESULT_PATH]).is_absolute()
+    assert "PATH" not in env  # env 指定時は環境を丸ごと置換
+    assert kwargs["cwd"] == str(child_cwd)
+
+    # env 未指定時は os.environ を継承する。
+    monkeypatch.setenv("TAGGER_ENGINE_TEST_SENTINEL", "yes")
+    records.clear()
+    result2 = run_supervised_condition(
+        run_id="env-inherit",
+        command=["fake-child"],
+        batch=1,
+        workers=1,
+        result_path=tmp_path / "result2.json",
+        timeout_s=2.0,
+        terminate_grace_s=0.5,
+        recovery_timeout_s=0.5,
+        poll_interval_s=0.1,
+        spawn=spawn,
+    )
+    assert result2.status == "ok"
+    assert records[0]["kwargs"]["env"]["TAGGER_ENGINE_TEST_SENTINEL"] == "yes"
+
+
+def test_supervisor_result_payload_edge_cases_and_duplicate_json(tmp_path):
+    for bad in (
+        _result_payload(schema_version=0),
+        _result_payload(schema_version=-1),
+        ["not", "object"],
+        "string",
+        123,
+    ):
+        assert supervision_payload_problems(bad)
+
+    # NaN 定数・重複キー・非 UTF-8 は読み取りで invalid になる。
+    cases: list[bytes] = [
+        (b'{"schema_version":1,"run_id":"run-1","batch":1,"workers":1,'
+         b'"complete":true,"status":"ok","throughput":NaN}'),
+        (b'{"schema_version":1,"run_id":"run-1","run_id":"run-2","batch":1,'
+         b'"workers":1,"complete":true,"status":"ok","throughput":1.0}'),
+        b"\xff\xfe\x00not-utf8",
+    ]
+    for index, raw in enumerate(cases):
+        def spawn(command: Any, _raw: bytes = raw, **kwargs: Any) -> Any:
+            Path(kwargs["env"][ENV_RESULT_PATH]).write_bytes(_raw)
+            return _FakeProcess()
+        result = run_supervised_condition(
+            run_id="run-1", command=["fake-child"], batch=1, workers=1,
+            result_path=tmp_path / f"edge-{index}.json", timeout_s=2.0,
+            terminate_grace_s=0.5, recovery_timeout_s=0.5, poll_interval_s=0.05,
+            spawn=spawn)
+        assert result.status == "invalid"
+        assert result.adopted is False
+        assert result.payload is None
+
+
+def test_sweep_rejected_clears_selection_and_unrecovered_aborts(tmp_path):
+    def measure(condition: SweepCondition) -> CalibrationSample:
+        return CalibrationSample(
+            batch=condition.batch, workers=condition.workers, throughput=100.0)
+
+    rejected = _sweep(
+        measure, batch_ceiling=1, workers_ceiling=1,
+        composition="synthetic", full_verification=False)
+    assert rejected.status == "rejected"
+    assert rejected.payload is None
+    assert rejected.selection.adopted is False
+    assert rejected.selection.values is None
+    assert rejected.adopted is False
+
+    calls: list[tuple[int, int]] = []
+
+    def unrecovered(condition: SweepCondition) -> SupervisionResult:
+        calls.append((condition.batch, condition.workers))
+        return SupervisionResult(
+            run_id="r", batch=condition.batch, workers=condition.workers,
+            status="timeout", payload=None,
+            problems=("condition timed out", "process did not exit within the recovery bound"),
+            recovered=False, pid=999)
+
+    aborted = _sweep(
+        unrecovered, batch_ceiling=2, workers_ceiling=1, knee_fraction=0.5)
+    assert aborted.status == "undetermined"
+    assert aborted.reason == "unrecovered_process"
+    assert aborted.payload is None
+    assert aborted.selection.adopted is False
+    assert calls == [(1, 1)]
+
+
+def test_sweep_mapping_bool_batch_is_not_accepted_as_one():
+    def bool_batch(condition: SweepCondition) -> Any:
+        return {"batch": True, "workers": 1, "throughput": 10.0}
+
+    result = _sweep(bool_batch, batch_ceiling=1, workers_ceiling=1)
+    assert result.status == "undetermined"
+    assert result.payload is None
+    assert result.samples and result.samples[0].failed is True

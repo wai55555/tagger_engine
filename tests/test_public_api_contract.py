@@ -218,6 +218,7 @@ NON_API_TOKENS = {
         "workers_source",
         "batch", "cancelled", "error", "failed", "max_batch",
         "provider_class", "throughput", "workers",
+        "env", "problems", "rejected", "result_path", "run_id",
     }),
     "not_guaranteed": frozenset({"__all__"}),
 }

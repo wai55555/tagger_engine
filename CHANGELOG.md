@@ -34,34 +34,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `SUPERVISION_SCHEMA_VERSION`, `SweepCondition`, `SweepResult`,
   `SupervisionResult`, `supervision_payload_problems`,
   `write_supervision_result`, `run_supervised_condition` and
-  `run_calibration_sweep`. The supervisor passes a run identifier and result
-  path by environment, reads results only from the result file (stdout/stderr
-  are discarded), rejects partial, stale, mismatched, invalid and non-zero-exit
-  results, enforces per-condition timeouts, cancel termination without saving,
-  and bounded recovery waits, and starts one child without a shell or helper
-  process. The sweep takes a caller-supplied measurement callable, sweeps
-  ascending from the smallest condition without jumping to the ceiling, prunes
-  failed conditions and all conditions at or above them while continuing,
-  stops as undetermined without a payload when the budget is exceeded, and
-  returns a payload only after the calibration save gate (synthetic requires
-  full verification; safe-side fallback takes priority). Steps, ceilings,
-  timeout/grace/recovery/poll and budget values are required validated
-  arguments with no fixed numeric defaults. No material acquisition,
-  real-image extraction, measured values or UI were added.
+  `run_calibration_sweep`. The supervisor passes a unique run identifier, an
+  absolute result path and condition by environment (`env` replaces the
+  environment completely when supplied), reads results only from a regular
+  result file (stdout/stderr discarded; symlink/FIFO/device/reparse point,
+  oversized, non-UTF-8 and duplicate JSON keys rejected), rejects partial,
+  stale, mismatched, invalid, non-zero-exit and ok-with-error results, enforces
+  per-condition timeouts, cancel termination without saving, bounded recovery
+  waits, finite-clock checks and cleanup on exceptions including
+  KeyboardInterrupt. POSIX captures the process group at spawn, terminates and
+  kills the group on timeout/cancel and drains leftover group members after
+  child exit (leftover descendants make the result invalid); Windows only
+  terminates the direct child and does not guarantee process-tree cleanup (no
+  Job Object integration). The sweep takes a caller-supplied measurement
+  callable, sweeps ascending from the smallest condition, prunes failed
+  conditions and all conditions at or above them while continuing, treats
+  non-empty-error ok results, non-zero-returncode ok supervision results and
+  unrecovered children as failures (unrecovered aborts without payload), stops
+  as undetermined without a payload when the budget is exceeded (non-finite
+  clock counts as exceeded), only tightens `context.max_batch`, requires step
+  values not exceeding ceilings (ceilings are upper bounds), clears the
+  selection on rejected results, and returns a payload only after the
+  calibration save gate (synthetic requires full verification; safe-side
+  fallback takes priority). Steps, ceilings, timeout/grace/recovery/poll and
+  budget are required validated arguments with no fixed numeric defaults. No
+  material acquisition, real-image extraction, measured values or UI were
+  added.
 - 子プロセス監督と掃引オーケストレーション（層B）: `SUPERVISION_SCHEMA_VERSION`、
   `SweepCondition`、`SweepResult`、`SupervisionResult`、
   `supervision_payload_problems`、`write_supervision_result`、
-  `run_supervised_condition`、`run_calibration_sweep` を追加。監督は実行識別子と
-  結果パスを環境変数で渡し、結果は結果ファイルだけから読んで標準出力・標準エラーは
-  捨てます。部分結果・古い結果・識別子不一致・不正結果・非ゼロ終了を採用せず、
-  条件単位タイムアウト、キャンセル時の終了と非保存、回収待ちの上限を実装し、
-  シェルや補助プロセスなしで子を1つだけ起動します。掃引は呼び出し側の測定
-  callable を受け、最小条件から昇順に上限へ跳ばず掃引し、失敗条件とその条件以上を
-  除外して残りで継続し、予算超過は判定不能として payload を返さず、較正の保存
-  ゲートを通った payload だけを返します（合成構成は全体確認必須、安全側採用は
-  全体確認より優先）。刻み・天井・タイムアウト・余裕幅・回収上限・ポーリング
-  間隔・予算は固定既定値を持たない必須の検証済み引数です。材料の取得・実画像
-  抽出・実測値・UI は追加していません。
+  `run_supervised_condition`、`run_calibration_sweep` を追加。監督は一意な実行
+  識別子・絶対化した結果パス・条件を環境変数で渡し（`env` 指定時は環境を丸ごと
+  置換）、通常ファイルの結果だけを読んで標準出力・標準エラーは捨てます
+  （symlink・FIFO・デバイス・reparse point・上限超過・非 UTF-8・重複 JSON キーは
+  拒否）。部分結果・古い結果・識別子不一致・不正結果・非ゼロ終了・error 付き ok
+  結果を採用せず、条件単位タイムアウト、キャンセル時の終了と非保存、回収待ち
+  上限、時計の有限性チェック、KeyboardInterrupt を含む例外時の子停止と後始末を
+  実装しました。POSIX は spawn 時にプロセスグループを捕捉し、タイムアウト・
+  キャンセル時にグループを terminate/kill し、子終了後の残存グループも回収します
+  （残存した正常終了は invalid）。Windows は直接の子のみ終了し、ツリー終了は
+  保証しません（Job Object 未導入）。掃引は呼び出し側の測定 callable を受け、
+  最小条件から昇順に掃引し、失敗条件とその条件以上を除外して継続し、error 付き
+  ok 結果・非ゼロ returncode の ok 監督結果・回収不能な子を失敗として扱い
+  （回収不能は payload なしで中断）、予算超過（時計が非有限を含む）は判定不能と
+  して payload を返さず、`context.max_batch` は締める方向のみ、刻みは天井以下を
+  要求（天井は上限）、rejected では選択を不採用にし、較正の保存ゲートを通った
+  payload だけを返します（合成構成は全体確認必須、安全側採用は全体確認より優先）。
+  刻み・天井・タイムアウト・余裕幅・回収上限・ポーリング間隔・予算は固定既定値の
+  ない必須の検証済み引数です。材料の取得・実画像抽出・実測値・UI は追加して
+  いません。
 
 ### Fixed
 

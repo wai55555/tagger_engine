@@ -1185,28 +1185,52 @@ CHANGELOG entry.
   `SweepCondition`, `SweepResult`, `SupervisionResult`,
   `supervision_payload_problems`, `write_supervision_result`,
   `run_supervised_condition`, `run_calibration_sweep`.
-  `run_supervised_condition` starts one child process (no shell, standard
-  input/output/error routed to DEVNULL, POSIX process group or Windows new
-  process group, no helper or grandchild process) with a run identifier and
-  result-file path passed through environment variables. Only a complete result
-  file whose schema version, run id and batch/workers condition match is
-  adopted; partial, stale, mismatched, invalid and non-zero-exit results are not
-  adopted, and a stale file already present at the result path is cleared before
-  spawning. A per-condition timeout terminates the child and then kills it after
-  the caller-supplied grace period, returning a timeout failure; cancellation
-  terminates the child, removes the result file and returns no payload; even an
-  unreapable child is bounded by the caller-supplied recovery timeout.
+  `run_supervised_condition` starts one child process (no shell or helper
+  process, stdin/stdout/stderr routed to DEVNULL) and passes a caller-unique run
+  identifier, the absolute result path and the batch/workers condition through
+  environment variables; `run_id` must be unique per execution and `result_path`
+  must be exclusive to one run (no concurrent runs sharing a result path). If
+  `env` is given it replaces the environment completely (`os.environ` is not
+  inherited) and the supervision variables are added/overwritten. Results are
+  read only from the result file: it must be a regular file (symlink, FIFO,
+  device, Windows reparse point, oversized file over the protocol limit,
+  non-UTF-8 and duplicate JSON keys are rejected), and only a complete file
+  whose schema version, run id and batch/workers condition match is adopted.
+  Partial, stale, mismatched, invalid, non-zero-exit and ok-with-error results
+  are rejected; a stale file already present at the result path is cleared
+  before spawning. A per-condition timeout terminates the child, waits for the
+  caller-supplied grace period and then kills it, returning a timeout failure.
+  Cancellation terminates the child, removes the result file and returns no
+  payload; recovery failure on timeout or cancellation is reported in
+  `problems`, with `recovered=False` and the pid when known. The clock returning
+  NaN/infinity or raising falls to timeout without infinite waiting, and any
+  exception after spawn (including KeyboardInterrupt) stops the child, removes
+  the result file and re-raises. On POSIX the supervisor captures the process
+  group at spawn, sends SIGTERM to the group and SIGKILL after the grace period
+  on timeout/cancel, and also drains/kills leftover group members after a child
+  exits; a normal exit that leaves descendants is invalid (not adopted). On
+  Windows only the direct child is terminated/killed: descendant/process-tree
+  cleanup is not guaranteed (no Job Object integration). The child contract is
+  not to create grandchildren; the supervisor does not prevent that on Windows.
   `write_supervision_result` writes a validated result file atomically.
   `run_calibration_sweep` takes a caller-supplied measurement callable (the
   engine does not acquire, compose or validate material), sweeps ascending from
-  the smallest condition with caller-supplied step and ceiling values, prunes a
-  failed condition and every condition at or above it while continuing with the
-  rest, stops as undetermined without a payload when the caller-supplied budget
-  is exceeded, and returns a payload only after the calibration save gate
-  (synthetic compositions require full verification; safe-side fallback takes
-  priority over full verification). Timeouts, grace/recovery bounds, poll
-  interval, budget, step and ceiling values are validated arguments without
-  fixed numeric defaults.
+  the smallest condition with caller-supplied step and ceiling values (the
+  ceiling is an upper bound; it is measured only when a step lands on it, and
+  each step must not exceed its ceiling), prunes a failed condition and every
+  condition at or above it while continuing with the rest, stops as undetermined
+  without a payload when the caller-supplied budget is exceeded (a non-finite or
+  raising clock counts as exceeded), and returns a payload only after the
+  calibration save gate (synthetic compositions require full verification;
+  safe-side fallback takes priority over full verification). An ok mapping or
+  child result carrying a non-empty error, an ok supervision result with a
+  non-zero/missing return code, and an unrecovered child are failures; an
+  unrecovered process aborts the sweep with no payload. `max_batch` can only
+  tighten (never loosen) `context.max_batch`; a fixed batch dimension is
+  resolved against the context first. A `rejected` sweep result exposes an
+  undetermined selection (not adopted) and no payload. Timeouts,
+  grace/recovery bounds, poll interval, budget, step and ceiling values are
+  validated arguments without fixed numeric defaults.
 ### Not guaranteed
 
 - Any name not listed above. In particular `tagger_engine.text_io` as a whole,

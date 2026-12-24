@@ -7,6 +7,9 @@ UI、実測値の確定は持たない。
   結果ファイル経由でのみ受け取る（標準出力・標準エラーは使わない）。部分結果・
   古い実行の結果・識別子不一致・条件不一致は採用しない。条件単位タイムアウトと
   キャンセルでは子を終了させ、回収不能でも待ち続けない上限を持つ。
+  POSIX ではプロセスグループを捕捉し、リーダー終了後の残存グループも終了・
+  回収確認する（残存した正常終了は invalid）。Windows では子プロセスの直接終了
+  のみで、孫プロセスを含むツリー終了は保証しない。
 - 掃引: 測定の実行は呼び出し側が渡す callable で受け、小さな条件から昇順に
   測る。失敗条件とその条件以上を除外して残りで継続し、予算超過は判定不能として
   保存しない。合成構成の保存ゲートと安全側採用の優先は較正コアの判定を再利用する。
@@ -19,6 +22,7 @@ import json
 import math
 import os
 import signal
+import stat
 import subprocess
 import tempfile
 import time
@@ -41,6 +45,9 @@ from .calibration import (
 
 #: 子プロセス結果ファイルのスキーマ版（必須）。
 SUPERVISION_SCHEMA_VERSION = 1
+
+#: 結果ファイルの読み取り上限（プロトコル保護のための固定上限）。
+MAX_SUPERVISION_RESULT_BYTES = 1024 * 1024
 
 _ENV_RUN_ID = "TAGGER_ENGINE_CALIBRATION_RUN_ID"
 _ENV_RESULT_PATH = "TAGGER_ENGINE_CALIBRATION_RESULT_PATH"
@@ -142,19 +149,78 @@ def _reject_json_constant(value: str) -> Any:
     raise ValueError(f"invalid JSON constant: {value}")
 
 
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key: {_safe_key_label(key)}")
+        result[key] = value
+    return result
+
+
 def _read_result_file(path: Path) -> tuple[Any | None, list[str]]:
-    if not path.exists():
-        return None, ["result file is missing"]
-    if path.is_dir():
-        return None, ["result path is a directory"]
     try:
-        text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeError) as exc:
+        if path.is_symlink():
+            return None, ["result path must not be a symlink"]
+        lst = os.lstat(path)
+    except FileNotFoundError:
+        return None, ["result file is missing"]
+    except OSError as exc:
         return None, [f"result file could not be read: {type(exc).__name__}"]
-    if not text:
+    if not stat.S_ISREG(lst.st_mode):
+        return None, ["result path must be a regular file"]
+    if os.name == "nt":
+        attrs = getattr(lst, "st_file_attributes", 0)
+        if attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400):
+            return None, ["result path must not be a reparse point"]
+    flags = os.O_RDONLY
+    flags |= int(getattr(os, "O_BINARY", 0))
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    try:
+        fd = os.open(str(path), flags)
+    except FileNotFoundError:
+        return None, ["result file is missing"]
+    except OSError as exc:
+        return None, [f"result file could not be read: {type(exc).__name__}"]
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, ["result path must be a regular file"]
+        if st.st_size > MAX_SUPERVISION_RESULT_BYTES:
+            return None, ["result file is too large"]
+        chunks: list[bytes] = []
+        total = 0
+        limit = MAX_SUPERVISION_RESULT_BYTES + 1
+        while total < limit:
+            try:
+                chunk = os.read(fd, min(65536, limit - total))
+            except OSError as exc:
+                return None, [f"result file could not be read: {type(exc).__name__}"]
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        data = b"".join(chunks)
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    if total > MAX_SUPERVISION_RESULT_BYTES:
+        return None, ["result file is too large"]
+    if not data:
         return None, ["result file is empty"]
     try:
-        payload = json.loads(text, parse_constant=_reject_json_constant)
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None, ["result file is not valid UTF-8"]
+    try:
+        payload = json.loads(
+            text, parse_constant=_reject_json_constant,
+            object_pairs_hook=_reject_duplicate_json_keys)
     except (json.JSONDecodeError, ValueError, RecursionError) as exc:
         return None, [f"invalid result JSON: {type(exc).__name__}"]
     return payload, []
@@ -185,10 +251,13 @@ class SupervisionResult:
     payload: dict[str, Any] | None = None
     problems: tuple[str, ...] = ()
     returncode: int | None = None
+    recovered: bool = True
+    pid: int | None = None
 
     @property
     def adopted(self) -> bool:
-        return self.status == "ok" and self.payload is not None and not self.problems
+        return (self.status == "ok" and self.payload is not None
+                and not self.problems and self.recovered)
 
     @property
     def failed(self) -> bool:
@@ -291,6 +360,8 @@ def supervision_payload_problems(
     error_value = data.get("error")
     if "error" in data and error_value is not None and not _clean_string(error_value):
         problems.append("error must be a non-empty UTF-8 string or null")
+    elif status == "ok" and error_value is not None:
+        problems.append("ok result must not carry error")
     return problems
 
 
@@ -348,12 +419,66 @@ def write_supervision_result(
     return path
 
 
-def _signal_process(process: Any, *, kill: bool) -> None:
-    if isinstance(process, subprocess.Popen) and os.name == "posix":
+def _safe_now(clock: Callable[[], float]) -> float | None:
+    try:
+        value = float(clock())
+    except Exception:  # noqa: BLE001 - 時計不能は有限性チェックで失敗側へ
+        return None
+    if not math.isfinite(value):
+        return None
+    return value
+
+
+def _deadline_after(clock: Callable[[], float], seconds: float) -> float | None:
+    now = _safe_now(clock)
+    if now is None:
+        return None
+    return now + seconds
+
+
+def _pid_of(process: Any) -> int | None:
+    try:
+        pid = getattr(process, "pid", None)
+    except Exception:  # noqa: BLE001
+        return None
+    pid_int = _as_int(pid)
+    if pid_int is not None and pid_int > 0:
+        return pid_int
+    return None
+
+
+def _process_group_id(process: Any) -> int | None:
+    if os.name != "posix" or not isinstance(process, subprocess.Popen):
+        return None
+    pid = _pid_of(process)
+    if pid is None:
+        return None
+    try:
+        return int(os.getpgid(pid))
+    except Exception:  # noqa: BLE001 - すでに終了していても pgid は pid
+        return pid
+
+
+def _group_alive(process_group_id: int | None) -> bool:
+    if os.name != "posix" or process_group_id is None:
+        return False
+    try:
+        os.killpg(process_group_id, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _signal_process(process: Any, process_group_id: int | None, *, kill: bool) -> None:
+    sig = signal.SIGKILL if kill else signal.SIGTERM
+    if os.name == "posix" and process_group_id is not None:
         try:
-            os.killpg(os.getpgid(process.pid), signal.SIGKILL if kill else signal.SIGTERM)
-            return
-        except Exception:  # noqa: BLE001, S110 - フォールバックの terminate/kill を使う
+            os.killpg(process_group_id, sig)
+        except Exception:  # noqa: BLE001, S110 - 直接プロセスへのフォールバックへ
             pass
     try:
         if kill:
@@ -364,17 +489,23 @@ def _signal_process(process: Any, *, kill: bool) -> None:
         pass
 
 
-def _sleep_until(process: Any, *, deadline: float, poll_interval_s: float,
-                 clock: Callable[[], float], sleep: Callable[[float], None]) -> bool:
-    """プロセスの終了を deadline まで待つ。deadline を超えたら False。"""
+def _wait_until(
+    process: Any,
+    *,
+    process_group_id: int | None,
+    deadline: float | None,
+    poll_interval_s: float,
+    clock: Callable[[], float],
+    sleep: Callable[[float], None],
+) -> bool:
+    """子の終了とプロセスグループの空を deadline まで待つ。"""
     while True:
-        try:
-            if process.poll() is not None:
-                return True
-        except Exception:  # noqa: BLE001, S110 - poll 不能でも待ち続けない
-            pass
-        now = clock()
-        if now >= deadline:
+        direct_done = _safe_poll(process) is not None
+        group_done = not _group_alive(process_group_id)
+        if direct_done and group_done:
+            return True
+        now = _safe_now(clock)
+        if deadline is None or now is None or now >= deadline:
             return False
         sleep(min(poll_interval_s, max(0.0, deadline - now)))
 
@@ -382,23 +513,38 @@ def _sleep_until(process: Any, *, deadline: float, poll_interval_s: float,
 def _stop_process(
     process: Any,
     *,
+    process_group_id: int | None,
     terminate_grace_s: float,
     recovery_timeout_s: float,
     poll_interval_s: float,
     clock: Callable[[], float],
     sleep: Callable[[float], None],
 ) -> bool:
-    _signal_process(process, kill=False)
-    if _sleep_until(
-        process, deadline=clock() + terminate_grace_s,
-        poll_interval_s=poll_interval_s, clock=clock, sleep=sleep,
-    ):
-        return True
-    _signal_process(process, kill=True)
-    return _sleep_until(
-        process, deadline=clock() + recovery_timeout_s,
-        poll_interval_s=poll_interval_s, clock=clock, sleep=sleep,
-    )
+    _signal_process(process, process_group_id, kill=False)
+    interrupted: BaseException | None = None
+    try:
+        if _wait_until(
+            process, process_group_id=process_group_id,
+            deadline=_deadline_after(clock, terminate_grace_s),
+            poll_interval_s=poll_interval_s, clock=clock, sleep=sleep,
+        ):
+            return True
+    except BaseException as exc:  # noqa: BLE001 - 待機中の中断は kill へ進めて再送出
+        interrupted = exc
+    _signal_process(process, process_group_id, kill=True)
+    try:
+        recovered = _wait_until(
+            process, process_group_id=process_group_id,
+            deadline=_deadline_after(clock, recovery_timeout_s),
+            poll_interval_s=poll_interval_s, clock=clock, sleep=sleep,
+        )
+    except BaseException as exc:  # noqa: BLE001
+        if interrupted is None:
+            interrupted = exc
+        recovered = False
+    if interrupted is not None:
+        raise interrupted
+    return recovered
 
 
 def _remove_result_file(path: Path) -> None:
@@ -440,14 +586,25 @@ def run_supervised_condition(
     """条件1件を子プロセスで監督し、結果ファイル経由で結果を回収する。
 
     - ``run_id`` と条件（batch/workers）を環境変数と結果ファイルの両方で照合する。
-    - 結果は ``result_path`` のファイルだけで受け取り、標準出力・標準エラーは
-      使わない（DEVNULL へ捨てる）。``shell=False`` で起動し、孫プロセスを作らない。
+      ``run_id`` は実行者が一意に発行し、``result_path`` は同時実行で共有しない
+      排他パスとする契約。
+    - 結果は ``result_path`` の通常ファイルだけで受け取り、標準出力・標準エラーは
+      使わない（DEVNULL へ捨てる）。symlink・FIFO・デバイス・上限超過・重複 JSON
+      キー・非 UTF-8 は採用しない。``result_path`` は開始時に絶対パス化する。
+    - ``shell=False`` で起動し、補助プロセスは作らない。子は孫プロセスを作らない
+      契約。POSIX では spawn 時にプロセスグループを捕捉し、タイムアウト／キャンセル
+      時はグループへ SIGTERM → grace 後 SIGKILL を行い、リーダー終了後もグループ
+      残存を確認する。正常終了でもグループが残存していれば終了させたうえで
+      invalid（不採用）にする。Windows は直接の子の terminate/kill のみで、
+      孫プロセスを含むツリー終了は保証しない。
     - 起動前に同じパスにある古い結果ファイルを削除し、古い実行の結果を採用しない。
-    - 条件単位タイムアウトでは terminate →（``terminate_grace_s`` 内に終了しなければ）
-      kill を行い、``recovery_timeout_s`` を超えても回収できなければ待つのを止めて
-      失敗（status=timeout）を返す。
-    - ``cancel_checker`` が真になったら子を終了させ、結果ファイルを消して
-      status=cancelled（payload=None）を返す。
+    - 条件単位タイムアウトとキャンセルでは子（POSIX はグループ）を終了させ、
+      回収できない場合は problems に明記する。時計が NaN/無限大を返す場合も
+      タイムアウト側へ倒して無限待ちしない。
+    - spawn 後の例外（KeyboardInterrupt を含む）でも子を止め、結果ファイルを
+      削除してから例外を再送出する。
+    - ``env`` を指定した場合は環境を丸ごと置換する（``os.environ`` は継承しない）。
+      ``run_id`` / 結果パス / 条件の環境変数は上書き付与する。
     - 数値はすべて引数で受け、有限正数・整数範囲を検証する（既定値なし）。
     """
     if not _clean_string(run_id):
@@ -467,9 +624,9 @@ def run_supervised_condition(
         raise ValueError("command must be a non-empty sequence of non-empty strings")
     if not isinstance(result_path, (str, os.PathLike)):
         raise ValueError("result_path must be a path")  # noqa: TRY004
-    result_file = Path(result_path)
-    if not str(result_file):
+    if isinstance(result_path, str) and not result_path:
         raise ValueError("result_path must not be empty")
+    result_file = Path(result_path).resolve()
     if cwd is not None and not isinstance(cwd, (str, os.PathLike)):
         raise ValueError("cwd must be a path or None")
     env_copy: dict[str, str] | None = None
@@ -509,17 +666,18 @@ def run_supervised_condition(
             result_file.unlink()
         except OSError:
             stale_cleanup_failed = True
-
     if _cancelled():
         _remove_result_file(result_file)
         return SupervisionResult(
             run_id=run_id, batch=condition.batch, workers=condition.workers,
-            status="cancelled", payload=None, problems=("cancelled",), returncode=None)
+            status="cancelled", payload=None, problems=("cancelled",),
+            returncode=None, recovered=True, pid=None)
     if stale_cleanup_failed:
         return SupervisionResult(
             run_id=run_id, batch=condition.batch, workers=condition.workers,
             status="invalid", payload=None,
-            problems=("stale result file could not be cleared",), returncode=None)
+            problems=("stale result file could not be cleared",),
+            returncode=None, recovered=True, pid=None)
 
     child_env = dict(os.environ if env_copy is None else env_copy)
     child_env[_ENV_RUN_ID] = run_id
@@ -545,87 +703,135 @@ def run_supervised_condition(
         return SupervisionResult(
             run_id=run_id, batch=condition.batch, workers=condition.workers,
             status="invalid", payload=None,
-            problems=(f"spawn failed: {type(exc).__name__}",), returncode=None)
+            problems=(f"spawn failed: {type(exc).__name__}",),
+            returncode=None, recovered=True, pid=None)
 
-    deadline = clock() + timeout
-    while True:
+    process_group_id = _process_group_id(process)
+    process_pid = _pid_of(process)
+    try:
+        start_now = _safe_now(clock)
+        deadline = None if start_now is None else start_now + timeout
+        while True:
+            if _cancelled():
+                recovered = _stop_process(
+                    process, process_group_id=process_group_id,
+                    terminate_grace_s=grace, recovery_timeout_s=recovery,
+                    poll_interval_s=poll_interval, clock=clock, sleep=sleep)
+                _remove_result_file(result_file)
+                problems = ["cancelled"]
+                if not recovered:
+                    problems.append("process did not exit within the recovery bound")
+                return SupervisionResult(
+                    run_id=run_id, batch=condition.batch, workers=condition.workers,
+                    status="cancelled", payload=None, problems=tuple(problems),
+                    returncode=_safe_poll(process), recovered=recovered, pid=process_pid)
+            returncode = _safe_poll(process)
+            if returncode is not None:
+                break
+            now = _safe_now(clock)
+            if deadline is None or now is None or now >= deadline:
+                recovered = _stop_process(
+                    process, process_group_id=process_group_id,
+                    terminate_grace_s=grace, recovery_timeout_s=recovery,
+                    poll_interval_s=poll_interval, clock=clock, sleep=sleep)
+                _remove_result_file(result_file)
+                problems = ["condition timed out"]
+                if not recovered:
+                    problems.append("process did not exit within the recovery bound")
+                return SupervisionResult(
+                    run_id=run_id, batch=condition.batch, workers=condition.workers,
+                    status="timeout", payload=None, problems=tuple(problems),
+                    returncode=_safe_poll(process) if recovered else None,
+                    recovered=recovered, pid=process_pid)
+            sleep(min(poll_interval, max(0.0, deadline - now)))
+
         if _cancelled():
-            _stop_process(
-                process, terminate_grace_s=grace, recovery_timeout_s=recovery,
-                poll_interval_s=poll_interval, clock=clock, sleep=sleep)
-            _remove_result_file(result_file)
-            return SupervisionResult(
-                run_id=run_id, batch=condition.batch, workers=condition.workers,
-                status="cancelled", payload=None, problems=("cancelled",),
-                returncode=_safe_poll(process))
-        returncode = _safe_poll(process)
-        if returncode is not None:
-            break
-        now = clock()
-        if now >= deadline:
             recovered = _stop_process(
-                process, terminate_grace_s=grace, recovery_timeout_s=recovery,
+                process, process_group_id=process_group_id,
+                terminate_grace_s=grace, recovery_timeout_s=recovery,
                 poll_interval_s=poll_interval, clock=clock, sleep=sleep)
             _remove_result_file(result_file)
-            problems = ["condition timed out"]
+            problems = ["cancelled"]
             if not recovered:
                 problems.append("process did not exit within the recovery bound")
             return SupervisionResult(
                 run_id=run_id, batch=condition.batch, workers=condition.workers,
-                status="timeout", payload=None, problems=tuple(problems),
-                returncode=_safe_poll(process) if recovered else None)
-        sleep(min(poll_interval, max(0.0, deadline - now)))
+                status="cancelled", payload=None, problems=tuple(problems),
+                returncode=returncode, recovered=recovered, pid=process_pid)
 
-    if _cancelled():
+        if _group_alive(process_group_id):
+            recovered = _stop_process(
+                process, process_group_id=process_group_id,
+                terminate_grace_s=grace, recovery_timeout_s=recovery,
+                poll_interval_s=poll_interval, clock=clock, sleep=sleep)
+            _remove_result_file(result_file)
+            problems = ["descendant processes remained after the child exited"]
+            if not recovered:
+                problems.append("descendant processes did not exit within the recovery bound")
+            return SupervisionResult(
+                run_id=run_id, batch=condition.batch, workers=condition.workers,
+                status="invalid", payload=None, problems=tuple(problems),
+                returncode=returncode, recovered=recovered, pid=process_pid)
+
+        raw_payload, read_problems = _read_result_file(result_file)
+        if read_problems:
+            return SupervisionResult(
+                run_id=run_id, batch=condition.batch, workers=condition.workers,
+                status="invalid", payload=None, problems=tuple(read_problems),
+                returncode=returncode, recovered=True, pid=process_pid)
+        payload_problems = supervision_payload_problems(
+            raw_payload, run_id=run_id, batch=condition.batch,
+            workers=condition.workers)
+        if payload_problems:
+            return SupervisionResult(
+                run_id=run_id, batch=condition.batch, workers=condition.workers,
+                status="invalid", payload=None, problems=tuple(payload_problems),
+                returncode=returncode, recovered=True, pid=process_pid)
+        assert isinstance(raw_payload, dict)
+        child_status = raw_payload.get("status")
+        if child_status == "failed":
+            error = raw_payload.get("error")
+            return SupervisionResult(
+                run_id=run_id, batch=condition.batch, workers=condition.workers,
+                status="failed", payload=raw_payload,
+                problems=(error,) if isinstance(error, str) and error else (),
+                returncode=returncode, recovered=True, pid=process_pid)
+        if returncode != 0:
+            return SupervisionResult(
+                run_id=run_id, batch=condition.batch, workers=condition.workers,
+                status="invalid", payload=None,
+                problems=(f"child exited with code {returncode}",),
+                returncode=returncode, recovered=True, pid=process_pid)
+        return SupervisionResult(
+            run_id=run_id, batch=condition.batch, workers=condition.workers,
+            status="ok", payload=raw_payload, problems=(),
+            returncode=returncode, recovered=True, pid=process_pid)
+    except BaseException:
+        try:
+            _stop_process(
+                process, process_group_id=process_group_id,
+                terminate_grace_s=grace, recovery_timeout_s=recovery,
+                poll_interval_s=poll_interval, clock=clock, sleep=sleep)
+        except BaseException:  # noqa: BLE001, S110 - 後始末の失敗より元の例外を優先
+            pass
         _remove_result_file(result_file)
-        return SupervisionResult(
-            run_id=run_id, batch=condition.batch, workers=condition.workers,
-            status="cancelled", payload=None, problems=("cancelled",),
-            returncode=returncode)
-
-    raw_payload, read_problems = _read_result_file(result_file)
-    if read_problems:
-        return SupervisionResult(
-            run_id=run_id, batch=condition.batch, workers=condition.workers,
-            status="invalid", payload=None, problems=tuple(read_problems),
-            returncode=returncode)
-    payload_problems = supervision_payload_problems(
-        raw_payload, run_id=run_id, batch=condition.batch, workers=condition.workers)
-    if payload_problems:
-        return SupervisionResult(
-            run_id=run_id, batch=condition.batch, workers=condition.workers,
-            status="invalid", payload=None, problems=tuple(payload_problems),
-            returncode=returncode)
-    assert isinstance(raw_payload, dict)
-    child_status = raw_payload.get("status")
-    if child_status == "failed":
-        error = raw_payload.get("error")
-        return SupervisionResult(
-            run_id=run_id, batch=condition.batch, workers=condition.workers,
-            status="failed", payload=raw_payload,
-            problems=(error,) if isinstance(error, str) and error else (),
-            returncode=returncode)
-    if returncode != 0:
-        return SupervisionResult(
-            run_id=run_id, batch=condition.batch, workers=condition.workers,
-            status="invalid", payload=None,
-            problems=(f"child exited with code {returncode}",), returncode=returncode)
-    return SupervisionResult(
-        run_id=run_id, batch=condition.batch, workers=condition.workers,
-        status="ok", payload=raw_payload, problems=(), returncode=returncode)
+        raise
 
 
 def _condition_result(
     condition: SweepCondition,
     outcome: Any,
 ) -> tuple[str, CalibrationSample | None, tuple[str, ...]]:
-    """測定実行体の戻り値を (ok/failed/cancelled, サンプル, problems) に正規化する。"""
+    """測定実行体の戻り値を (ok/failed/cancelled/aborted, サンプル, problems) に正規化する。"""
     if isinstance(outcome, SupervisionResult):
         if outcome.status == "cancelled":
             return "cancelled", None, outcome.problems or ("cancelled",)
+        if not outcome.recovered:
+            return "aborted", None, outcome.problems or ("process was not recovered",)
         if (outcome.status == "ok" and outcome.adopted
-                and outcome.batch == condition.batch
-                and outcome.workers == condition.workers
+                and outcome.returncode == 0
+                and _as_int(outcome.batch) == condition.batch
+                and _as_int(outcome.workers) == condition.workers
                 and isinstance(outcome.payload, Mapping)):
             payload_problems = supervision_payload_problems(
                 outcome.payload, run_id=outcome.run_id,
@@ -640,7 +846,8 @@ def _condition_result(
             batch=condition.batch, workers=condition.workers, failed=True), outcome.problems
 
     if isinstance(outcome, CalibrationSample):
-        if outcome.batch != condition.batch or outcome.workers != condition.workers:
+        if (_as_int(outcome.batch) != condition.batch
+                or _as_int(outcome.workers) != condition.workers):
             return "failed", CalibrationSample(
                 batch=condition.batch, workers=condition.workers, failed=True), ()
         try:
@@ -658,12 +865,10 @@ def _condition_result(
     if isinstance(outcome, Mapping):
         try:
             items = list(outcome.items())
-        except Exception:  # noqa: BLE001
-            items = []
-        try:
             data = dict(items)
         except Exception:  # noqa: BLE001
-            data = {}
+            return "failed", CalibrationSample(
+                batch=condition.batch, workers=condition.workers, failed=True), ()
         try:
             raw_failed = data.get("failed", False)
             failed = bool(raw_failed)
@@ -675,8 +880,12 @@ def _condition_result(
         if any(key not in _ALLOWED_MEASUREMENT_KEYS for key in data):
             return "failed", CalibrationSample(
                 batch=condition.batch, workers=condition.workers, failed=True), ()
-        outcome_batch = data.get("batch", condition.batch)
-        outcome_workers = data.get("workers", condition.workers)
+        error_value = data.get("error")
+        if "error" in data and error_value not in (None, ""):
+            return "failed", CalibrationSample(
+                batch=condition.batch, workers=condition.workers, failed=True), ()
+        outcome_batch = _as_int(data.get("batch", condition.batch))
+        outcome_workers = _as_int(data.get("workers", condition.workers))
         if outcome_batch != condition.batch or outcome_workers != condition.workers:
             return "failed", CalibrationSample(
                 batch=condition.batch, workers=condition.workers, failed=True), ()
@@ -776,6 +985,10 @@ def run_calibration_sweep(
     batch_ceiling_value = _validate_positive_int(batch_ceiling, "batch_ceiling", maximum=64)
     workers_ceiling_value = _validate_positive_int(
         workers_ceiling, "workers_ceiling", maximum=16)
+    if batch_step_value > batch_ceiling_value:
+        raise ValueError("batch_step must not exceed batch_ceiling")
+    if workers_step_value > workers_ceiling_value:
+        raise ValueError("workers_step must not exceed workers_ceiling")
     budget = _validate_positive_number(budget_s, "budget_s")
     fraction = _validate_fraction(knee_fraction)
     max_batch_value = None
@@ -785,9 +998,6 @@ def run_calibration_sweep(
     if fixed_batch_dim is not None:
         fixed_dim_value = _validate_positive_int(fixed_batch_dim, "fixed_batch_dim", maximum=64)
 
-    effective_max_batch = max_batch_value
-    if effective_max_batch is None:
-        effective_max_batch = context.max_batch
     effective_fixed_dim = fixed_dim_value
     if effective_fixed_dim is None:
         effective_fixed_dim = context.fixed_batch_dim
@@ -809,6 +1019,10 @@ def run_calibration_sweep(
     if probe_problems:
         raise ValueError("invalid calibration context: " + "; ".join(probe_problems))
 
+    max_candidates = [value for value in (max_batch_value, context.max_batch)
+                      if value is not None]
+    effective_max_batch = min(max_candidates) if max_candidates else None
+
     conditions = _sweep_conditions(
         batch_step=batch_step_value,
         workers_step=workers_step_value,
@@ -826,6 +1040,14 @@ def run_calibration_sweep(
         except Exception:  # noqa: BLE001 - 判定不能は安全側（キャンセル）
             return True
 
+    def _budget_exceeded(start_time: float | None) -> bool:
+        if start_time is None:
+            return True
+        now = _safe_now(clock)
+        if now is None:
+            return True
+        return now - start_time > budget
+
     def _cancelled_result(samples: list[CalibrationSample],
                           measured: list[tuple[int, int]],
                           skipped: list[tuple[int, int]],
@@ -841,7 +1063,7 @@ def run_calibration_sweep(
             problems=problems,
         )
 
-    start = clock()
+    start = _safe_now(clock)
     samples: list[CalibrationSample] = []
     measured: list[tuple[int, int]] = []
     skipped: list[tuple[int, int]] = []
@@ -850,7 +1072,7 @@ def run_calibration_sweep(
     for condition in conditions:
         if _cancelled():
             return _cancelled_result(samples, measured, skipped, ("cancelled",))
-        if clock() - start > budget:
+        if _budget_exceeded(start):
             return SweepResult(
                 status="undetermined",
                 reason="budget_exceeded",
@@ -871,7 +1093,7 @@ def run_calibration_sweep(
             outcome = measure(condition)
         except Exception:  # noqa: BLE001 - 測定失敗は条件の失敗として継続
             outcome = None
-        if clock() - start > budget:
+        if _budget_exceeded(start):
             return SweepResult(
                 status="undetermined",
                 reason="budget_exceeded",
@@ -893,6 +1115,17 @@ def run_calibration_sweep(
         if state == "cancelled":
             return _cancelled_result(
                 samples, measured, skipped, measurement_problems or ("cancelled",))
+        if state == "aborted":
+            return SweepResult(
+                status="undetermined",
+                reason="unrecovered_process",
+                selection=CalibrationSelection(values=None, reason="undetermined"),
+                samples=tuple(samples),
+                measured=tuple(measured),
+                skipped=tuple(skipped),
+                payload=None,
+                problems=measurement_problems or ("process was not recovered",),
+            )
         assert sample is not None
         samples.append(sample)
         if state != "ok":
@@ -946,7 +1179,7 @@ def run_calibration_sweep(
         return SweepResult(
             status="rejected",
             reason="invalid_payload",
-            selection=selection,
+            selection=CalibrationSelection(values=None, reason="not_saveable"),
             samples=tuple(samples),
             measured=tuple(measured),
             skipped=tuple(skipped),
@@ -958,7 +1191,7 @@ def run_calibration_sweep(
         return SweepResult(
             status="rejected",
             reason="not_saveable",
-            selection=selection,
+            selection=CalibrationSelection(values=None, reason="not_saveable"),
             samples=tuple(samples),
             measured=tuple(measured),
             skipped=tuple(skipped),
