@@ -538,8 +538,8 @@ def _group_alive(process_group_id: int | None) -> bool:
 
 
 def _signal_process(process: Any, process_group_id: int | None, *, kill: bool) -> None:
-    sig = signal.SIGKILL if kill else signal.SIGTERM
     if os.name == "posix" and process_group_id is not None:
+        sig = getattr(signal, "SIGKILL", signal.SIGTERM) if kill else signal.SIGTERM
         try:
             os.killpg(process_group_id, sig)
         except Exception:  # noqa: BLE001, S110 - 直接プロセスへのフォールバックへ

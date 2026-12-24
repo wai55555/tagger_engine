@@ -2028,6 +2028,10 @@ def test_custom_mapping_duplicate_keys_rejected():
 def test_process_group_id_branches(monkeypatch):
     proc = subprocess.Popen([sys.executable, "-c", "pass"])
     proc.wait()
+    if os.name != "posix":
+        gid, problem = sweep_module._process_group_id(proc)
+        assert gid is None and problem is None
+        return
     monkeypatch.setattr(sweep_module, "_group_alive", lambda gid: True)
     monkeypatch.setattr(sweep_module.os, "getpgid", lambda pid: 1 / 0 if False else (_ for _ in ()).throw(ProcessLookupError()))
     gid, problem = sweep_module._process_group_id(proc)
