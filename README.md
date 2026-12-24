@@ -1103,17 +1103,27 @@ CHANGELOG entry.
   `calibration_save_problems`, `make_calibration_payload`,
   `serialize_calibration`, `deserialize_calibration`, `apply_calibration`,
   `calibration_proposal_suppressed`, `transition_calibration_storage`.
-  Candidate selection clamps batch to 1..64 and workers to 1..16, prunes a
-  failed condition and conditions at or above it (a failed flag is judged by
-  truthiness, fail-closed, so `True`, `1` and non-empty strings are failures),
-  and adopts the smallest configuration reaching the caller-supplied knee
-  fraction of the maximum throughput (undetermined cases return no adoption).
-  Duplicate measurements of one condition aggregate to the maximum throughput
-  (any failure excludes the condition). A fixed batch dimension takes
+  `select_calibration` and `resolve_auto_calibration` /
+  `resolve_batch_workers_with_calibration` take `provider_class` from
+  `classify_provider` (`"gpu"` / `"cpu"`); any other value (such as
+  `"directml"`) makes the table lookup fail and adopts the safe-side candidate.
+  Candidate selection only considers samples inside the clamp ranges batch
+  1..64 and workers 1..16; out-of-range samples are excluded, not clamped.
+  Samples may be `CalibrationSample` objects or mappings whose only accepted
+  keys are `batch`, `workers`, `throughput` and `failed`; mappings with other
+  keys (for example `cancelled` or `error`) are invalid samples and are
+  excluded. Failure, cancellation and errors are represented by a truthy
+  `failed` value (`True`, `1`, non-empty strings and values whose truthiness
+  raises are failures, fail-closed); a failed condition and every condition at
+  or above it (both batch and workers at least as large) are pruned. Duplicate
+  measurements of one condition aggregate to the maximum throughput, and any
+  failure excludes the condition. Adoption is the smallest configuration
+  reaching the caller-supplied knee fraction of the maximum throughput
+  (undetermined cases return no adoption). A fixed batch dimension takes
   precedence over the model-declared batch cap (a fixed dimension above the
   cap is kept) and over explicit, calibration and table values; the model cap
   clamps automatic and explicit values when no fixed dimension exists. A
-  table-lookup failure adopts the safe-side candidate: `batch=1, workers=1`, or
+  table-lookup failure adopts the safe-side candidate: `batch, workers=1`, or
   `batch=fixed_batch_dim, workers=1` when a fixed dimension applies, without
   requiring full confirmation. Resolution reports `reason` `ok` or
   `table_failed_safe`, and `batch_source` / `workers_source` as `fixed` /
@@ -1122,29 +1132,41 @@ CHANGELOG entry.
   provider, onnx_threads, material source category, batch, workers, composition
   and full_verification. Unknown keys, a missing or future schema version,
   out-of-range values, NaN/infinity, bools or strings where numbers are
-  required, a batch above the declared cap (without a fixed dimension) and a
-  batch conflicting with the fixed dimension are rejected and fall back to the
-  table lookup. Model identity, effective provider and onnx_threads mismatches
-  (and other condition changes such as max_batch, fixed_batch_dim or the
-  material source category when the context specifies one) invalidate an old
-  result. A synthetic composition is not saved until it has full confirmation;
-  `safe_fallback` does not require full confirmation but is only saved/applied
-  when its batch/workers match the safe-side candidate definition (workers=1,
-  batch=1 or the fixed dimension for the context). Every entry point
-  (`calibration_payload_problems`, `calibration_save_problems`,
-  `apply_calibration`, `calibration_proposal_suppressed`,
-  `transition_calibration_storage`) accepts a dict or its JSON string form and
-  treats unparseable, deeply nested or semantically invalid input as
-  not-applied (the transition payload is always returned as a dict).
-  `make_calibration_payload` and `deserialize_calibration` validate the format
-  only; they do not imply saveability (use `calibration_save_problems` or
-  `serialize_calibration` for the save gate). Injected calibration values use
-  the distinct `CalibrationValues` type and apply only to automatic (0) items
-  (one-sided `None` values fall through to the table lookup per item); explicit
-  settings are never overwritten. Proposal suppression is a pure decision over
-  a valid saved result (dict or JSON string) or explicit settings, and storage
-  transitions keep an old valid result on recalibration failure only while it
-  is still valid for the current conditions.
+  required, unencodable strings (lone surrogates), a batch above the declared
+  cap (without a fixed dimension) and a batch conflicting with the fixed
+  dimension are rejected and fall back to the table lookup. Model identity,
+  effective provider, onnx_threads and a fixed-dimension batch mismatch
+  invalidate an old result; a changed `max_batch` invalidates it only when the
+  stored batch exceeds the new cap (and no fixed dimension applies), and a
+  changed material source category invalidates it only when the context
+  specifies one. A synthetic composition is not saved until it has full
+  confirmation; `safe_fallback` does not require full confirmation but is only
+  saved/applied when its batch/workers match the safe-side candidate definition
+  (workers=1, batch 1 or the fixed dimension for the context). Because the
+  fixed dimension is known only from `context.fixed_batch_dim`, a fixed-dimension
+  `safe_fallback` (`batch=fixed_d, workers=1`) passes saving, applying and
+  proposal suppression only when the context is supplied; without a context
+  only the `batch=1, workers=1` safe candidate passes.
+  `calibration_payload_problems`, `calibration_save_problems`,
+  `serialize_calibration`, `apply_calibration`, `calibration_proposal_suppressed`
+  and `transition_calibration_storage` accept a dict or its JSON string form and
+  treat unparseable, deeply nested or semantically invalid input as not-applied
+  (the transition payload is always returned as a dict). `serialize_calibration`
+  parses a string payload and serializes the dict, so it never double-encodes;
+  `deserialize_calibration` takes the JSON text. `make_calibration_payload` and
+  `deserialize_calibration` validate the format only; they do not imply
+  saveability (use `calibration_save_problems` or `serialize_calibration` for
+  the save gate). Injected calibration values use the distinct
+  `CalibrationValues` type and apply only to automatic (0) items (one-sided
+  `None` values fall through to the table lookup per item); explicit settings
+  are never overwritten by calibration values (a fixed batch dimension is a
+  separate higher-priority constraint that also overrides an explicit batch).
+  Proposal suppression is a pure decision over a valid saved result (dict or
+  JSON string) or explicit settings. Storage transitions keep an old valid
+  result on recalibration failure only while it is still valid for the current
+  conditions; callers pass `new=None` when calibration failed, was cancelled or
+  was undetermined (passing a substitute payload such as `safe_fallback` makes
+  it a valid new result and overwrites the old one).
 ### Not guaranteed
 
 - Any name not listed above. In particular `tagger_engine.text_io` as a whole,

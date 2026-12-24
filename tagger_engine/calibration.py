@@ -46,6 +46,8 @@ _WORKERS_MIN = 1
 # onnx_threads / 上限値に許す整数の上限（64bit 符号付き最大）。
 _MAX_INT_VALUE = (1 << 63) - 1
 
+_ALLOWED_SAMPLE_KEYS = frozenset({"batch", "workers", "throughput", "failed"})
+
 _ALLOWED_PAYLOAD_KEYS = frozenset({
     "schema_version",
     "app",
@@ -65,6 +67,16 @@ def _as_int_value(value: Any) -> int | None:
     if isinstance(value, int) and not isinstance(value, bool):
         return int(value)
     return None
+
+def _is_clean_string(value: Any) -> bool:
+    """文字列かつ UTF-8 で符号化できる（孤立サロゲートを含まない）こと。"""
+    if not isinstance(value, str):
+        return False
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
 
 def _as_float_value(value: Any) -> float | None:
     """有限の実数なら float、bool・文字列・NaN・無限大なら None。"""
@@ -184,8 +196,16 @@ class CalibrationTransition:
 
 
 def _sample_condition(sample: Any) -> tuple[int, int] | None:
-    """サンプルから妥当な条件 (batch, workers) を取り出す。不正なら None。"""
+    """サンプルから妥当な条件 (batch, workers) を取り出す。不正なら None。
+
+    Mapping サンプルで認めるキーは ``batch`` / ``workers`` / ``throughput`` /
+    ``failed`` だけ。未知キー（``cancelled`` / ``error`` など）を含む Mapping は
+    不正サンプルとして条件ごと候補から外す（fail-closed）。失敗・キャンセルは
+    ``failed`` の真値で表す規約。
+    """
     if isinstance(sample, Mapping):
+        if any(key not in _ALLOWED_SAMPLE_KEYS for key in sample):
+            return None
         raw_batch = sample.get("batch")
         raw_workers = sample.get("workers")
     else:
@@ -237,12 +257,17 @@ def select_calibration(
 ) -> CalibrationSelection:
     """計測結果から膝点の構成を選ぶ（最大スループットは採用しない）。
 
-    - 候補は明示クランプ範囲（batch 1..64、workers 1..16）を超えない。
+    - サンプルは ``CalibrationSample`` または Mapping（認めるキーは ``batch`` /
+      ``workers`` / ``throughput`` / ``failed`` のみ）。範囲外の条件
+      （batch 1..64、workers 1..16 の外）や未知キーを含む Mapping はクランプ
+      せず不正サンプルとして除外する（fail-closed）。失敗・キャンセル・エラーは
+      ``failed`` の真値で表す規約で、未知キーの代替表現は受け付けない。
     - 固定 batch 次元 (fixed_batch_dim) が指定された場合はその次元だけを候補とし、
       モデル宣言上限 (max_batch) を超えていても保持する（固定次元優先）。固定次元が
       無いときだけ batch を max_batch 以下に制限する。
     - 失敗条件とその条件以上（batch/workers の両方が同じか大きい条件）は
-      候補から除外する。失敗フラグは真値で判定する（fail-closed）。
+      候補から除外する。失敗フラグは真値で判定する（fail-closed。真値判定が例外を
+      投げる値も失敗として扱う）。
     - 同一条件の重複計測は最大スループットへ集約する。失敗が 1 件でもある条件は
       失敗として扱う。
     - 採用は最大スループットの knee_fraction 倍以上に届く最小構成。構成の
@@ -327,6 +352,10 @@ def resolve_auto_calibration(
 ) -> CalibrationAutoResolution:
     """表引きの自動値を解決し、表引き自体が失敗したら安全側候補を採用する。
 
+    ``provider_class`` は :func:`tagger_engine.providers.classify_provider` が返す
+    分類語彙 ``"gpu"`` / ``"cpu"`` のいずれか。それ以外（例えば ``"directml"``）を
+    渡すと表引きが失敗し、安全側候補へ倒れる。
+
     安全側候補は (batch, workers=1)。固定 batch 次元があれば batch 固定を
     優先する（固定次元はモデル宣言上限を超えても保持する）。安全側採用は全体確認
     より優先し、保存判定でも全体確認を要求しない。reason は成功時 ``"ok"``、
@@ -388,11 +417,16 @@ def resolve_batch_workers_with_calibration(
 ) -> CalibrationAutoResolution:
     """明示設定・較正値・表引きを合成して実効 batch/workers を返す注入点。
 
+    ``provider_class`` は :func:`tagger_engine.providers.classify_provider` が返す
+    分類語彙 ``"gpu"`` / ``"cpu"`` のいずれか。それ以外（``"directml"`` など）は
+    表引き失敗として扱い、表引きを必要とする自動項目に安全側候補を使う。
+
     較正値は明示設定と区別できる ``CalibrationValues`` としてだけ受け取る。
-    明示設定（正の値）は較正で上書きしない。較正は自動（0）の項目にだけ効く。
-    表引きが失敗し、かつ表引きの結果を必要とする自動項目がある場合だけ
-    安全側候補を採用する。優先順位は batch が「固定 batch 次元 > 明示設定 >
-    較正値 > 表引き（max_batch でクランプ）> 安全側候補」、workers が
+    明示設定（正の値）は較正値で上書きしない（固定 batch 次元は較正値とは別の
+    より高優先の制約で、明示設定を含む batch を上書きする）。較正は自動（0）の
+    項目にだけ効く。表引きが失敗し、かつ表引きの結果を必要とする自動項目が
+    ある場合だけ安全側候補を採用する。優先順位は batch が「固定 batch 次元 >
+    明示設定 > 較正値 > 表引き（max_batch でクランプ）> 安全側候補」、workers が
     「明示設定 > 較正値 > 表引き > 安全側候補」。固定次元は max_batch を超えて
     も保持する。reason は安全側採用時 ``"table_failed_safe"``、それ以外
     ``"ok"``。
@@ -518,8 +552,8 @@ def _payload_base_problems(payload: Any) -> list[str]:
             problems.append(f"{key} is required")
             continue
         value = payload.get(key)
-        if not isinstance(value, str) or not value.strip():
-            problems.append(f"{key} must be a non-empty string")
+        if not isinstance(value, str) or not _is_clean_string(value) or not value.strip():
+            problems.append(f"{key} must be a non-empty UTF-8 string")
 
     if "onnx_threads" not in payload:
         problems.append("onnx_threads is required")
@@ -633,7 +667,10 @@ def calibration_save_problems(
     - 合成構成（synthetic）は全体確認（full_verification=True）がなければ保存しない。
     - 安全側採用（safe_fallback）は全体確認より優先するため全体確認を要求しないが、
       値は安全側候補の定義（workers=1、batch=1。固定 batch 次元がある文脈では
-      batch=固定次元・workers=1）と一致しなければ保存しない。
+      batch=固定次元・workers=1）と一致しなければ保存しない。固定次元の値は
+      ``context.fixed_batch_dim`` からのみ分かるため、固定次元付きの
+      ``safe_fallback``（batch=固定次元）は ``context`` を渡したときだけ保存・
+      適用・提案抑止を通る（context 省略時は batch=1 の安全側候補だけが通る）。
     - 未知キーは不正として拒否する。
     """
     if isinstance(payload, str):
@@ -701,11 +738,30 @@ def serialize_calibration(
     *,
     context: CalibrationContext | None = None,
 ) -> str:
-    """保存可能な payload を JSON 文字列へ直列化する。"""
+    """保存可能な payload を JSON 文字列へ直列化する。
+
+    ``payload`` は dict でもその JSON 文字列でも受け取る（文字列は解釈して dict を
+    直列化するため、二重エンコードしない）。保存ゲートに通らない入力、および
+    UTF-8 で符号化できない文字列（孤立サロゲート等）は ``ValueError`` にする。
+    """
+    if isinstance(payload, str):
+        parsed, parse_problems = _parse_json_payload(payload)
+        if parse_problems:
+            raise ValueError("calibration payload is not saveable: " + "; ".join(parse_problems))
+        payload = parsed
     problems = calibration_save_problems(payload, context=context)
     if problems:
         raise ValueError("calibration payload is not saveable: " + "; ".join(problems))
-    return json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    if not isinstance(payload, Mapping):
+        raise ValueError(  # noqa: TRY004 - 契約上 serialize の不正入力は ValueError に統一
+            "calibration payload is not saveable: payload is not an object")
+    text = json.dumps(dict(payload), ensure_ascii=False, sort_keys=True,
+                      separators=(",", ":"), allow_nan=False)
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError(f"calibration payload is not saveable: {type(exc).__name__}") from exc
+    return text
 
 
 def _reject_json_constant(value: str) -> Any:
@@ -816,6 +872,9 @@ def transition_calibration_storage(
       保持する。条件変化で無効化された旧結果は保持しない（破棄する）。
     - ``existing`` / ``new`` は dict でもその JSON 文字列でも受け取る。
       戻り値の ``payload`` は常に dict（または None）へ揃える。
+    - 呼び出し側の規約: 較正の実行が失敗・キャンセル・判定不能だったときは
+      ``new`` に ``None`` を渡す（``safe_fallback`` などの代替 payload を渡すと
+      正当な新結果として旧結果を上書きし、提案抑止が効く状態になる）。
     """
     new_payload, new_problems = _normalize_stored_payload(new, context)
     if new_payload is not None:

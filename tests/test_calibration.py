@@ -256,39 +256,50 @@ def test_select_calibration_aggregates_duplicate_condition_deterministically():
 def test_select_calibration_property_knee_and_bounds():
     """決定的乱数で、採用結果が膝点・範囲・失敗除外の性質を満たすことを見る。"""
     rng = random.Random(20261224)
-    for _ in range(200):
+    adopted_count = 0
+    multi_qualified_count = 0
+    undetermined_count = 0
+    for _ in range(300):
         max_batch = rng.choice([None, 1, 2, 4, 8, 16, 64])
         fixed_dim = rng.choice([None, None, 1, 2, 4, 8])
         fraction = rng.choice([0.25, 0.5, 0.75, 0.9, 1.0])
         samples = []
-        for _ in range(rng.randint(0, 12)):
-            batch = rng.choice([1, 2, 4, 8, 16, 32, 64, 128, 0])
-            workers = rng.choice([1, 2, 4, 8, 16, 32, 0])
-            if rng.random() < 0.15:
+        for _ in range(rng.randint(1, 12)):
+            if rng.random() < 0.85:
+                batch = rng.choice([1, 2, 4, 8, 16, 32, 64, 1, 2, 4, 8])
+                workers = rng.choice([1, 2, 4, 8, 16, 1, 2, 4, 8])
+            else:
+                batch = rng.choice([128, 0, 64])
+                workers = rng.choice([32, 0, 16])
+            if rng.random() < 0.10:
                 failed_flag: Any = rng.choice([True, 1, "true"])
                 samples.append(CalibrationSample(
                     batch, workers=workers, failed=failed_flag))
             else:
-                throughput = rng.choice([
-                    rng.uniform(0.1, 500.0),
-                    float("nan"),
-                    float("inf"),
-                    10**400,
-                    0.0,
-                    -1.0,
-                ])
+                selector = rng.random()
+                if selector < 0.8:
+                    throughput: Any = rng.uniform(0.1, 500.0)
+                elif selector < 0.85:
+                    throughput = float("nan")
+                elif selector < 0.9:
+                    throughput = float("inf")
+                elif selector < 0.95:
+                    throughput = 10**400
+                else:
+                    throughput = rng.choice([0.0, -1.0])
                 samples.append(CalibrationSample(
-                    batch=batch, workers=workers, throughput=throughput))
+                    batch, workers=workers, throughput=throughput))
 
         selection = select_calibration(
             samples, knee_fraction=fraction, max_batch=max_batch,
             fixed_batch_dim=fixed_dim,
         )
 
-        def valid_range(batch, workers):
-            return (isinstance(batch, int) and not isinstance(batch, bool) and 1 <= batch <= 64
-                    and isinstance(workers, int) and not isinstance(workers, bool)
-                    and 1 <= workers <= 16)
+        def valid_range(batch_value, workers_value):
+            return (isinstance(batch_value, int) and not isinstance(batch_value, bool)
+                    and 1 <= batch_value <= 64
+                    and isinstance(workers_value, int) and not isinstance(workers_value, bool)
+                    and 1 <= workers_value <= 16)
 
         failed_conditions = [
             (sample.batch, sample.workers) for sample in samples
@@ -302,42 +313,46 @@ def test_select_calibration_property_knee_and_bounds():
             if isinstance(raw, bool) or not isinstance(raw, (int, float)):
                 continue
             try:
-                throughput = float(raw)
+                throughput_value = float(raw)
             except OverflowError:
                 continue
-            if not math.isfinite(throughput) or throughput <= 0.0:
+            if not math.isfinite(throughput_value) or throughput_value <= 0.0:
                 continue
             condition = (sample.batch, sample.workers)
-            if condition not in table or throughput > table[condition]:
-                table[condition] = throughput
+            if condition not in table or throughput_value > table[condition]:
+                table[condition] = throughput_value
 
         expected = {}
-        for (batch, workers), throughput in table.items():
+        for (batch_value, workers_value), throughput_value in table.items():
             if fixed_dim is not None:
-                if batch != fixed_dim:
+                if batch_value != fixed_dim:
                     continue
-            elif max_batch is not None and batch > max_batch:
+            elif max_batch is not None and batch_value > max_batch:
                 continue
-            if any(batch >= fb and workers >= fw for fb, fw in failed_conditions):
+            if any(batch_value >= fb and workers_value >= fw for fb, fw in failed_conditions):
                 continue
-            expected[(batch, workers)] = throughput
+            expected[(batch_value, workers_value)] = throughput_value
 
         if not expected:
+            undetermined_count += 1
             assert selection.adopted is False
             assert selection.values is None
             assert selection.reason == "undetermined"
             continue
 
         def order(condition):
-            batch, workers = condition
-            return (batch * workers, batch, workers)
+            batch_value, workers_value = condition
+            return (batch_value * workers_value, batch_value, workers_value)
 
         max_throughput = max(expected.values())
         threshold = max_throughput * fraction
-        qualified = [condition for condition, throughput in expected.items()
-                     if throughput >= threshold]
+        qualified = [condition for condition, throughput_value in expected.items()
+                     if throughput_value >= threshold]
         assert qualified
+        if len(qualified) > 1:
+            multi_qualified_count += 1
         chosen = min(qualified, key=order)
+        adopted_count += 1
         assert selection.adopted is True
         assert selection.values is not None
         assert (selection.values.batch, selection.values.workers) == chosen
@@ -345,13 +360,17 @@ def test_select_calibration_property_knee_and_bounds():
         assert selection.threshold == threshold
         # 閾値到達と最小性: 採用は閾値以上で最小、より小さい有効候補は閾値未満。
         assert expected[chosen] >= threshold
-        for condition, throughput in expected.items():
+        for condition, throughput_value in expected.items():
             if order(condition) < order(chosen):
-                assert throughput < threshold
+                assert throughput_value < threshold
         # 失敗条件とその条件以上は絶対に採用されない。
         for fb, fw in failed_conditions:
             assert not (chosen[0] >= fb and chosen[1] >= fw)
 
+    # 膝点の最小性 assert が空転しないよう、採用・複数候補・判定不能の件数を固定する。
+    assert adopted_count >= 60, adopted_count
+    assert multi_qualified_count >= 20, multi_qualified_count
+    assert undetermined_count >= 10, undetermined_count
 
 def _within_clamp(batch, workers):
     return (
@@ -814,6 +833,18 @@ def test_calibration_deserialize_rejects_deeply_nested_json():
     assert transitioned.action == "kept_previous"
     assert transitioned.payload == existing
 
+    # 残り入口も深い入れ子で例外を漏らさず不適用・抑止なし・破棄へ倒す。
+    assert calibration_payload_problems(text)
+    assert calibration_save_problems(text)
+    assert calibration_save_problems(text, context=_valid_context())
+    assert calibration_proposal_suppressed(payload=text) is False
+    assert calibration_proposal_suppressed(payload=text, context=_valid_context()) is False
+    dropped = transition_calibration_storage(text, None, context=_valid_context())
+    assert dropped.action == "dropped"
+    assert dropped.payload is None
+    with pytest.raises(ValueError):
+        serialize_calibration(text)
+
 
 def test_calibration_string_payload_is_consistent_across_entry_points():
     context = _valid_context()
@@ -1151,6 +1182,27 @@ def test_calibration_public_signatures_and_defaults_are_pinned():
     assert [p.name for p in params(transition_calibration_storage)] == [
         "existing", "new", "context"]
 
+    selection_params = params(CalibrationSelection)
+    assert [p.name for p in selection_params] == [
+        "values", "reason", "max_throughput", "threshold"]
+    assert selection_params[1].default is inspect.Parameter.empty
+    assert selection_params[2].default is None
+    assert selection_params[3].default is None
+
+    resolution_params = params(CalibrationAutoResolution)
+    assert [p.name for p in resolution_params] == [
+        "values", "batch_source", "workers_source", "safe_fallback", "reason"]
+    assert resolution_params[3].default is False
+    assert resolution_params[4].default == ""
+
+    application_params = params(CalibrationApplication)
+    assert [p.name for p in application_params] == ["values", "problems"]
+    assert all(p.default is inspect.Parameter.empty for p in application_params)
+
+    transition_params = params(CalibrationTransition)
+    assert [p.name for p in transition_params] == ["payload", "action", "problems"]
+    assert transition_params[2].default == ()
+
 
 def test_huge_integers_do_not_leak_overflow_errors():
     huge = 10**400
@@ -1215,3 +1267,153 @@ def test_make_and_deserialize_do_not_imply_saveability():
     assert loaded_safe == bad_safe and problems_safe == []
     assert calibration_save_problems(loaded_safe)
     assert apply_calibration(loaded_safe, context=_valid_context()).applied is False
+
+
+# --- 追加レビュー指摘の回帰テスト ------------------------------------------
+
+def test_serialize_calibration_does_not_double_encode():
+    context = _valid_context()
+    payload = _valid_payload()
+    first = json.loads(serialize_calibration(payload))
+    assert first == payload
+    # serialize は文字列入力も解釈して dict を直列化する（二重エンコードしない）。
+    second = serialize_calibration(first_text := serialize_calibration(payload))
+    assert second == first_text
+    assert serialize_calibration(first_text, context=context) == first_text
+    loaded, problems = deserialize_calibration(second)
+    assert problems == []
+    assert loaded == payload
+    loaded_twice, problems_twice = deserialize_calibration(
+        serialize_calibration(serialize_calibration(payload)))
+    assert problems_twice == []
+    assert loaded_twice == payload
+    assert apply_calibration(second, context=context).applied is True
+
+
+def test_serialize_calibration_rejects_invalid_string_inputs():
+    payload = _valid_payload()
+    text = serialize_calibration(payload)
+    for bad in ("", "{", "[]", "null", "123", '"str"'):
+        with pytest.raises(ValueError):
+            serialize_calibration(bad)
+    broken = dict(payload, batch=0)
+    with pytest.raises(ValueError):
+        serialize_calibration(json.dumps(broken))
+    unverified = _valid_payload(composition="synthetic", full_verification=False)
+    with pytest.raises(ValueError):
+        serialize_calibration(json.dumps(unverified))
+    assert deserialize_calibration(text)[0] == payload
+
+
+class _RaisingBool:
+    def __bool__(self):
+        raise RuntimeError("truthiness exploded")
+
+
+def test_failed_truthiness_exception_is_treated_as_failure():
+    boom: Any = _RaisingBool()
+    mapping_samples = [
+        {"batch": 4, "workers": 2, "throughput": 500.0, "failed": boom},
+        {"batch": 1, "workers": 1, "throughput": 100.0},
+    ]
+    selection = select_calibration(mapping_samples, knee_fraction=1.0)
+    assert selection.values == CalibrationValues(batch=1, workers=1)
+
+    object_samples = [
+        CalibrationSample(batch=4, workers=2, throughput=500.0, failed=boom),
+        CalibrationSample(batch=1, workers=1, throughput=100.0),
+    ]
+    selection_obj = select_calibration(object_samples, knee_fraction=1.0)
+    assert selection_obj.values == CalibrationValues(batch=1, workers=1)
+
+    # 失敗条件以上も除外される。
+    dominated = select_calibration([
+        {"batch": 2, "workers": 1, "throughput": 50.0},
+        {"batch": 1, "workers": 1, "throughput": 100.0},
+        {"batch": 2, "workers": 1, "throughput": 500.0, "failed": boom},
+        {"batch": 4, "workers": 2, "throughput": 900.0, "failed": False},
+    ], knee_fraction=1.0)
+    assert dominated.values == CalibrationValues(batch=1, workers=1)
+
+
+@pytest.mark.parametrize("extra_key", ["cancelled", "error", "status", "note"])
+def test_sample_unknown_keys_are_invalid_and_not_adopted(extra_key):
+    samples = [
+        {"batch": 4, "workers": 2, "throughput": 500.0, extra_key: True},
+        {"batch": 1, "workers": 1, "throughput": 100.0},
+    ]
+    selection = select_calibration(samples, knee_fraction=1.0)
+    assert selection.values == CalibrationValues(batch=1, workers=1)
+
+    only_invalid = [{"batch": 4, "workers": 2, "throughput": 500.0, extra_key: "x"}]
+    empty = select_calibration(only_invalid, knee_fraction=1.0)
+    assert empty.adopted is False
+    assert empty.reason == "undetermined"
+
+
+def test_fixed_dimension_safe_fallback_requires_context():
+    fixed_context = _valid_context(fixed_batch_dim=8)
+    no_fixed_context = _valid_context()
+    fixed_safe = _valid_payload(
+        batch=8, workers=1, composition="safe_fallback", full_verification=False)
+    # 固定次元の値は context.fixed_batch_dim からのみ分かるため、context 省略時は
+    # batch=8 の safe_fallback を保存・適用・抑止のいずれでも通さない。
+    assert calibration_save_problems(fixed_safe)
+    assert calibration_save_problems(fixed_safe, context=no_fixed_context)
+    with pytest.raises(ValueError):
+        serialize_calibration(fixed_safe)
+    assert apply_calibration(fixed_safe, context=no_fixed_context).applied is False
+    assert calibration_proposal_suppressed(payload=fixed_safe) is False
+    assert calibration_proposal_suppressed(
+        payload=fixed_safe, context=no_fixed_context) is False
+    # 固定次元文脈を渡したときだけ通る。
+    assert calibration_save_problems(fixed_safe, context=fixed_context) == []
+    assert serialize_calibration(fixed_safe, context=fixed_context)
+    assert apply_calibration(fixed_safe, context=fixed_context).applied is True
+    assert calibration_proposal_suppressed(
+        payload=fixed_safe, context=fixed_context) is True
+
+    # 固定次元文脈では batch=1, workers=1 の safe_fallback を拒否する。
+    generic_safe = _valid_payload(
+        batch=1, workers=1, composition="safe_fallback", full_verification=False)
+    assert calibration_save_problems(generic_safe) == []
+    assert calibration_save_problems(generic_safe, context=no_fixed_context) == []
+    assert calibration_save_problems(generic_safe, context=fixed_context)
+    assert apply_calibration(generic_safe, context=fixed_context).applied is False
+    assert calibration_proposal_suppressed(
+        payload=generic_safe, context=fixed_context) is False
+
+
+@pytest.mark.parametrize("field", ["app", "model_identity", "effective_provider"])
+def test_lone_surrogates_are_rejected(field):
+    context = _valid_context()
+    surrogate = "\ud800"
+    payload = dict(_valid_payload(), **{field: surrogate})
+    assert calibration_payload_problems(payload)
+    assert calibration_save_problems(payload)
+    assert calibration_save_problems(payload, context=context)
+    with pytest.raises(ValueError):
+        serialize_calibration(payload)
+    assert apply_calibration(payload, context=context).applied is False
+    assert calibration_proposal_suppressed(payload=payload, context=context) is False
+
+    # JSON テキスト経由でも検証で弾き、serialize も ValueError に倒す。
+    text = json.dumps(payload)
+    assert calibration_payload_problems(text)
+    assert calibration_save_problems(text)
+    with pytest.raises(ValueError):
+        serialize_calibration(text)
+    loaded, problems = deserialize_calibration(text)
+    assert loaded is None
+    assert problems
+    application = apply_calibration(text, context=context)
+    assert application.applied is False
+    assert application.problems
+    assert calibration_proposal_suppressed(payload=text, context=context) is False
+    dropped = transition_calibration_storage(text, None, context=context)
+    assert dropped.action == "dropped"
+    assert dropped.payload is None
+    existing = _valid_payload()
+    kept = transition_calibration_storage(existing, text, context=context)
+    assert kept.action == "kept_previous"
+    assert kept.payload == existing

@@ -56,6 +56,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `table_failed_safe`）。膝点の最小性・閾値到達、片側 `None` の較正値、全材料
   出所区分、公開署名・既定値の固定テストを追加。
 
+- Calibration payload and contract fixes: `serialize_calibration` now parses a
+  JSON string payload and serializes the dict (no double encoding); lone
+  surrogates are rejected by validation and by serialization; sample mappings
+  accept only `batch`/`workers`/`throughput`/`failed` (other keys are invalid
+  samples excluded, and failure/cancellation/error are represented by a truthy
+  `failed` value including values whose truthiness raises); fixed-dimension
+  `safe_fallback` (batch=fixed dimension, workers=1) requires a context;
+  resolution documents the `provider_class` vocabulary (`gpu`/`cpu` from
+  `classify_provider`); storage transitions document passing `new=None` on
+  failed/cancelled/undetermined recalibration; README wording for out-of-range
+  samples (excluded, not clamped), `max_batch` invalidation scope and explicit
+  settings versus fixed dimensions was aligned with the implementation. Tests
+  pin the knee minimum/threshold properties with non-vacuous coverage counters,
+  raising truthiness, unknown sample keys, fixed-dimension safe fallback,
+  surrogate rejection, deep nesting at every entry point, serialize round-trips
+  and result dataclass signatures.
+- 較正 payload と契約の修正: `serialize_calibration` は JSON 文字列入力を解釈
+  して dict を直列化する（二重エンコードしない）。孤立サロゲートは検証と
+  直列化で拒否する。Mapping サンプルが認めるキーは `batch` / `workers` /
+  `throughput` / `failed` だけ（他のキーは不正サンプルとして除外し、失敗・
+  キャンセル・エラーは `failed` の真値で表す。真値判定が例外を投げる値も
+  失敗）。固定次元の `safe_fallback`（batch=固定次元、workers=1）は context
+  が必要。解決系の `provider_class` 語彙（`classify_provider` の `gpu`/`cpu`）
+  を文書化。保存層の遷移は再較正の失敗・キャンセル・判定不能時に `new=None`
+  を渡す規約を文書化。README の範囲外サンプル（クランプせず除外）、
+  `max_batch` 無効化の範囲、明示設定と固定次元の関係の記述を実装に合わせた。
+  膝点の最小性・閾値到達の非空転カウンタ、真値判定の例外、未知サンプル
+  キー、固定次元の安全側フォールバック、サロゲート拒否、全入口の深い入れ子、
+  serialize 往復、結果 dataclass の署名をテストで固定。
+
 ## [0.4.2] - 2026-12-21
 
 ### Added

@@ -881,38 +881,57 @@ float/float16/double/整数/bool を許容、活性化は `sigmoid` と `none` �
   `calibration_save_problems`, `make_calibration_payload`,
   `serialize_calibration`, `deserialize_calibration`, `apply_calibration`,
   `calibration_proposal_suppressed`, `transition_calibration_storage`。
-  候補選択は batch 1〜64・workers 1〜16 のクランプ範囲を守り、失敗条件とその
-  条件以上を除外し（失敗フラグは真値で判定する fail-closed。`True`・`1`・非空
-  文字列は失敗）、呼び出し側が渡す割合（値域検証あり）で最大スループットの
-  膝点に届く最小構成を採用します（判定不能では採用しません）。同一条件の重複
-  計測は最大スループットへ集約し、失敗が 1 件でもある条件は失敗として扱います。
-  固定 batch 次元はモデル宣言上限より優先し（上限を超える固定次元も保持）、
-  明示設定・較正値・表引きよりも優先します。固定次元が無いときはモデル宣言上限が
-  自動値と明示値をクランプします。表引きの構成が失敗した場合は安全側候補
-  （`batch=1, workers=1`、固定次元時は `batch=固定次元, workers=1`）を全体確認
-  なしで採用します。解決結果の `reason` は `ok` / `table_failed_safe`、
+  `select_calibration` と `resolve_auto_calibration` /
+  `resolve_batch_workers_with_calibration` の `provider_class` は
+  `classify_provider` の語彙（`"gpu"` / `"cpu"`）を渡します。それ以外
+  （`"directml"` など）は表引き失敗として安全側候補を採用します。候補選択は
+  batch 1〜64・workers 1〜16 のクランプ範囲内のサンプルだけを見て、範囲外
+  サンプルはクランプせず除外します。サンプルは `CalibrationSample` または
+  Mapping で、Mapping が認めるキーは `batch` / `workers` / `throughput` /
+  `failed` だけです。それ以外のキー（`cancelled` や `error` など）を含む
+  Mapping は不正サンプルとして除外します。失敗・キャンセル・エラーは
+  `failed` の真値で表し（`True`・`1`・非空文字列・真値判定が例外を投げる値も
+  失敗とする fail-closed）、失敗条件とその条件以上（batch/workers の両方が
+  同じか大きい）を除外します。同一条件の重複計測は最大スループットへ集約し、
+  失敗が 1 件でもある条件は失敗として扱います。採用は、呼び出し側が渡す割合
+  （値域検証あり）で最大スループットの膝点に届く最小構成です（判定不能では
+  採用しません）。固定 batch 次元はモデル宣言上限より優先し（上限を超える固定
+  次元も保持）、明示設定・較正値・表引きよりも優先します。固定次元が無いときは
+  モデル宣言上限が自動値と明示値をクランプします。表引きが失敗した場合は安全側
+  候補（`batch, workers=1`、固定次元時は `batch=固定次元, workers=1`）を全体
+  確認なしで採用します。解決結果の `reason` は `ok` / `table_failed_safe`、
   `batch_source` / `workers_source` は `fixed` / `explicit` / `calibration` /
   `table` / `safe_fallback` です。保存形式は必須のスキーマ版、アプリ、モデル
   同一性、実効 provider、onnx_threads、材料の出所区分、batch、workers、構成区分、
-  全体確認有無を持ち、未知キー・版欠落・未来版・範囲外・NaN/無限大・数値である
-  べき位置の bool/文字列・宣言上限超え（固定次元なし）・固定次元と矛盾する値は
-  適用せず表引きへ戻します。モデル同一性・実効 provider・onnx_threads の不一致
-  （および max_batch・fixed_batch_dim・context が指定した材料の出所区分などの
-  条件変化）で旧結果を無効化します。合成構成は全体確認が通るまで保存しません。
-  `safe_fallback` は全体確認を要求しませんが、安全側候補の定義（workers=1、
-  batch=1 または文脈の固定次元）と一致する場合だけ保存・適用します。すべての
-  入口（`calibration_payload_problems`、`calibration_save_problems`、
-  `apply_calibration`、`calibration_proposal_suppressed`、
-  `transition_calibration_storage`）は dict とその JSON 文字列の両方を受け取り、
+  全体確認有無を持ちます。未知キー・版欠落・未来版・範囲外・NaN/無限大・数値で
+  あるべき位置の bool/文字列・符号化できない文字列（孤立サロゲート）・宣言上限
+  超え（固定次元なし）・固定次元と矛盾する値は適用せず表引きへ戻します。モデル
+  同一性・実効 provider・onnx_threads・固定次元との batch 不一致は旧結果を
+  無効化し、`max_batch` の変更は保存済み batch が新しい上限を超える場合（かつ
+  固定次元が無い場合）だけ、材料の出所区分の変更は context が指定したときだけ
+  無効化します。合成構成は全体確認が通るまで保存しません。`safe_fallback` は
+  全体確認を要求しませんが、安全側候補の定義（workers=1、batch 1 または文脈の
+  固定次元）と一致する場合だけ保存・適用します。固定次元は
+  `context.fixed_batch_dim` からのみ分かるため、固定次元の `safe_fallback`
+  （`batch=固定次元, workers=1`）は context を渡したときだけ保存・適用・提案
+  抑止を通ります（context 省略時は `batch=1, workers=1` のみ）。
+  `calibration_payload_problems`、`calibration_save_problems`、
+  `serialize_calibration`、`apply_calibration`、`calibration_proposal_suppressed`、
+  `transition_calibration_storage` は dict とその JSON 文字列の両方を受け取り、
   解釈不能・深すぎる入れ子・意味的に不正な入力は不適用に倒します（遷移の
-  payload は常に dict で返します）。`make_calibration_payload` と
-  `deserialize_calibration` は形式検証のみで、保存可能を意味しません（保存
-  ゲートは `calibration_save_problems` または `serialize_calibration`）。注入する
-  較正値は明示設定と区別する `CalibrationValues` 型で渡し、自動（0）の項目にだけ
-  効かせ（片側 `None` は項目ごとに表引きへフォールバック）、明示設定を上書き
-  しません。提案抑止は有効な保存結果（dict または JSON 文字列）または明示設定に
-  よる純粋判定で、保存層の遷移は再較正失敗時に条件が変わっていない旧有効結果だけ
-  を保持します。
+  payload は常に dict で返します）。`serialize_calibration` は文字列入力を解釈
+  して dict を直列化するため二重エンコードしません。`deserialize_calibration` は
+  JSON テキストを受け取ります。`make_calibration_payload` と
+  `deserialize_calibration` は形式検証のみで保存可能を意味しません（保存ゲートは
+  `calibration_save_problems` または `serialize_calibration`）。注入する較正値は
+  明示設定と区別する `CalibrationValues` 型で渡し、自動（0）の項目にだけ効きます
+  （片側 `None` は項目ごとに表引きへフォールバック）。明示設定は較正値で
+  上書きしません（固定 batch 次元は別のより高優先の制約で、明示 batch も上書き
+  します）。提案抑止は有効な保存結果（dict または JSON 文字列）または明示設定に
+  よる純粋判定です。保存層の遷移は再較正失敗時に条件が変わっていない旧有効結果
+  だけを保持します。較正が失敗・キャンセル・判定不能だったときは呼び出し側が
+  `new=None` を渡します（`safe_fallback` などの代替 payload を渡すと正当な新結果
+  として旧結果を上書きします）。
 ### 保証外
 
 - 上記以外の名前。特に `tagger_engine.text_io` 全体、アンダースコア始まりの全名前、

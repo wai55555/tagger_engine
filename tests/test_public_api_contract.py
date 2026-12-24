@@ -208,6 +208,8 @@ NON_API_TOKENS = {
         "fixed", "measured", "mixed", "ok", "original", "reason",
         "safe_fallback", "synthetic", "table", "table_failed_safe", "unknown",
         "workers_source",
+        "batch", "cancelled", "error", "failed", "max_batch",
+        "provider_class", "throughput", "workers",
     }),
     "not_guaranteed": frozenset({"__all__"}),
 }
