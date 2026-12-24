@@ -30,6 +30,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   旧有効結果だけを保持する保存層の遷移。材料依存のサンプル取得や実測値は
   含みません。
 
+### Fixed
+
+- Calibration core hardening: `safe_fallback` saved/applied values must match the
+  safe-side candidate definition (workers=1, batch=1 or the fixed batch
+  dimension); failed sample flags are judged by truthiness (fail-closed), not
+  only `True`; deeply nested JSON and huge integer inputs no longer leak
+  `RecursionError`/`OverflowError` and fall back to not-applied; JSON string
+  payloads are accepted consistently at every calibration entry point (including
+  storage transitions and proposal suppression); a fixed batch dimension takes
+  precedence over the declared `max_batch` across selection, resolution and
+  validation; unknown payload keys are rejected; the material source and
+  composition vocabularies are exported and documented; resolution source/reason
+  values are unified (`fixed`, `ok`, `table_failed_safe`). Tests cover the knee
+  minimum/threshold properties, one-sided `None` calibration values, all
+  material source categories, and frozen public signatures/defaults.
+- 較正コアの堅牢化: `safe_fallback` は安全側候補の定義（workers=1、batch=1
+  または固定 batch 次元）に一致する値だけを保存・適用する。失敗サンプルの
+  フラグは `True` だけでなく真値で判定する（fail-closed）。深い入れ子の JSON と
+  巨大整数入力で `RecursionError` / `OverflowError` を漏らさず不適用へ倒す。
+  JSON 文字列 payload を全入口（保存層遷移・提案抑止を含む）で一貫して受け取る。
+  固定 batch 次元を選択・解決・検証の全経路で宣言 `max_batch` より優先する。
+  未知キー付き payload を拒否する。材料の出所区分と構成区分の語彙を輸出し
+  文書化する。解決結果の source / reason を統一する（`fixed`、`ok`、
+  `table_failed_safe`）。膝点の最小性・閾値到達、片側 `None` の較正値、全材料
+  出所区分、公開署名・既定値の固定テストを追加。
+
 ## [0.4.2] - 2026-12-21
 
 ### Added

@@ -871,30 +871,52 @@ float/float16/double/整数/bool を許容、活性化は `sigmoid` と `none` �
   `gpu_runtime_partial`, `route_from_vendor_ids`, `resolve_runtime_route`,
   `prompt_kind_for_device`, `enumerate_gpu_vendor_ids`, `has_nvidia_gpu`。
 - 較正コア（`tagger_engine.calibration` から再輸出）:
-  `CALIBRATION_SCHEMA_VERSION`, `CalibrationValues`, `CalibrationSample`,
-  `CalibrationSelection`, `CalibrationAutoResolution`, `CalibrationContext`,
-  `CalibrationApplication`, `CalibrationTransition`, `select_calibration`,
-  `resolve_auto_calibration`, `resolve_batch_workers_with_calibration`,
-  `calibration_payload_problems`, `calibration_save_problems`,
-  `make_calibration_payload`, `serialize_calibration`, `deserialize_calibration`,
-  `apply_calibration`, `calibration_proposal_suppressed`,
-  `transition_calibration_storage`。候補選択は batch 1〜64・workers 1〜16 の
-  クランプ範囲、モデル宣言上限、固定 batch 次元を守り、失敗条件とその条件以上を
-  除外し、呼び出し側が渡す割合（値域検証あり）で最大スループットの膝点に届く
-  最小構成を採用します（判定不能では採用しません）。表引きの構成が失敗した場合は
-  安全側候補を全体確認なしで採用します。保存形式は必須のスキーマ版、アプリ、
-  モデル同一性、実効 provider、onnx_threads、材料の出所区分、batch、workers、
-  構成区分、全体確認有無を持ち、モデル同一性・実効 provider・onnx_threads などの
-  条件変化で旧結果を無効化し、意味的に不正な値は適用せず表引きへ戻します。
-  合成構成は全体確認が通るまで保存しません。注入する較正値は明示設定と区別する
-  `CalibrationValues` 型で渡し、自動（0）の項目にだけ効かせ、明示設定を上書き
-  しません。提案抑止は有効な保存結果または明示設定による純粋判定で、保存層の遷移は
-  再較正失敗時に条件が変わっていない旧有効結果だけを保持します。
-
+  `CALIBRATION_SCHEMA_VERSION`, `CALIBRATION_MATERIAL_SOURCES`
+  （`original` / `augmented` / `synthetic` / `mixed` / `unknown`）,
+  `CALIBRATION_COMPOSITIONS`（`measured` / `synthetic` / `safe_fallback`）,
+  `CalibrationValues`, `CalibrationSample`, `CalibrationSelection`,
+  `CalibrationAutoResolution`, `CalibrationContext`, `CalibrationApplication`,
+  `CalibrationTransition`, `select_calibration`, `resolve_auto_calibration`,
+  `resolve_batch_workers_with_calibration`, `calibration_payload_problems`,
+  `calibration_save_problems`, `make_calibration_payload`,
+  `serialize_calibration`, `deserialize_calibration`, `apply_calibration`,
+  `calibration_proposal_suppressed`, `transition_calibration_storage`。
+  候補選択は batch 1〜64・workers 1〜16 のクランプ範囲を守り、失敗条件とその
+  条件以上を除外し（失敗フラグは真値で判定する fail-closed。`True`・`1`・非空
+  文字列は失敗）、呼び出し側が渡す割合（値域検証あり）で最大スループットの
+  膝点に届く最小構成を採用します（判定不能では採用しません）。同一条件の重複
+  計測は最大スループットへ集約し、失敗が 1 件でもある条件は失敗として扱います。
+  固定 batch 次元はモデル宣言上限より優先し（上限を超える固定次元も保持）、
+  明示設定・較正値・表引きよりも優先します。固定次元が無いときはモデル宣言上限が
+  自動値と明示値をクランプします。表引きの構成が失敗した場合は安全側候補
+  （`batch=1, workers=1`、固定次元時は `batch=固定次元, workers=1`）を全体確認
+  なしで採用します。解決結果の `reason` は `ok` / `table_failed_safe`、
+  `batch_source` / `workers_source` は `fixed` / `explicit` / `calibration` /
+  `table` / `safe_fallback` です。保存形式は必須のスキーマ版、アプリ、モデル
+  同一性、実効 provider、onnx_threads、材料の出所区分、batch、workers、構成区分、
+  全体確認有無を持ち、未知キー・版欠落・未来版・範囲外・NaN/無限大・数値である
+  べき位置の bool/文字列・宣言上限超え（固定次元なし）・固定次元と矛盾する値は
+  適用せず表引きへ戻します。モデル同一性・実効 provider・onnx_threads の不一致
+  （および max_batch・fixed_batch_dim・context が指定した材料の出所区分などの
+  条件変化）で旧結果を無効化します。合成構成は全体確認が通るまで保存しません。
+  `safe_fallback` は全体確認を要求しませんが、安全側候補の定義（workers=1、
+  batch=1 または文脈の固定次元）と一致する場合だけ保存・適用します。すべての
+  入口（`calibration_payload_problems`、`calibration_save_problems`、
+  `apply_calibration`、`calibration_proposal_suppressed`、
+  `transition_calibration_storage`）は dict とその JSON 文字列の両方を受け取り、
+  解釈不能・深すぎる入れ子・意味的に不正な入力は不適用に倒します（遷移の
+  payload は常に dict で返します）。`make_calibration_payload` と
+  `deserialize_calibration` は形式検証のみで、保存可能を意味しません（保存
+  ゲートは `calibration_save_problems` または `serialize_calibration`）。注入する
+  較正値は明示設定と区別する `CalibrationValues` 型で渡し、自動（0）の項目にだけ
+  効かせ（片側 `None` は項目ごとに表引きへフォールバック）、明示設定を上書き
+  しません。提案抑止は有効な保存結果（dict または JSON 文字列）または明示設定に
+  よる純粋判定で、保存層の遷移は再較正失敗時に条件が変わっていない旧有効結果だけ
+  を保持します。
 ### 保証外
 
 - 上記以外の名前。特に `tagger_engine.text_io` 全体、アンダースコア始まりの全名前、
-  `tagger_engine.providers` の Layer B 名以外のサブモジュール import は内部実装で
+  `tagger_engine.providers` と `tagger_engine.calibration` の Layer B 名以外のサブモジュール import は内部実装で
   予告なく改名され得ます。
 - 次の名前はどちらの層にも含まれず **`__all__` からも削除済み**です:
   `DEFAULT_CHARACTER_THRESHOLD`, `DEFAULT_TAG_OUTPUT_CAP`,
@@ -902,7 +924,7 @@ float/float16/double/整数/bool を許容、活性化は `sigmoid` と `none` �
   `normalize_hidden_onnx_value`, `pixai_fallback_entry`, `resampling_filter`。
   0.2.0 で `__all__` から外し、パッケージルート再輸出も止めました。必要なら定義
   サブモジュール（`tagger_engine.core`, `tagger_engine.registry`）から import
-  しますが、そこでも非保証です。`__all__` は現在74名（Layer A/B のみ）。
+  しますが、そこでも非保証です。`__all__` は現在76名（Layer A/B のみ）。
 
 ### 振る舞い契約
 

@@ -61,6 +61,7 @@ Qt 非依存。公開面は README の「Public API contract」節で宣言し�
   ``resolve_runtime_route`` / ``prompt_kind_for_device`` /
   ``enumerate_gpu_vendor_ids`` / ``has_nvidia_gpu``
 - 較正コア（``tagger_engine.calibration`` から再輸出）: ``CALIBRATION_SCHEMA_VERSION`` /
+  ``CALIBRATION_MATERIAL_SOURCES`` / ``CALIBRATION_COMPOSITIONS`` /
   ``CalibrationValues`` / ``CalibrationSample`` / ``CalibrationSelection`` /
   ``CalibrationAutoResolution`` / ``CalibrationContext`` / ``CalibrationApplication`` /
   ``CalibrationTransition`` / ``select_calibration`` / ``resolve_auto_calibration`` /
@@ -89,6 +90,8 @@ from typing import Any
 
 from . import core as _core
 from .calibration import (
+    CALIBRATION_COMPOSITIONS,
+    CALIBRATION_MATERIAL_SOURCES,
     CALIBRATION_SCHEMA_VERSION,
     CalibrationApplication,
     CalibrationAutoResolution,
@@ -193,6 +196,8 @@ def ort_version() -> str:
 
 
 __all__ = [
+    "CALIBRATION_COMPOSITIONS",
+    "CALIBRATION_MATERIAL_SOURCES",
     "CALIBRATION_SCHEMA_VERSION",
     "GPU_PROVIDER_NAMES",
     "PREPROCESS_VERSION",

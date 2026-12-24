@@ -1093,37 +1093,64 @@ CHANGELOG entry.
   `gpu_runtime_partial`, `route_from_vendor_ids`, `resolve_runtime_route`,
   `prompt_kind_for_device`, `enumerate_gpu_vendor_ids`, `has_nvidia_gpu`.
 - Calibration core (`tagger_engine.calibration`, re-exported at the package
-  root): `CALIBRATION_SCHEMA_VERSION`, `CalibrationValues`, `CalibrationSample`,
-  `CalibrationSelection`, `CalibrationAutoResolution`, `CalibrationContext`,
-  `CalibrationApplication`, `CalibrationTransition`, `select_calibration`,
-  `resolve_auto_calibration`, `resolve_batch_workers_with_calibration`,
-  `calibration_payload_problems`, `calibration_save_problems`,
-  `make_calibration_payload`, `serialize_calibration`, `deserialize_calibration`,
-  `apply_calibration`, `calibration_proposal_suppressed`,
-  `transition_calibration_storage`. Candidate selection clamps batch to 1..64 and
-  workers to 1..16, respects a model-declared batch cap and a fixed batch
-  dimension, prunes a failed condition and conditions at or above it, and adopts
-  the smallest configuration reaching the caller-supplied knee fraction of the
-  maximum throughput (undetermined cases return no adoption). A table-lookup
-  failure adopts the safe-side candidate without requiring full confirmation.
+  root): `CALIBRATION_SCHEMA_VERSION`, `CALIBRATION_MATERIAL_SOURCES`
+  (`original` / `augmented` / `synthetic` / `mixed` / `unknown`),
+  `CALIBRATION_COMPOSITIONS` (`measured` / `synthetic` / `safe_fallback`),
+  `CalibrationValues`, `CalibrationSample`, `CalibrationSelection`,
+  `CalibrationAutoResolution`, `CalibrationContext`, `CalibrationApplication`,
+  `CalibrationTransition`, `select_calibration`, `resolve_auto_calibration`,
+  `resolve_batch_workers_with_calibration`, `calibration_payload_problems`,
+  `calibration_save_problems`, `make_calibration_payload`,
+  `serialize_calibration`, `deserialize_calibration`, `apply_calibration`,
+  `calibration_proposal_suppressed`, `transition_calibration_storage`.
+  Candidate selection clamps batch to 1..64 and workers to 1..16, prunes a
+  failed condition and conditions at or above it (a failed flag is judged by
+  truthiness, fail-closed, so `True`, `1` and non-empty strings are failures),
+  and adopts the smallest configuration reaching the caller-supplied knee
+  fraction of the maximum throughput (undetermined cases return no adoption).
+  Duplicate measurements of one condition aggregate to the maximum throughput
+  (any failure excludes the condition). A fixed batch dimension takes
+  precedence over the model-declared batch cap (a fixed dimension above the
+  cap is kept) and over explicit, calibration and table values; the model cap
+  clamps automatic and explicit values when no fixed dimension exists. A
+  table-lookup failure adopts the safe-side candidate: `batch=1, workers=1`, or
+  `batch=fixed_batch_dim, workers=1` when a fixed dimension applies, without
+  requiring full confirmation. Resolution reports `reason` `ok` or
+  `table_failed_safe`, and `batch_source` / `workers_source` as `fixed` /
+  `explicit` / `calibration` / `table` / `safe_fallback`.
   Saved results carry a required schema version, app, model identity, effective
   provider, onnx_threads, material source category, batch, workers, composition
-  and full_verification; model identity, effective provider and onnx_threads
-  mismatches (and other condition changes) invalidate an old result, semantically
-  invalid values are not applied and fall back to the table lookup, and a
-  synthetic composition is not saved until it has full confirmation. Injected
-  calibration values use the distinct `CalibrationValues` type and apply only to
-  automatic (0) items; explicit settings are never overwritten. Proposal
-  suppression is a pure decision over a valid saved result or explicit settings,
-  and storage transitions keep an old valid result on recalibration failure only
-  while it is still valid for the current conditions.
-
+  and full_verification. Unknown keys, a missing or future schema version,
+  out-of-range values, NaN/infinity, bools or strings where numbers are
+  required, a batch above the declared cap (without a fixed dimension) and a
+  batch conflicting with the fixed dimension are rejected and fall back to the
+  table lookup. Model identity, effective provider and onnx_threads mismatches
+  (and other condition changes such as max_batch, fixed_batch_dim or the
+  material source category when the context specifies one) invalidate an old
+  result. A synthetic composition is not saved until it has full confirmation;
+  `safe_fallback` does not require full confirmation but is only saved/applied
+  when its batch/workers match the safe-side candidate definition (workers=1,
+  batch=1 or the fixed dimension for the context). Every entry point
+  (`calibration_payload_problems`, `calibration_save_problems`,
+  `apply_calibration`, `calibration_proposal_suppressed`,
+  `transition_calibration_storage`) accepts a dict or its JSON string form and
+  treats unparseable, deeply nested or semantically invalid input as
+  not-applied (the transition payload is always returned as a dict).
+  `make_calibration_payload` and `deserialize_calibration` validate the format
+  only; they do not imply saveability (use `calibration_save_problems` or
+  `serialize_calibration` for the save gate). Injected calibration values use
+  the distinct `CalibrationValues` type and apply only to automatic (0) items
+  (one-sided `None` values fall through to the table lookup per item); explicit
+  settings are never overwritten. Proposal suppression is a pure decision over
+  a valid saved result (dict or JSON string) or explicit settings, and storage
+  transitions keep an old valid result on recalibration failure only while it
+  is still valid for the current conditions.
 ### Not guaranteed
 
 - Any name not listed above. In particular `tagger_engine.text_io` as a whole,
   every underscore-prefixed name, and any submodule import other than the layer
-  B names listed for `tagger_engine.providers` (other submodules are internal
-  and may be renamed at any time).
+  B names listed for `tagger_engine.providers` and `tagger_engine.calibration`
+  (other submodules are internal and may be renamed at any time).
 - These names are not part of either layer and are **no longer in `__all__`**:
   `DEFAULT_CHARACTER_THRESHOLD`, `DEFAULT_TAG_OUTPUT_CAP`,
   `flatten_alpha_to_rgb`, `make_cpu_session_options`,
@@ -1132,7 +1159,7 @@ CHANGELOG entry.
   re-exporting them at the package root); import them from the submodule that
   defines them (`tagger_engine.core`, `tagger_engine.registry`) if needed.
   They stay unguaranteed there — the submodule itself may change. `__all__`
-  now holds 74 names: the layer A and layer B surface only.
+  now holds 76 names: the layer A and layer B surface only.
 
 ### Behaviour contract
 

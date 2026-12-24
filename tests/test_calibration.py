@@ -5,7 +5,9 @@
 """
 from __future__ import annotations
 
+import inspect
 import json
+import math
 import os
 import random
 import subprocess
@@ -17,6 +19,8 @@ import pytest
 
 import tagger_engine
 from tagger_engine import (
+    CALIBRATION_COMPOSITIONS,
+    CALIBRATION_MATERIAL_SOURCES,
     CALIBRATION_SCHEMA_VERSION,
     CalibrationApplication,
     CalibrationAutoResolution,
@@ -43,6 +47,8 @@ from tagger_engine import calibration as calibration_module
 ROOT = Path(__file__).resolve().parent.parent
 
 PUBLIC_CALIBRATION_NAMES = (
+    "CALIBRATION_COMPOSITIONS",
+    "CALIBRATION_MATERIAL_SOURCES",
     "CALIBRATION_SCHEMA_VERSION",
     "CalibrationApplication",
     "CalibrationAutoResolution",
@@ -173,18 +179,19 @@ def test_select_calibration_respects_model_cap_fixed_dimension_and_clamps():
     samples = [
         CalibrationSample(batch=1, workers=1, throughput=10.0),
         CalibrationSample(batch=2, workers=2, throughput=50.0),
-        CalibrationSample(batch=4, workers=2, throughput=100.0),
-        CalibrationSample(batch=8, workers=2, throughput=200.0),
-        CalibrationSample(batch=4, workers=32, throughput=300.0),  # out of worker clamp
+        CalibrationSample(batch=2, workers=2, throughput=100.0),
+        CalibrationSample(batch=4, workers=2, throughput=200.0),
+        CalibrationSample(batch=8, workers=32, throughput=300.0),  # out of worker clamp
         CalibrationSample(batch=128, workers=2, throughput=400.0),  # out of batch clamp
     ]
-    capped = select_calibration(samples, knee_fraction=1.0, max_batch=4)
-    assert capped.values == CalibrationValues(batch=4, workers=2)
+    capped = select_calibration(samples, knee_fraction=1.0, max_batch=2)
+    assert capped.values == CalibrationValues(batch=2, workers=2)
 
-    fixed = select_calibration(samples, knee_fraction=1.0, max_batch=8, fixed_batch_dim=2)
-    assert fixed.values == CalibrationValues(batch=2, workers=2)
+    fixed = select_calibration(samples, knee_fraction=1.0, max_batch=2, fixed_batch_dim=4)
+    assert fixed.values == CalibrationValues(batch=4, workers=2)
 
-    impossible = select_calibration(samples, knee_fraction=1.0, max_batch=1, fixed_batch_dim=2)
+    impossible = select_calibration(
+        samples, knee_fraction=1.0, max_batch=4, fixed_batch_dim=8)
     assert impossible.values is None
     assert impossible.reason == "undetermined"
 
@@ -258,12 +265,15 @@ def test_select_calibration_property_knee_and_bounds():
             batch = rng.choice([1, 2, 4, 8, 16, 32, 64, 128, 0])
             workers = rng.choice([1, 2, 4, 8, 16, 32, 0])
             if rng.random() < 0.15:
-                samples.append(CalibrationSample(batch=batch, workers=workers, failed=True))
+                failed_flag: Any = rng.choice([True, 1, "true"])
+                samples.append(CalibrationSample(
+                    batch, workers=workers, failed=failed_flag))
             else:
                 throughput = rng.choice([
                     rng.uniform(0.1, 500.0),
                     float("nan"),
                     float("inf"),
+                    10**400,
                     0.0,
                     -1.0,
                 ])
@@ -274,30 +284,73 @@ def test_select_calibration_property_knee_and_bounds():
             samples, knee_fraction=fraction, max_batch=max_batch,
             fixed_batch_dim=fixed_dim,
         )
-        if not selection.adopted:
+
+        def valid_range(batch, workers):
+            return (isinstance(batch, int) and not isinstance(batch, bool) and 1 <= batch <= 64
+                    and isinstance(workers, int) and not isinstance(workers, bool)
+                    and 1 <= workers <= 16)
+
+        failed_conditions = [
+            (sample.batch, sample.workers) for sample in samples
+            if bool(sample.failed) and valid_range(sample.batch, sample.workers)
+        ]
+        table = {}
+        for sample in samples:
+            if bool(sample.failed) or not valid_range(sample.batch, sample.workers):
+                continue
+            raw = sample.throughput
+            if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+                continue
+            try:
+                throughput = float(raw)
+            except OverflowError:
+                continue
+            if not math.isfinite(throughput) or throughput <= 0.0:
+                continue
+            condition = (sample.batch, sample.workers)
+            if condition not in table or throughput > table[condition]:
+                table[condition] = throughput
+
+        expected = {}
+        for (batch, workers), throughput in table.items():
+            if fixed_dim is not None:
+                if batch != fixed_dim:
+                    continue
+            elif max_batch is not None and batch > max_batch:
+                continue
+            if any(batch >= fb and workers >= fw for fb, fw in failed_conditions):
+                continue
+            expected[(batch, workers)] = throughput
+
+        if not expected:
+            assert selection.adopted is False
             assert selection.values is None
             assert selection.reason == "undetermined"
             continue
-        chosen = selection.values
-        assert chosen is not None
-        chosen_batch = chosen.batch
-        chosen_workers = chosen.workers
-        assert chosen_batch is not None and chosen_workers is not None
-        assert 1 <= chosen_batch <= 64
-        assert 1 <= chosen_workers <= 16
-        if max_batch is not None:
-            assert chosen_batch <= max_batch
-        if fixed_dim is not None:
-            assert chosen_batch == fixed_dim
-        assert selection.max_throughput is not None
-        assert selection.threshold == selection.max_throughput * fraction
+
+        def order(condition):
+            batch, workers = condition
+            return (batch * workers, batch, workers)
+
+        max_throughput = max(expected.values())
+        threshold = max_throughput * fraction
+        qualified = [condition for condition, throughput in expected.items()
+                     if throughput >= threshold]
+        assert qualified
+        chosen = min(qualified, key=order)
+        assert selection.adopted is True
+        assert selection.values is not None
+        assert (selection.values.batch, selection.values.workers) == chosen
+        assert selection.max_throughput == max_throughput
+        assert selection.threshold == threshold
+        # 閾値到達と最小性: 採用は閾値以上で最小、より小さい有効候補は閾値未満。
+        assert expected[chosen] >= threshold
+        for condition, throughput in expected.items():
+            if order(condition) < order(chosen):
+                assert throughput < threshold
         # 失敗条件とその条件以上は絶対に採用されない。
-        failed = [
-            (s.batch, s.workers) for s in samples
-            if s.failed and _within_clamp(s.batch, s.workers)
-        ]
-        for fb, fw in failed:
-            assert not (chosen.batch >= fb and chosen.workers >= fw)
+        for fb, fw in failed_conditions:
+            assert not (chosen[0] >= fb and chosen[1] >= fw)
 
 
 def _within_clamp(batch, workers):
@@ -327,6 +380,8 @@ def test_resolve_auto_calibration_uses_table_and_constraints():
     fixed = resolve_auto_calibration(
         provider_class="cpu", input_size=448, max_batch=1, fixed_batch_dim=8)
     assert fixed.values.batch == 8
+    assert fixed.batch_source == "fixed"
+    assert fixed.reason == "ok"
 
 
 def test_resolve_auto_calibration_table_failure_adopts_safe_side_candidate():
@@ -335,11 +390,16 @@ def test_resolve_auto_calibration_table_failure_adopts_safe_side_candidate():
     assert resolved.values == CalibrationValues(batch=1, workers=1)
     assert resolved.batch_source == "safe_fallback"
     assert resolved.workers_source == "safe_fallback"
+    assert resolved.reason == "table_failed_safe"
 
     fixed = resolve_auto_calibration(
-        provider_class="unknown-class", input_size=448, fixed_batch_dim=8)
+        provider_class="unknown-class", input_size=448,
+        max_batch=2, fixed_batch_dim=8)
     assert fixed.safe_fallback is True
     assert fixed.values == CalibrationValues(batch=8, workers=1)
+    assert fixed.batch_source == "fixed"
+    assert fixed.workers_source == "safe_fallback"
+    assert fixed.reason == "table_failed_safe"
 
 
 @pytest.mark.parametrize("kwargs", [
@@ -570,6 +630,7 @@ def test_calibration_invalid_values_are_not_applied_and_fallback_is_safe():
         dict(base, full_verification=1),
         dict(base, full_verification="true"),
         dict(base, full_verification=None),
+        dict(base, extra_key="x"),
     ]
     for payload in invalid_payloads:
         assert calibration_payload_problems(payload), payload
@@ -610,13 +671,18 @@ def test_calibration_context_validation_is_fail_closed():
         CalibrationContext(app="a", model_identity="m", effective_provider="p", max_batch=0),
         CalibrationContext(app="a", model_identity="m", effective_provider="p", fixed_batch_dim=65),
         CalibrationContext(app="a", model_identity="m", effective_provider="p",
-                           max_batch=4, fixed_batch_dim=8),
-        CalibrationContext(app="a", model_identity="m", effective_provider="p",
                            material_source="bogus"),
     ]
     for context in invalid_contexts:
         assert calibration_payload_problems(payload, context=context)
         assert apply_calibration(payload, context=context).applied is False
+    # 固定次元 > 宣言上限は固定次元優先の有効な文脈。
+    valid_fixed_context = CalibrationContext(
+        app="app-a", model_identity="model-1:weights-1:tags-1",
+        effective_provider="CUDAExecutionProvider", onnx_threads=4,
+        max_batch=4, fixed_batch_dim=8, material_source="original")
+    matching = _valid_payload(batch=8)
+    assert calibration_payload_problems(matching, context=valid_fixed_context) == []
 
 
 def test_invalid_saved_result_falls_back_to_table_lookup():
@@ -642,6 +708,7 @@ def test_invalid_saved_result_falls_back_to_table_lookup():
     assert (fallback.values.batch, fallback.values.workers) == from_core
     assert fallback.batch_source == "table"
     assert fallback.workers_source == "table"
+    assert fallback.reason == "ok"
 
 
 def test_calibration_deserialize_rejects_bad_json_and_nan_constants():
@@ -670,12 +737,187 @@ def test_calibration_synthetic_composition_requires_full_verification():
     assert calibration_save_problems(measured) == []
 
 
-def test_calibration_safe_fallback_saves_without_full_verification():
-    payload = _valid_payload(composition="safe_fallback", full_verification=False)
-    assert calibration_payload_problems(payload) == []
-    assert calibration_save_problems(payload) == []
-    assert deserialize_calibration(serialize_calibration(payload))[0] == payload
-    assert apply_calibration(payload, context=_valid_context()).applied is True
+def test_calibration_safe_fallback_requires_safe_side_values():
+    context = _valid_context()
+    safe = _valid_payload(
+        batch=1, workers=1, composition="safe_fallback", full_verification=False)
+    assert calibration_payload_problems(safe) == []
+    assert calibration_save_problems(safe) == []
+    assert calibration_save_problems(safe, context=context) == []
+    text = serialize_calibration(safe)
+    assert deserialize_calibration(text)[0] == safe
+    assert apply_calibration(safe, context=context).applied is True
+    assert calibration_proposal_suppressed(payload=safe, context=context) is True
+
+    for bad in (
+        _valid_payload(batch=8, workers=1, composition="safe_fallback",
+                       full_verification=False),
+        _valid_payload(batch=1, workers=2, composition="safe_fallback",
+                       full_verification=False),
+        _valid_payload(batch=1, workers=4, composition="safe_fallback",
+                       full_verification=False),
+        _valid_payload(batch=8, workers=2, composition="safe_fallback",
+                       full_verification=False),
+    ):
+        assert calibration_payload_problems(bad) == []
+        assert calibration_save_problems(bad)
+        assert calibration_save_problems(bad, context=context)
+        with pytest.raises(ValueError):
+            serialize_calibration(bad)
+        assert apply_calibration(bad, context=context).applied is False
+        assert calibration_proposal_suppressed(payload=bad, context=context) is False
+
+    # 固定 batch 次元がある文脈では batch=固定次元・workers=1 だけが安全側候補。
+    fixed_context = _valid_context(max_batch=4, fixed_batch_dim=8)
+    fixed_safe = _valid_payload(
+        batch=8, workers=1, composition="safe_fallback", full_verification=False)
+    assert calibration_save_problems(fixed_safe, context=fixed_context) == []
+    assert apply_calibration(fixed_safe, context=fixed_context).applied is True
+    assert calibration_save_problems(fixed_safe, context=context)
+    assert apply_calibration(fixed_safe, context=context).applied is False
+
+
+
+
+@pytest.mark.parametrize("failed_value", [True, 1, "true", "yes", [1]])
+def test_select_calibration_truthy_failed_values_prune_conditions(failed_value):
+    samples = [
+        CalibrationSample(batch=1, workers=1, throughput=100.0),
+        {"batch": 4, "workers": 2, "throughput": 200.0, "failed": failed_value},
+        {"batch": 8, "workers": 4, "throughput": 300.0, "failed": failed_value},
+    ]
+    selection = select_calibration(samples, knee_fraction=1.0)
+    assert selection.values == CalibrationValues(batch=1, workers=1)
+
+
+@pytest.mark.parametrize("failed_value", [False, 0, "", None])
+def test_select_calibration_falsy_failed_values_are_not_failures(failed_value):
+    samples = [
+        {"batch": 4, "workers": 2, "throughput": 200.0, "failed": failed_value},
+        {"batch": 1, "workers": 1, "throughput": 100.0},
+    ]
+    selection = select_calibration(samples, knee_fraction=1.0)
+    assert selection.values == CalibrationValues(batch=4, workers=2)
+
+
+def test_calibration_deserialize_rejects_deeply_nested_json():
+    text = "[" * 10000 + "]" * 10000
+    loaded, problems = deserialize_calibration(text)
+    assert loaded is None
+    assert problems
+    application = apply_calibration(text, context=_valid_context())
+    assert application.applied is False
+    assert application.values is None
+    assert application.problems
+    existing = _valid_payload()
+    transitioned = transition_calibration_storage(existing, text, context=_valid_context())
+    assert transitioned.action == "kept_previous"
+    assert transitioned.payload == existing
+
+
+def test_calibration_string_payload_is_consistent_across_entry_points():
+    context = _valid_context()
+    payload = _valid_payload()
+    text = serialize_calibration(payload)
+    assert calibration_payload_problems(text) == []
+    assert calibration_save_problems(text) == []
+    assert calibration_save_problems(text, context=context) == []
+    assert apply_calibration(text, context=context).applied is True
+    assert calibration_proposal_suppressed(payload=text, context=context) is True
+    assert calibration_proposal_suppressed(payload=text) is True
+
+    kept = transition_calibration_storage(text, None, context=context)
+    assert kept.action == "kept_previous"
+    assert kept.payload == payload
+
+    latest = _valid_payload(batch=4, workers=2)
+    updated = transition_calibration_storage(
+        text, serialize_calibration(latest), context=context)
+    assert updated.action == "updated"
+    assert updated.payload == latest
+
+    invalid_new = transition_calibration_storage(text, "{", context=context)
+    assert invalid_new.action == "kept_previous"
+    assert invalid_new.payload == payload
+
+    dropped = transition_calibration_storage("{", None, context=context)
+    assert dropped.action == "dropped"
+    assert dropped.payload is None
+
+
+def test_fixed_batch_dimension_takes_priority_over_max_batch():
+    context = _valid_context(max_batch=4, fixed_batch_dim=8)
+    payload = _valid_payload(batch=8, workers=2)
+    assert calibration_payload_problems(payload, context=context) == []
+    assert calibration_save_problems(payload, context=context) == []
+    assert apply_calibration(payload, context=context).applied is True
+    assert calibration_proposal_suppressed(payload=payload, context=context) is True
+    # 固定次元と矛盾する値は上限内でも拒否する。
+    assert calibration_payload_problems(_valid_payload(batch=4), context=context)
+
+    samples = [
+        CalibrationSample(batch=8, workers=2, throughput=100.0),
+        CalibrationSample(batch=4, workers=2, throughput=500.0),
+    ]
+    selection = select_calibration(
+        samples, knee_fraction=0.5, max_batch=4, fixed_batch_dim=8)
+    assert selection.values == CalibrationValues(batch=8, workers=2)
+
+    resolved = resolve_auto_calibration(
+        provider_class="cpu", input_size=448, max_batch=4, fixed_batch_dim=8)
+    assert resolved.values.batch == 8
+    assert resolved.batch_source == "fixed"
+    assert resolved.reason == "ok"
+
+    injected = resolve_batch_workers_with_calibration(
+        provider_class="cpu", input_size=448,
+        batch_setting=3, workers_setting=2,
+        max_batch=4, fixed_batch_dim=8,
+    )
+    assert injected.values.batch == 8
+    assert injected.batch_source == "fixed"
+    assert injected.values.workers == 2
+
+    safe = _valid_payload(
+        batch=8, workers=1, composition="safe_fallback", full_verification=False)
+    assert calibration_save_problems(safe, context=context) == []
+
+
+def test_calibration_priority_order_is_pinned():
+    base = {"provider_class": "cpu", "input_size": 448,
+            "onnx_threads": 4, "logical_cores": 8}
+    # batch: 明示設定（max_batch でクランプ）> 較正値 > 表引き
+    explicit = resolve_batch_workers_with_calibration(
+        **base, batch_setting=4, workers_setting=0, max_batch=2,
+        calibration=CalibrationValues(batch=16, workers=4))
+    assert explicit.values == CalibrationValues(batch=2, workers=4)
+    assert explicit.batch_source == "explicit"
+    assert explicit.workers_source == "calibration"
+
+    calibrated = resolve_batch_workers_with_calibration(
+        **base, batch_setting=0, workers_setting=0, max_batch=2,
+        calibration=CalibrationValues(batch=16, workers=2))
+    assert calibrated.values == CalibrationValues(batch=2, workers=2)
+    assert calibrated.batch_source == "calibration"
+
+    table = resolve_batch_workers_with_calibration(
+        **base, batch_setting=0, workers_setting=0, max_batch=16)
+    assert table.batch_source == "table"
+    assert table.workers_source == "table"
+    assert table.reason == "ok"
+    # workers: 明示設定 > 較正値 > 表引き
+    workers_explicit = resolve_batch_workers_with_calibration(
+        **base, batch_setting=0, workers_setting=3,
+        calibration=CalibrationValues(batch=8, workers=8))
+    assert workers_explicit.values.workers == 3
+    assert workers_explicit.workers_source == "explicit"
+    # fixed batch dimension beats explicit, calibration and max_batch.
+    fixed = resolve_batch_workers_with_calibration(
+        **base, batch_setting=3, workers_setting=0, max_batch=2, fixed_batch_dim=8,
+        calibration=CalibrationValues(batch=16, workers=4))
+    assert fixed.values == CalibrationValues(batch=8, workers=4)
+    assert fixed.batch_source == "fixed"
+    assert fixed.workers_source == "calibration"
 
 
 def test_make_calibration_payload_rejects_semantically_invalid_arguments():
@@ -787,3 +1029,189 @@ def test_transition_drops_when_no_valid_previous_result_exists():
     dropped_invalid = transition_calibration_storage(invalid_old, None, context=context)
     assert dropped_invalid.action == "dropped"
     assert dropped_invalid.payload is None
+
+
+# --- レビュー指摘の回帰テスト ----------------------------------------------
+
+def test_injection_accepts_one_sided_calibration_values():
+    base = {"provider_class": "cpu", "input_size": 448,
+            "onnx_threads": 4, "logical_cores": 8}
+    auto = resolve_batch_workers_with_calibration(
+        **base, batch_setting=0, workers_setting=0)
+    batch_only = resolve_batch_workers_with_calibration(
+        **base, batch_setting=0, workers_setting=0,
+        calibration=CalibrationValues(batch=8, workers=None))
+    assert batch_only.values.batch == 8
+    assert batch_only.batch_source == "calibration"
+    assert batch_only.values.workers == auto.values.workers
+    assert batch_only.workers_source == "table"
+
+    workers_only = resolve_batch_workers_with_calibration(
+        **base, batch_setting=0, workers_setting=0,
+        calibration=CalibrationValues(batch=None, workers=4))
+    assert workers_only.values.batch == auto.values.batch
+    assert workers_only.batch_source == "table"
+    assert workers_only.values.workers == 4
+    assert workers_only.workers_source == "calibration"
+
+
+@pytest.mark.parametrize("material_source", list(CALIBRATION_MATERIAL_SOURCES))
+def test_calibration_accepts_all_material_source_categories(material_source):
+    context = _valid_context(material_source=material_source)
+    payload = _valid_payload(material_source=material_source)
+    assert calibration_payload_problems(payload, context=context) == []
+    assert calibration_save_problems(payload, context=context) == []
+    assert apply_calibration(payload, context=context).applied is True
+
+
+def test_calibration_vocabulary_constants_are_exported():
+    assert CALIBRATION_MATERIAL_SOURCES == (
+        "original", "augmented", "synthetic", "mixed", "unknown")
+    assert CALIBRATION_COMPOSITIONS == ("measured", "synthetic", "safe_fallback")
+    assert tagger_engine.CALIBRATION_MATERIAL_SOURCES == CALIBRATION_MATERIAL_SOURCES
+    assert tagger_engine.CALIBRATION_COMPOSITIONS == CALIBRATION_COMPOSITIONS
+
+
+def test_calibration_public_signatures_and_defaults_are_pinned():
+    def params(func):
+        return list(inspect.signature(func).parameters.values())
+
+    select_params = params(select_calibration)
+    assert [p.name for p in select_params] == [
+        "samples", "knee_fraction", "max_batch", "fixed_batch_dim"]
+    assert select_params[1].kind is inspect.Parameter.KEYWORD_ONLY
+    assert select_params[1].default is inspect.Parameter.empty
+    assert select_params[2].default is None
+    assert select_params[3].default is None
+
+    resolve_params = params(resolve_auto_calibration)
+    assert [p.name for p in resolve_params] == [
+        "provider_class", "input_size", "onnx_threads",
+        "logical_cores", "max_batch", "fixed_batch_dim"]
+    assert resolve_params[0].kind is inspect.Parameter.KEYWORD_ONLY
+    assert resolve_params[2].default == 0
+    assert resolve_params[3].default is None
+    assert resolve_params[4].default is None
+    assert resolve_params[5].default is None
+
+    inject_params = params(resolve_batch_workers_with_calibration)
+    defaults = {p.name: p.default for p in inject_params}
+    assert list(defaults) == [
+        "provider_class", "input_size", "batch_setting", "workers_setting",
+        "onnx_threads", "logical_cores", "max_batch", "fixed_batch_dim",
+        "calibration"]
+    assert defaults["batch_setting"] == 0
+    assert defaults["workers_setting"] == 0
+    assert defaults["onnx_threads"] == 0
+    assert defaults["logical_cores"] is None
+    assert defaults["max_batch"] is None
+    assert defaults["fixed_batch_dim"] is None
+    assert defaults["calibration"] is None
+
+    values_params = params(CalibrationValues)
+    assert [p.name for p in values_params] == ["batch", "workers"]
+    assert all(p.default is inspect.Parameter.empty for p in values_params)
+
+    sample_params = params(CalibrationSample)
+    assert [p.name for p in sample_params] == [
+        "batch", "workers", "throughput", "failed"]
+    assert sample_params[2].default is None
+    assert sample_params[3].default is False
+
+    context_params = params(CalibrationContext)
+    assert [p.name for p in context_params] == [
+        "app", "model_identity", "effective_provider",
+        "onnx_threads", "max_batch", "fixed_batch_dim", "material_source"]
+    assert context_params[3].default == 0
+    assert all(p.default is None for p in context_params[4:])
+
+    make_params = params(make_calibration_payload)
+    make_defaults = {p.name: p.default for p in make_params}
+    assert list(make_defaults) == [
+        "app", "model_identity", "effective_provider", "onnx_threads",
+        "material_source", "batch", "workers", "composition", "full_verification"]
+    assert make_defaults["composition"] == "measured"
+    assert make_defaults["full_verification"] is False
+
+    suppress_params = params(calibration_proposal_suppressed)
+    assert [p.name for p in suppress_params] == [
+        "payload", "context", "batch_setting", "workers_setting"]
+    assert suppress_params[0].default is None
+    assert suppress_params[1].default is None
+    assert suppress_params[2].default == 0
+    assert suppress_params[3].default == 0
+
+    assert [p.name for p in params(deserialize_calibration)] == ["text"]
+    assert [p.name for p in params(apply_calibration)] == ["payload", "context"]
+    assert [p.name for p in params(serialize_calibration)] == ["payload", "context"]
+    assert [p.name for p in params(calibration_payload_problems)] == [
+        "payload", "context"]
+    assert [p.name for p in params(calibration_save_problems)] == [
+        "payload", "context"]
+    assert [p.name for p in params(transition_calibration_storage)] == [
+        "existing", "new", "context"]
+
+
+def test_huge_integers_do_not_leak_overflow_errors():
+    huge = 10**400
+    selection = select_calibration(
+        [CalibrationSample(batch=4, workers=1, throughput=huge)],
+        knee_fraction=0.5,
+    )
+    assert selection.values is None
+    assert selection.reason == "undetermined"
+    with pytest.raises(ValueError):
+        select_calibration(
+            [CalibrationSample(batch=4, workers=1, throughput=10.0)],
+            knee_fraction=huge,
+        )
+
+    giant = 10**5000
+    payload = dict(_valid_payload(), onnx_threads=giant)
+    assert calibration_payload_problems(payload)
+    assert calibration_save_problems(payload)
+    with pytest.raises(ValueError):
+        serialize_calibration(payload)
+    assert apply_calibration(payload, context=_valid_context()).applied is False
+    assert calibration_proposal_suppressed(
+        payload=payload, context=_valid_context()) is False
+    huge_context = CalibrationContext(
+        app="app-a", model_identity="model-1:weights-1:tags-1",
+        effective_provider="CUDAExecutionProvider", onnx_threads=giant)
+    assert calibration_payload_problems(_valid_payload(), context=huge_context)
+
+
+def test_unknown_keys_are_rejected_consistently():
+    context = _valid_context()
+    payload = dict(_valid_payload(), extra="x")
+    assert calibration_payload_problems(payload)
+    assert calibration_save_problems(payload)
+    assert calibration_save_problems(payload, context=context)
+    with pytest.raises(ValueError):
+        serialize_calibration(payload)
+    assert apply_calibration(payload, context=context).applied is False
+    assert calibration_proposal_suppressed(payload=payload, context=context) is False
+    text = json.dumps(payload)
+    assert calibration_payload_problems(text)
+    assert apply_calibration(text, context=context).applied is False
+
+
+def test_make_and_deserialize_do_not_imply_saveability():
+    unverified = _valid_payload(
+        composition="synthetic", full_verification=False)
+    assert isinstance(unverified, dict)
+    assert calibration_payload_problems(unverified) == []
+    assert calibration_save_problems(unverified)
+    with pytest.raises(ValueError):
+        serialize_calibration(unverified)
+    loaded, problems = deserialize_calibration(json.dumps(unverified))
+    assert loaded == unverified
+    assert problems == []
+    assert apply_calibration(loaded, context=_valid_context()).applied is False
+    # 安全側採用の値制約も save / apply / 抑止の側で見る。
+    bad_safe = _valid_payload(
+        batch=8, workers=2, composition="safe_fallback", full_verification=False)
+    loaded_safe, problems_safe = deserialize_calibration(json.dumps(bad_safe))
+    assert loaded_safe == bad_safe and problems_safe == []
+    assert calibration_save_problems(loaded_safe)
+    assert apply_calibration(loaded_safe, context=_valid_context()).applied is False

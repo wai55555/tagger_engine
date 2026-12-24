@@ -97,6 +97,8 @@ LAYER_A_CAPTIONER_ATTRIBUTES = frozenset({
 
 # 層B: 配布統合API（モジュール直下）。
 LAYER_B = frozenset({
+    "CALIBRATION_COMPOSITIONS",
+    "CALIBRATION_MATERIAL_SOURCES",
     "CALIBRATION_SCHEMA_VERSION",
     "CalibrationApplication",
     "CalibrationAutoResolution",
@@ -199,7 +201,14 @@ NON_API_TOKENS = {
         "onnxruntime", "attention_mask", "input_ids", "inputs_embeds",
         "pixel_values", "cpu", "fstat",
     }),
-    "layer_b": frozenset({"base_dir", "models_root", "onnxruntime"}),
+    "layer_b": frozenset({
+        "base_dir", "models_root", "onnxruntime",
+        # 較正の語彙・フィールド名・引数名（API 名ではない）。
+        "None", "True", "augmented", "batch_source", "calibration", "explicit",
+        "fixed", "measured", "mixed", "ok", "original", "reason",
+        "safe_fallback", "synthetic", "table", "table_failed_safe", "unknown",
+        "workers_source",
+    }),
     "not_guaranteed": frozenset({"__all__"}),
 }
 
@@ -269,7 +278,7 @@ def _captioner_member_exists(name: str) -> bool:
 def test_all_matches_the_declared_name_set():
     assert set(tagger_engine.__all__) == EXPECTED_ALL
     # 重複が混じると集合比較が通ってしまうため、並びの長さでも固定する。
-    assert len(tagger_engine.__all__) == len(EXPECTED_ALL) == 74
+    assert len(tagger_engine.__all__) == len(EXPECTED_ALL) == 76
     # 保証外名は __all__ に入らない（0.2.0 の整理）。
     assert sorted(UNGUARANTEED_BUT_IMPORTABLE & set(tagger_engine.__all__)) == []
 

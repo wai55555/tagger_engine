@@ -43,6 +43,21 @@ CALIBRATION_COMPOSITIONS = ("measured", "synthetic", "safe_fallback")
 
 _BATCH_MIN = 1
 _WORKERS_MIN = 1
+# onnx_threads / 上限値に許す整数の上限（64bit 符号付き最大）。
+_MAX_INT_VALUE = (1 << 63) - 1
+
+_ALLOWED_PAYLOAD_KEYS = frozenset({
+    "schema_version",
+    "app",
+    "model_identity",
+    "effective_provider",
+    "onnx_threads",
+    "material_source",
+    "batch",
+    "workers",
+    "composition",
+    "full_verification",
+})
 
 
 def _as_int_value(value: Any) -> int | None:
@@ -54,7 +69,10 @@ def _as_int_value(value: Any) -> int | None:
 def _as_float_value(value: Any) -> float | None:
     """有限の実数なら float、bool・文字列・NaN・無限大なら None。"""
     if isinstance(value, (int, float)) and not isinstance(value, bool):
-        result = float(value)
+        try:
+            result = float(value)
+        except OverflowError:
+            return None
         if math.isfinite(result):
             return result
     return None
@@ -184,9 +202,20 @@ def _sample_condition(sample: Any) -> tuple[int, int] | None:
     return batch, workers
 
 def _sample_failed(sample: Any) -> bool:
+    """失敗フラグを真値で判定する（fail-closed）。
+
+    ``True`` / ``1`` / 非空文字列など真値はすべて失敗として扱い、失敗条件と
+    その条件以上の構成を候補から除外する。``False`` / ``0`` / 空文字列 / 欠落は
+    失敗ではない。
+    """
     if isinstance(sample, Mapping):
-        return sample.get("failed") is True
-    return getattr(sample, "failed", False) is True
+        raw = sample.get("failed", False)
+    else:
+        raw = getattr(sample, "failed", False)
+    try:
+        return bool(raw)
+    except Exception:  # noqa: BLE001 - 真値判定が例外を投げる値も失敗側へ倒す
+        return True
 
 
 def _sample_throughput(sample: Any) -> float | None:
@@ -208,10 +237,14 @@ def select_calibration(
 ) -> CalibrationSelection:
     """計測結果から膝点の構成を選ぶ（最大スループットは採用しない）。
 
-    - 候補は明示クランプ範囲（batch 1..64、workers 1..16）、モデル宣言上限
-      (max_batch)、固定 batch 次元 (fixed_batch_dim) を超えない。
+    - 候補は明示クランプ範囲（batch 1..64、workers 1..16）を超えない。
+    - 固定 batch 次元 (fixed_batch_dim) が指定された場合はその次元だけを候補とし、
+      モデル宣言上限 (max_batch) を超えていても保持する（固定次元優先）。固定次元が
+      無いときだけ batch を max_batch 以下に制限する。
     - 失敗条件とその条件以上（batch/workers の両方が同じか大きい条件）は
-      候補から除外する。
+      候補から除外する。失敗フラグは真値で判定する（fail-closed）。
+    - 同一条件の重複計測は最大スループットへ集約する。失敗が 1 件でもある条件は
+      失敗として扱う。
     - 採用は最大スループットの knee_fraction 倍以上に届く最小構成。構成の
       大きさは (batch * workers, batch, workers) の昇順で比べる。
     - 判定不能（有効な候補なし・スループット不正など）では採用を返さない。
@@ -243,9 +276,10 @@ def select_calibration(
     candidates: dict[tuple[int, int], float] = {}
     for condition, throughput in throughputs.items():
         batch = condition[0]
-        if max_limit is not None and batch > max_limit:
-            continue
-        if fixed_dim is not None and batch != fixed_dim:
+        if fixed_dim is not None:
+            if batch != fixed_dim:
+                continue
+        elif max_limit is not None and batch > max_limit:
             continue
         if _dominated(condition):
             continue
@@ -293,8 +327,11 @@ def resolve_auto_calibration(
 ) -> CalibrationAutoResolution:
     """表引きの自動値を解決し、表引き自体が失敗したら安全側候補を採用する。
 
-    安全側候補は (batch=1, workers=1)。固定 batch 次元があれば batch 固定を
-    優先する。安全側採用は全体確認より優先し、保存判定でも全体確認を要求しない。
+    安全側候補は (batch, workers=1)。固定 batch 次元があれば batch 固定を
+    優先する（固定次元はモデル宣言上限を超えても保持する）。安全側採用は全体確認
+    より優先し、保存判定でも全体確認を要求しない。reason は成功時 ``"ok"``、
+    表引き失敗時 ``"table_failed_safe"``。batch_source は固定次元が優先される
+    ため、固定次元があれば table 経路でも ``"fixed"`` になる。
     """
     max_limit = _validate_limit(max_batch, "max_batch")
     fixed_dim = _validate_limit(fixed_batch_dim, "fixed_batch_dim", maximum=_AUTO_BATCH_MAX)
@@ -312,28 +349,30 @@ def resolve_auto_calibration(
         ):
             raise ValueError("table returned an out-of-range automatic value")
         table_batch, table_workers = checked_batch, checked_workers
-    except (KeyError, TypeError, ValueError, IndexError, ZeroDivisionError):
+    except (KeyError, TypeError, ValueError, IndexError, ZeroDivisionError, OverflowError):
         return CalibrationAutoResolution(
             values=CalibrationValues(batch=safe_batch, workers=1),
-            batch_source="safe_fallback",
+            batch_source="fixed" if fixed_dim is not None else "safe_fallback",
             workers_source="safe_fallback",
             safe_fallback=True,
             reason="table_failed_safe",
         )
 
     batch = table_batch
-    if max_limit is not None:
-        batch = min(batch, max_limit)
     if fixed_dim is not None:
         batch = fixed_dim
+        batch_source = "fixed"
+    else:
+        if max_limit is not None:
+            batch = min(batch, max_limit)
+        batch_source = "table"
     return CalibrationAutoResolution(
-        values=CalibrationValues(batch=batch, workers=table_workers),
-        batch_source="table",
+        values=CalibrationValues(batch, workers=table_workers),
+        batch_source=batch_source,
         workers_source="table",
         safe_fallback=False,
-        reason="table",
+        reason="ok",
     )
-
 
 def resolve_batch_workers_with_calibration(
     *,
@@ -352,7 +391,11 @@ def resolve_batch_workers_with_calibration(
     較正値は明示設定と区別できる ``CalibrationValues`` としてだけ受け取る。
     明示設定（正の値）は較正で上書きしない。較正は自動（0）の項目にだけ効く。
     表引きが失敗し、かつ表引きの結果を必要とする自動項目がある場合だけ
-    安全側候補を採用する。
+    安全側候補を採用する。優先順位は batch が「固定 batch 次元 > 明示設定 >
+    較正値 > 表引き（max_batch でクランプ）> 安全側候補」、workers が
+    「明示設定 > 較正値 > 表引き > 安全側候補」。固定次元は max_batch を超えて
+    も保持する。reason は安全側採用時 ``"table_failed_safe"``、それ以外
+    ``"ok"``。
     """
     if calibration is not None and not isinstance(calibration, CalibrationValues):
         raise TypeError("calibration must be CalibrationValues or None")
@@ -383,7 +426,7 @@ def resolve_batch_workers_with_calibration(
         ):
             raise ValueError("table returned an out-of-range automatic value")
         table_batch, table_workers = checked_batch, checked_workers
-    except (KeyError, TypeError, ValueError, IndexError, ZeroDivisionError):
+    except (KeyError, TypeError, ValueError, IndexError, ZeroDivisionError, OverflowError):
         table_error = True
         table_batch, table_workers = 1, 1
 
@@ -407,11 +450,11 @@ def resolve_batch_workers_with_calibration(
         workers = table_workers
         workers_source = "safe_fallback" if table_error else "table"
 
-    if max_limit is not None:
-        batch = min(batch, max_limit)
     if fixed_dim is not None:
         batch = fixed_dim
         batch_source = "fixed"
+    elif max_limit is not None:
+        batch = min(batch, max_limit)
     workers = min(max(_WORKERS_MIN, workers), _AUTO_WORKER_MAX)
 
     safe_fallback = table_error and (
@@ -423,7 +466,7 @@ def resolve_batch_workers_with_calibration(
         batch_source=batch_source,
         workers_source=workers_source,
         safe_fallback=safe_fallback,
-        reason="ok",
+        reason="table_failed_safe" if safe_fallback else "ok",
     )
 
 
@@ -436,8 +479,8 @@ def _context_problems(context: Any) -> list[str]:
         if not isinstance(value, str) or not value.strip():
             problems.append(f"context.{name} must be a non-empty string")
     onnx_threads = _as_int_value(context.onnx_threads)
-    if onnx_threads is None or onnx_threads < 0:
-        problems.append("context.onnx_threads must be a non-negative integer")
+    if onnx_threads is None or onnx_threads < 0 or onnx_threads > _MAX_INT_VALUE:
+        problems.append("context.onnx_threads must be a non-negative integer in range")
     max_batch = _as_int_value(context.max_batch) if context.max_batch is not None else None
     if context.max_batch is not None and (max_batch is None or max_batch <= 0):
         problems.append("context.max_batch must be a positive integer or None")
@@ -448,8 +491,6 @@ def _context_problems(context: Any) -> list[str]:
         problems.append("context.fixed_batch_dim must be an integer in 1..64 or None")
     if context.material_source is not None and context.material_source not in CALIBRATION_MATERIAL_SOURCES:
         problems.append("context.material_source is not a known category")
-    if max_batch is not None and fixed_dim is not None and fixed_dim > max_batch:
-        problems.append("context.fixed_batch_dim exceeds context.max_batch")
     return problems
 
 
@@ -457,6 +498,9 @@ def _payload_base_problems(payload: Any) -> list[str]:
     if not isinstance(payload, Mapping):
         return ["payload is not an object"]
     problems: list[str] = []
+    unknown_keys = sorted(str(key) for key in payload if key not in _ALLOWED_PAYLOAD_KEYS)
+    if unknown_keys:
+        problems.append("unknown keys: " + ", ".join(unknown_keys))
 
     if "schema_version" not in payload:
         problems.append("schema_version is required")
@@ -481,8 +525,8 @@ def _payload_base_problems(payload: Any) -> list[str]:
         problems.append("onnx_threads is required")
     else:
         onnx_threads = _as_int_value(payload.get("onnx_threads"))
-        if onnx_threads is None or onnx_threads < 0:
-            problems.append("onnx_threads must be a non-negative integer")
+        if onnx_threads is None or onnx_threads < 0 or onnx_threads > _MAX_INT_VALUE:
+            problems.append("onnx_threads must be a non-negative integer in range")
 
     if "material_source" not in payload:
         problems.append("material_source is required")
@@ -528,10 +572,19 @@ def calibration_payload_problems(
 ) -> list[str]:
     """保存形式の意味的な検証。空なら有効。
 
-    context を渡すと無効化キー（アプリ・モデル同一性・実効 provider・
-    onnx_threads、指定時は材料の出所区分）と、モデル宣言上限・固定 batch 次元
-    との整合も検証する。不正値は適用しない判断に使う（表引きへ戻る）。
+    ``payload`` は dict でもその JSON 文字列でも受け取る（文字列は解釈できなければ
+    不正として problems を返す）。context を渡すと無効化キー（アプリ・モデル
+    同一性・実効 provider・onnx_threads、指定時は材料の出所区分）と、モデル宣言
+    上限・固定 batch 次元との整合も検証する。固定 batch 次元は max_batch より
+    優先する（固定次元が上限を超えても矛盾にしない）。不正値は適用しない判断に
+    使う（表引きへ戻る）。この関数は形式のみで、合成構成の全体確認ゲートは
+    :func:`calibration_save_problems` が見る。
     """
+    if isinstance(payload, str):
+        parsed, parse_problems = _parse_json_payload(payload)
+        if parse_problems:
+            return parse_problems
+        payload = parsed
     problems = _payload_base_problems(payload)
     if context is None:
         return problems
@@ -563,32 +616,50 @@ def calibration_payload_problems(
     if payload_batch is not None:
         max_batch = context.max_batch
         fixed_dim = context.fixed_batch_dim
-        if max_batch is not None and payload_batch > max_batch:
+        if fixed_dim is not None:
+            if payload_batch != fixed_dim:
+                problems.append("batch conflicts with fixed_batch_dim")
+        elif max_batch is not None and payload_batch > max_batch:
             problems.append("batch exceeds declared max_batch")
-        if fixed_dim is not None and payload_batch != fixed_dim:
-            problems.append("batch conflicts with fixed_batch_dim")
     return problems
-
 
 def calibration_save_problems(
     payload: Any,
     *,
     context: CalibrationContext | None = None,
 ) -> list[str]:
-    """保存してよいかの判定。合成構成は全体確認がなければ保存しない。
+    """保存してよいかの判定（dict でも JSON 文字列でも受け取る）。
 
-    安全側採用（safe_fallback）は全体確認より優先するため、全体確認を要求しない。
+    - 合成構成（synthetic）は全体確認（full_verification=True）がなければ保存しない。
+    - 安全側採用（safe_fallback）は全体確認より優先するため全体確認を要求しないが、
+      値は安全側候補の定義（workers=1、batch=1。固定 batch 次元がある文脈では
+      batch=固定次元・workers=1）と一致しなければ保存しない。
+    - 未知キーは不正として拒否する。
     """
+    if isinstance(payload, str):
+        parsed, parse_problems = _parse_json_payload(payload)
+        if parse_problems:
+            return parse_problems
+        payload = parsed
     problems = calibration_payload_problems(payload, context=context)
-    if (
-        isinstance(payload, Mapping)
-        and payload.get("composition") == "synthetic"
-        and payload.get("full_verification") is not True
-    ):
+    if not isinstance(payload, Mapping):
+        return problems
+    composition = payload.get("composition")
+    if composition == "synthetic" and payload.get("full_verification") is not True:
         problems.append("synthetic composition requires full_verification")
+    if composition == "safe_fallback":
+        workers = _as_int_value(payload.get("workers"))
+        batch_value = _as_int_value(payload.get("batch"))
+        expected_batch = 1
+        if context is not None and context.fixed_batch_dim is not None:
+            context_fixed = _as_int_value(context.fixed_batch_dim)
+            if context_fixed is not None and context_fixed > 0:
+                expected_batch = context_fixed
+        if workers != 1:
+            problems.append("safe_fallback requires workers == 1")
+        if batch_value != expected_batch:
+            problems.append(f"safe_fallback requires batch == {expected_batch}")
     return problems
-
-
 def make_calibration_payload(
     *,
     app: str,
@@ -601,7 +672,12 @@ def make_calibration_payload(
     composition: str = "measured",
     full_verification: bool = False,
 ) -> dict[str, Any]:
-    """保存用の dict を作る（形式検証に通らなければ ValueError）。"""
+    """保存用の dict を作る（形式検証に通らなければ ValueError）。
+
+    形式検証だけを行い、合成構成の全体確認ゲートや安全側採用の値制約は見ない。
+    戻り値がそのまま保存可能であることを意味しない。保存可否は
+    :func:`calibration_save_problems` または :func:`serialize_calibration` で判定する。
+    """
     payload = {
         "schema_version": CALIBRATION_SCHEMA_VERSION,
         "app": app,
@@ -635,39 +711,55 @@ def serialize_calibration(
 def _reject_json_constant(value: str) -> Any:
     raise ValueError(f"invalid JSON constant: {value}")
 
+def _parse_json_payload(text: Any) -> tuple[Any | None, list[str]]:
+    """JSON 文字列を解釈する（不正・深すぎる入れ子も例外を外へ出さない）。"""
+    if not isinstance(text, str):
+        return None, ["calibration payload must be an object or JSON string"]
+    try:
+        return json.loads(text, parse_constant=_reject_json_constant), []
+    except (json.JSONDecodeError, ValueError, RecursionError) as exc:
+        return None, [f"invalid JSON: {type(exc).__name__}"]
+
 
 def deserialize_calibration(text: Any) -> tuple[dict[str, Any] | None, list[str]]:
-    """JSON 文字列を保存形式として読み込む（不正なら (None, problems)）。"""
+    """JSON 文字列を保存形式として読み込む（不正なら (None, problems)）。
+
+    深くネストした JSON や桁あふれを含む入力を含め、例外を外へ出さず
+    ``(None, problems)`` に倒す。形式検証のみで、保存可否（合成構成の全体確認・
+    安全側採用の値制約）は :func:`calibration_save_problems` が見る。
+    """
     if not isinstance(text, str):
         return None, ["calibration text must be a string"]
-    try:
-        payload = json.loads(text, parse_constant=_reject_json_constant)
-    except (json.JSONDecodeError, ValueError) as exc:
-        return None, [f"invalid JSON: {exc}"]
-    problems = calibration_payload_problems(payload)
-    if problems:
-        return None, problems
-    return payload, []
-
-
+    parsed, parse_problems = _parse_json_payload(text)
+    if parse_problems:
+        return None, parse_problems
+    problems = calibration_payload_problems(parsed)
+    if problems or not isinstance(parsed, dict):
+        return None, problems or ["payload is not an object"]
+    return parsed, []
 def apply_calibration(
     payload: Any,
     *,
     context: CalibrationContext,
 ) -> CalibrationApplication:
-    """保存結果を現在の条件に照らして適用する。無効なら適用しない。"""
+    """保存結果を現在の条件に照らして適用する。無効なら適用しない。
+
+    ``payload`` は dict でもその JSON 文字列でも受け取る。解釈不能・深すぎる
+    入れ子・意味的に不正な値・条件不一致はすべて不適用（values=None, problems 付き）
+    に倒し、呼び出し側は表引きへ戻る。
+    """
     if isinstance(payload, str):
-        parsed, parse_problems = deserialize_calibration(payload)
-        if parsed is None:
+        parsed, parse_problems = _parse_json_payload(payload)
+        if parse_problems:
             return CalibrationApplication(values=None, problems=tuple(parse_problems))
         payload = parsed
     problems = calibration_save_problems(payload, context=context)
     if problems:
         return CalibrationApplication(values=None, problems=tuple(problems))
+    if not isinstance(payload, Mapping):
+        return CalibrationApplication(values=None, problems=("payload is not an object",))
     values = CalibrationValues(batch=payload["batch"], workers=payload["workers"])
     return CalibrationApplication(values=values, problems=())
-
-
 def calibration_proposal_suppressed(
     *,
     payload: Any = None,
@@ -677,8 +769,9 @@ def calibration_proposal_suppressed(
 ) -> bool:
     """較正提案を抑止するかの純粋判定。
 
-    有効な保存結果があるか、明示設定（正の batch/workers 設定）があれば True。
-    不正・条件不一致の保存結果は抑止に使わない。
+    有効な保存結果（dict またはその JSON 文字列）があるか、明示設定（正の
+    batch/workers 設定）があれば True。不正・条件不一致の保存結果や解釈できない
+    文字列は抑止に使わない。
     """
     if (
         normalize_hidden_onnx_value(batch_setting, _AUTO_BATCH_MAX) > 0
@@ -690,6 +783,24 @@ def calibration_proposal_suppressed(
     if context is None:
         return not calibration_save_problems(payload)
     return not calibration_save_problems(payload, context=context)
+def _normalize_stored_payload(
+    value: Any,
+    context: CalibrationContext,
+) -> tuple[dict[str, Any] | None, list[str]]:
+    """保存層へ入る値（dict または JSON 文字列）を検証して dict に揃える。"""
+    if value is None:
+        return None, []
+    if isinstance(value, str):
+        parsed, parse_problems = _parse_json_payload(value)
+        if parse_problems:
+            return None, parse_problems
+        value = parsed
+    problems = calibration_save_problems(value, context=context)
+    if problems:
+        return None, problems
+    if not isinstance(value, Mapping):
+        return None, ["payload is not an object"]
+    return dict(value), []
 
 
 def transition_calibration_storage(
@@ -703,32 +814,22 @@ def transition_calibration_storage(
     - 新しい結果が保存可能なら更新する。
     - 再較正が失敗（None または保存不可）なら、条件が変わっていない旧い有効結果を
       保持する。条件変化で無効化された旧結果は保持しない（破棄する）。
+    - ``existing`` / ``new`` は dict でもその JSON 文字列でも受け取る。
+      戻り値の ``payload`` は常に dict（または None）へ揃える。
     """
-    new_problems: list[str] = []
-    if new is not None:
-        new_problems = calibration_save_problems(new, context=context)
-        if not new_problems:
-            return CalibrationTransition(
-                payload=dict(new) if isinstance(new, Mapping) else new,
-                action="updated",
-                problems=(),
-            )
+    new_payload, new_problems = _normalize_stored_payload(new, context)
+    if new_payload is not None:
+        return CalibrationTransition(payload=new_payload, action="updated", problems=())
 
-    if existing is not None:
-        old_problems = calibration_save_problems(existing, context=context)
-        if not old_problems:
-            return CalibrationTransition(
-                payload=dict(existing) if isinstance(existing, Mapping) else existing,
-                action="kept_previous",
-                problems=tuple(new_problems),
-            )
+    old_payload, old_problems = _normalize_stored_payload(existing, context)
+    if old_payload is not None:
         return CalibrationTransition(
-            payload=None,
-            action="dropped",
-            problems=tuple(new_problems) if new is not None else tuple(old_problems),
+            payload=old_payload,
+            action="kept_previous",
+            problems=tuple(new_problems),
         )
     return CalibrationTransition(
         payload=None,
         action="dropped",
-        problems=tuple(new_problems),
+        problems=tuple(new_problems) if new is not None else tuple(old_problems),
     )
