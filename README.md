@@ -1180,12 +1180,40 @@ CHANGELOG entry.
   conditions; callers pass `new=None` when calibration failed, was cancelled or
   was undetermined (passing a substitute payload such as `safe_fallback` makes
   it a valid new result and overwrites the old one).
+- Calibration supervision and sweep orchestration (`tagger_engine.calibration_sweep`,
+  re-exported at the package root): `SUPERVISION_SCHEMA_VERSION`,
+  `SweepCondition`, `SweepResult`, `SupervisionResult`,
+  `supervision_payload_problems`, `write_supervision_result`,
+  `run_supervised_condition`, `run_calibration_sweep`.
+  `run_supervised_condition` starts one child process (no shell, standard
+  input/output/error routed to DEVNULL, POSIX process group or Windows new
+  process group, no helper or grandchild process) with a run identifier and
+  result-file path passed through environment variables. Only a complete result
+  file whose schema version, run id and batch/workers condition match is
+  adopted; partial, stale, mismatched, invalid and non-zero-exit results are not
+  adopted, and a stale file already present at the result path is cleared before
+  spawning. A per-condition timeout terminates the child and then kills it after
+  the caller-supplied grace period, returning a timeout failure; cancellation
+  terminates the child, removes the result file and returns no payload; even an
+  unreapable child is bounded by the caller-supplied recovery timeout.
+  `write_supervision_result` writes a validated result file atomically.
+  `run_calibration_sweep` takes a caller-supplied measurement callable (the
+  engine does not acquire, compose or validate material), sweeps ascending from
+  the smallest condition with caller-supplied step and ceiling values, prunes a
+  failed condition and every condition at or above it while continuing with the
+  rest, stops as undetermined without a payload when the caller-supplied budget
+  is exceeded, and returns a payload only after the calibration save gate
+  (synthetic compositions require full verification; safe-side fallback takes
+  priority over full verification). Timeouts, grace/recovery bounds, poll
+  interval, budget, step and ceiling values are validated arguments without
+  fixed numeric defaults.
 ### Not guaranteed
 
 - Any name not listed above. In particular `tagger_engine.text_io` as a whole,
   every underscore-prefixed name, and any submodule import other than the layer
-  B names listed for `tagger_engine.providers` and `tagger_engine.calibration`
-  (other submodules are internal and may be renamed at any time).
+  B names listed for `tagger_engine.providers`,
+  `tagger_engine.calibration` and `tagger_engine.calibration_sweep` (other
+  submodules are internal and may be renamed at any time).
 - These names are not part of either layer and are **no longer in `__all__`**:
   `DEFAULT_CHARACTER_THRESHOLD`, `DEFAULT_TAG_OUTPUT_CAP`,
   `flatten_alpha_to_rgb`, `make_cpu_session_options`,
@@ -1194,7 +1222,7 @@ CHANGELOG entry.
   re-exporting them at the package root); import them from the submodule that
   defines them (`tagger_engine.core`, `tagger_engine.registry`) if needed.
   They stay unguaranteed there — the submodule itself may change. `__all__`
-  now holds 76 names: the layer A and layer B surface only.
+  now holds 84 names: the layer A and layer B surface only.
 
 ### Behaviour contract
 

@@ -30,6 +30,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   旧有効結果だけを保持する保存層の遷移。材料依存のサンプル取得や実測値は
   含みません。
 
+- Child process supervision and sweep orchestration (Layer B): added
+  `SUPERVISION_SCHEMA_VERSION`, `SweepCondition`, `SweepResult`,
+  `SupervisionResult`, `supervision_payload_problems`,
+  `write_supervision_result`, `run_supervised_condition` and
+  `run_calibration_sweep`. The supervisor passes a run identifier and result
+  path by environment, reads results only from the result file (stdout/stderr
+  are discarded), rejects partial, stale, mismatched, invalid and non-zero-exit
+  results, enforces per-condition timeouts, cancel termination without saving,
+  and bounded recovery waits, and starts one child without a shell or helper
+  process. The sweep takes a caller-supplied measurement callable, sweeps
+  ascending from the smallest condition without jumping to the ceiling, prunes
+  failed conditions and all conditions at or above them while continuing,
+  stops as undetermined without a payload when the budget is exceeded, and
+  returns a payload only after the calibration save gate (synthetic requires
+  full verification; safe-side fallback takes priority). Steps, ceilings,
+  timeout/grace/recovery/poll and budget values are required validated
+  arguments with no fixed numeric defaults. No material acquisition,
+  real-image extraction, measured values or UI were added.
+- 子プロセス監督と掃引オーケストレーション（層B）: `SUPERVISION_SCHEMA_VERSION`、
+  `SweepCondition`、`SweepResult`、`SupervisionResult`、
+  `supervision_payload_problems`、`write_supervision_result`、
+  `run_supervised_condition`、`run_calibration_sweep` を追加。監督は実行識別子と
+  結果パスを環境変数で渡し、結果は結果ファイルだけから読んで標準出力・標準エラーは
+  捨てます。部分結果・古い結果・識別子不一致・不正結果・非ゼロ終了を採用せず、
+  条件単位タイムアウト、キャンセル時の終了と非保存、回収待ちの上限を実装し、
+  シェルや補助プロセスなしで子を1つだけ起動します。掃引は呼び出し側の測定
+  callable を受け、最小条件から昇順に上限へ跳ばず掃引し、失敗条件とその条件以上を
+  除外して残りで継続し、予算超過は判定不能として payload を返さず、較正の保存
+  ゲートを通った payload だけを返します（合成構成は全体確認必須、安全側採用は
+  全体確認より優先）。刻み・天井・タイムアウト・余裕幅・回収上限・ポーリング
+  間隔・予算は固定既定値を持たない必須の検証済み引数です。材料の取得・実画像
+  抽出・実測値・UI は追加していません。
+
 ### Fixed
 
 - Calibration core hardening: `safe_fallback` saved/applied values must match the

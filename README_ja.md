@@ -941,18 +941,40 @@ float/float16/double/整数/bool を許容、活性化は `sigmoid` と `none` �
   だけを保持します。較正が失敗・キャンセル・判定不能だったときは呼び出し側が
   `new=None` を渡します（`safe_fallback` などの代替 payload を渡すと正当な新結果
   として旧結果を上書きします）。
+- 較正の子プロセス監督と掃引（`tagger_engine.calibration_sweep` から再輸出）:
+  `SUPERVISION_SCHEMA_VERSION`, `SweepCondition`, `SweepResult`,
+  `SupervisionResult`, `supervision_payload_problems`,
+  `write_supervision_result`, `run_supervised_condition`,
+  `run_calibration_sweep`。`run_supervised_condition` は子プロセスを1つ起動し
+  （シェルなし、標準入出力・標準エラーは DEVNULL、POSIX はプロセスグループ／
+  Windows は新しいプロセスグループ、補助プロセスや孫プロセスなし）、実行識別子と
+  結果ファイルパスを環境変数で渡します。採用するのはスキーマ版・実行識別子・
+  batch/workers 条件が一致し complete な結果ファイルだけで、部分結果・古い結果・
+  識別子不一致・不正結果・非ゼロ終了は採用しません。結果パスに残る古いファイルは
+  起動前に削除します。条件単位タイムアウトは terminate 後に余裕幅を超えたら kill
+  し、タイムアウト失敗として返します。キャンセルは子を終了させ結果ファイルを
+  消して payload を返しません。回収不能でも呼び出し側指定の recovery timeout で
+  待つのを止めます。`write_supervision_result` は検証済み結果ファイルを原子的に
+  書きます。`run_calibration_sweep` は呼び出し側が渡す測定 callable を受け
+  （材料の取得・構成・検証はエンジンが行わない）、呼び出し側指定の刻み・天井で
+  最小条件から昇順に掃引し、失敗条件とその条件以上を除外して残りで継続します。
+  呼び出し側指定の予算を超えたら判定不能として payload を返さず、較正の保存
+  ゲートを通った payload だけを返します（合成構成は全体確認必須、安全側採用は
+  全体確認より優先）。タイムアウト・余裕幅・回収上限・ポーリング間隔・予算・
+  刻み・天井は固定既定値を持たない検証済み引数です。
 ### 保証外
 
 - 上記以外の名前。特に `tagger_engine.text_io` 全体、アンダースコア始まりの全名前、
-  `tagger_engine.providers` と `tagger_engine.calibration` の Layer B 名以外のサブモジュール import は内部実装で
-  予告なく改名され得ます。
+  `tagger_engine.providers`・`tagger_engine.calibration`・
+  `tagger_engine.calibration_sweep` の Layer B 名以外のサブモジュール import は
+  内部実装で予告なく改名され得ます。
 - 次の名前はどちらの層にも含まれず **`__all__` からも削除済み**です:
   `DEFAULT_CHARACTER_THRESHOLD`, `DEFAULT_TAG_OUTPUT_CAP`,
   `flatten_alpha_to_rgb`, `make_cpu_session_options`,
   `normalize_hidden_onnx_value`, `pixai_fallback_entry`, `resampling_filter`。
   0.2.0 で `__all__` から外し、パッケージルート再輸出も止めました。必要なら定義
   サブモジュール（`tagger_engine.core`, `tagger_engine.registry`）から import
-  しますが、そこでも非保証です。`__all__` は現在76名（Layer A/B のみ）。
+  しますが、そこでも非保証です。`__all__` は現在84名（Layer A/B のみ）。
 
 ### 振る舞い契約
 

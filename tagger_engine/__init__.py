@@ -69,10 +69,16 @@ Qt 非依存。公開面は README の「Public API contract」節で宣言し�
   ``calibration_save_problems`` / ``make_calibration_payload`` /
   ``serialize_calibration`` / ``deserialize_calibration`` / ``apply_calibration`` /
   ``calibration_proposal_suppressed`` / ``transition_calibration_storage``
+- 較正の子プロセス監督と掃引（``tagger_engine.calibration_sweep`` から再輸出）:
+  ``SUPERVISION_SCHEMA_VERSION`` / ``SweepCondition`` / ``SweepResult`` /
+  ``SupervisionResult`` / ``supervision_payload_problems`` /
+  ``write_supervision_result`` / ``run_supervised_condition`` /
+  ``run_calibration_sweep``
 
 保証外:
 - 上記以外の名前、``tagger_engine.text_io`` 全体、層B に挙げた
-  ``tagger_engine.providers`` と ``tagger_engine.calibration`` 以外の
+  ``tagger_engine.providers``・``tagger_engine.calibration``・
+  ``tagger_engine.calibration_sweep`` 以外の
   サブモジュール直接参照、アンダースコア名。
 - 0.2.0 で次の名前を ``__all__`` から外し、パッケージ直下への再輸出も
   やめた（定義元のサブモジュールからは直接 import できるが保証外）:
@@ -111,6 +117,16 @@ from .calibration import (
     select_calibration,
     serialize_calibration,
     transition_calibration_storage,
+)
+from .calibration_sweep import (
+    SUPERVISION_SCHEMA_VERSION,
+    SupervisionResult,
+    SweepCondition,
+    SweepResult,
+    run_calibration_sweep,
+    run_supervised_condition,
+    supervision_payload_problems,
+    write_supervision_result,
 )
 from .captioner import (
     CaptionerBuildResult,
@@ -201,6 +217,7 @@ __all__ = [
     "CALIBRATION_SCHEMA_VERSION",
     "GPU_PROVIDER_NAMES",
     "PREPROCESS_VERSION",
+    "SUPERVISION_SCHEMA_VERSION",
     "BuildResult",
     "CalibrationApplication",
     "CalibrationAutoResolution",
@@ -221,6 +238,9 @@ __all__ = [
     "PipelineResult",
     "PreparedItem",
     "StreamItem",
+    "SupervisionResult",
+    "SweepCondition",
+    "SweepResult",
     "TagCategory",
     "TagMeta",
     "TagPrediction",
@@ -263,15 +283,19 @@ __all__ = [
     "resolve_batch_workers",
     "resolve_batch_workers_with_calibration",
     "resolve_providers",
+    "run_calibration_sweep",
+    "run_supervised_condition",
     "run_tagging",
     "seed_thresholds_limits",
     "select_calibration",
     "serialize_calibration",
     "set_default_base_dir",
     "set_log_fn",
+    "supervision_payload_problems",
     "tagger_identity",
     "thresholds_limits_for_tagger",
     "transition_calibration_storage",
+    "write_supervision_result",
 ]
 
 
