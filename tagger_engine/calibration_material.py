@@ -20,18 +20,26 @@
   予算には含めない。
 - 取得の信頼境界と上限: manifest_url は https のみ（query/fragment なし）で、
   既定 fetcher は https 以外へのリダイレクトも拒否する。既定 opener は内部で
-  構築し install_opener を使わないため、環境変数プロキシ以外のアプリ側 opener・
-  プロキシ設定は反映されない。ファイル名はマニフェスト側の安全な ASCII 名。
-  ファイル数・1ファイル・合計の上限を宣言値と読み込み中の両方で検査し、既定
-  fetcher は接続ソケットを包んだ期限付きリーダで open・リダイレクト・ヘッダ・
-  chunk-size/trailer 行・本文の全読み込みに残り時間を反映して全体期限（既定
-  300 秒）を強制する（1 リクエストの timeout 既定 30 秒）。リダイレクト応答本文は
-  読まずに閉じる。カスタム fetcher には timeout を渡さないため、期限管理は
-  呼び出し側の責務。マニフェスト自体の署名検証は行わず、完全性はリリース資産の
-  HTTPS 配信と SHA256 照合に依存する。検証時は画像を実デコードするため、
-  8192x8192 のような大寸法では RGB 画素で約 201MB（RGBA/CMYK は約 268MB）と
-  作業領域を要する（マニフェストの寸法上限は 1 辺 8192、検証は 1 ファイルずつ
-  順次デコード）。
+  毎回構築し install_opener を使わない。プロキシは呼び出し時点の環境変数
+  （`HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` 等、大小文字無視）だけを使い、OS の
+  システムプロキシ設定（Windows レジストリ／macOS sysconf）やアプリ側で install
+  した opener は使わない（環境変数の変更は次回取得から反映される）。ファイル名は
+  マニフェスト側の安全な ASCII 名。ファイル数・1ファイル・合計の上限は宣言値と
+  本文の読み込み中に検査する（ヘッダ・リダイレクト応答のバイトは本文上限には
+  数えない）。既定 fetcher は接続ソケットを包んだ期限付きリーダでリダイレクト・
+  ヘッダ・chunk-size/trailer 行・本文の読み込みに残り時間を反映し、全体期限
+  （既定 300 秒）を強制する（1 リクエストの timeout 既定 30 秒）。DNS 解決と
+  OS の TCP 接続・プロキシ CONNECT・TLS ハンドシェイクは、開始時点の残り時間で
+  絞ったソケット timeout を使うが、低速 drip に対する wall-clock の全体期限は
+  強制しない（その境界は README 記載）。リダイレクト応答本文は読まずに閉じる
+  （ヘッダと同時に recv 済みの最大 64KiB のバッファ分だけは保持され得る）。
+  カスタム fetcher には timeout を渡さないため、期限管理は呼び出し側の責務。
+  マニフェスト自体の署名検証は行わず、完全性はリリース資産の HTTPS 配信と
+  SHA256 照合に依存する。検証時は画像を実デコードするため、8192x8192 のような
+  大寸法では RGB 画素で約 201MB（RGBA/CMYK は約 268MB）と作業領域を要し、取得中は
+  保持する圧縮バイト（マニフェスト最大 1MiB、宣言ファイル最大 64MiB、合計最大
+  256MiB）もピークメモリに含まれる（マニフェストの寸法上限は 1 辺 8192、検証は
+  1 ファイルずつ順次デコード）。
 - ``generated_test_charts`` は構成を固定する（既定 4解像度×3形式×2圧縮=24 または
   呼び出し側が ``expected_specs`` で明示）。``extracted_real`` は構成を固定しない。
   ``chart_algorithm_version`` は両方の出所でスキーマ必須項目として同じ値を要求する。
@@ -691,7 +699,8 @@ def verify_material_files(
     """マニフェストと実ファイル（サイズ・SHA256・形式・寸法・デコード）を照合する。
 
     画像は実際に ``image.load()`` でデコードするため、大寸法画像では RGB 画素
-    分のメモリを一時的に要する（1 辺 8192 で約 201MB、1 ファイルずつ順次）。
+    分のメモリを一時的に要する（1 辺 8192 で RGB 約 201MB、RGBA/CMYK 約 268MB、
+    1 ファイルずつ順次）。
     """
     problems = material_manifest_problems(manifest, expected_specs=expected_specs)
     if problems:
@@ -968,10 +977,11 @@ def load_calibration_material(
 
 
 class _DeadlineReader:
-    """HTTP レスポンスのヘッダ・本文を全体期限付きで読むファイル風オブジェクト。
+    """HTTP レスポンスのヘッダ・本文を残り時間付きで読むファイル風オブジェクト。
 
     ``recv`` のたびにソケット timeout を残り時間へ絞り、ヘッダ行・chunk-size 行・
     trailer 行・本文のいずれでも全体期限を超えたら ``TimeoutError`` で打ち切る。
+    すべての読み込みがこのリーダを通る。
     """
 
     def __init__(
@@ -1180,8 +1190,15 @@ class _DeadlineSocket:
             pass
 
     def sendall(self, data: Any, *args: Any) -> Any:
-        self._set_io_timeout()
-        return self._sock.sendall(data, *args)
+        view = memoryview(data).cast("B")
+        sent_total = 0
+        while sent_total < len(view):
+            self._set_io_timeout()
+            sent = self._sock.send(view[sent_total:], *args)
+            if not sent:
+                raise OSError("socket connection broken during send")
+            sent_total += sent
+        return None
 
     def send(self, data: Any, *args: Any) -> Any:
         self._set_io_timeout()
@@ -1232,17 +1249,60 @@ def _make_connection_class() -> Any:
             super().__init__(host, timeout=float(effective), **kwargs)
             self._material_deadline = deadline
             self._material_base_timeout = float(effective)
+            # http.client は __init__ で _create_connection をインスタンス属性
+            # （socket.create_connection）へ差し替えるため、期限付き版に戻す。
+            self._create_connection = self._deadline_create_connection
+
+        def _remaining_timeout(self) -> float:
+            if self._material_deadline is None:
+                return self._material_base_timeout
+            remaining = self._material_deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("material fetch deadline exceeded")
+            return max(0.001, min(self._material_base_timeout, remaining))
+
+        def _deadline_create_connection(self, address: Any,
+                                        timeout: Any = None,
+                                        source_address: Any = None) -> Any:
+            """アドレスごとに残り時間で timeout を絞って TCP 接続する。"""
+            import socket as _socket
+
+            host, port = address
+            last_error: OSError | None = None
+            for af, socktype, proto, _canon, sockaddr in _socket.getaddrinfo(
+                    host, port, 0, _socket.SOCK_STREAM):
+                sock = None
+                try:
+                    effective = self._remaining_timeout()
+                    sock = _socket.socket(af, socktype, proto)
+                    sock.settimeout(effective)
+                    if source_address:
+                        sock.bind(source_address)
+                    sock.connect(sockaddr)
+                    return sock
+                except TimeoutError:
+                    if sock is not None:
+                        sock.close()
+                    raise
+                except OSError as exc:
+                    last_error = exc
+                    if sock is not None:
+                        sock.close()
+                    continue
+            if last_error is not None:
+                raise last_error
+            raise OSError("getaddrinfo returns an empty list")
 
         def connect(self) -> None:
-            if self._material_deadline is not None:
-                remaining = self._material_deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError("material fetch deadline exceeded")
-                remaining = max(0.001, remaining)
-                self.timeout = min(self._material_base_timeout, remaining)
-            else:
-                self.timeout = self._material_base_timeout
+            self.timeout = self._remaining_timeout()
             super().connect()
+            if self._material_deadline is not None and (
+                    self._material_deadline - time.monotonic()) <= 0:
+                try:
+                    self.sock.close()
+                except OSError:
+                    pass
+                raise TimeoutError("material fetch deadline exceeded")
             self.sock = _DeadlineSocket(
                 self.sock, self._material_deadline, self._material_base_timeout)
 
@@ -1270,6 +1330,8 @@ def _make_redirect_handler() -> Any:
 
         def http_error_302(self, req: Any, fp: Any, code: int, msg: str,
                            headers: Any) -> Any:
+            import string
+
             try:
                 newurl = None
                 if "location" in headers:
@@ -1277,9 +1339,21 @@ def _make_redirect_handler() -> Any:
                 elif "uri" in headers:
                     newurl = headers["uri"]
                 if not newurl:
+                    # Location が無いエラー応答も本文は読まずに閉じる。
+                    fp.close()
                     return None
+                raw = str(newurl).replace(" ", "%20")
+                try:
+                    raw = urllib.parse.quote(
+                        raw, encoding="iso-8859-1", safe=string.punctuation)
+                except UnicodeEncodeError:
+                    # ヘッダが ISO-8859-1 で復号できない非 ASCII を含む場合は
+                    # UTF-8 として percent-encode する。
+                    raw = urllib.parse.quote(
+                        raw, encoding="utf-8", safe=string.punctuation)
+                raw = urllib.parse.urljoin(req.full_url, raw)
                 new = self.redirect_request(
-                    req, fp, code, msg, headers, str(newurl))
+                    req, fp, code, msg, headers, raw)
                 if new is None:
                     return None
                 visited = getattr(req, "redirect_dict", None)
@@ -1340,14 +1414,77 @@ def _make_https_handler() -> Any:
     return _Handler()
 
 
+def _unpack_proxy(parsed_proxy: Any) -> tuple[Any, Any, Any, Any]:
+    values = tuple(parsed_proxy)  # type: ignore[arg-type]
+    return values[0], values[1], values[2], values[3]
+
+
+def _make_proxy_handler() -> Any:
+    """環境変数プロキシだけを使う ProxyHandler（OS のシステム設定は見ない）。"""
+    import base64
+    import urllib.parse
+    import urllib.request
+
+    bypass = getattr(urllib.request, "proxy_bypass_environment", None)
+    parse_proxy = getattr(urllib.request, "_parse_proxy", None)
+
+    class _EnvOnlyProxyHandler(urllib.request.ProxyHandler):
+        def proxy_open(self, req: Any, proxy: Any, type: str) -> Any:
+            # stdlib の proxy_open と同等だが、NO_PROXY 判定は環境変数だけを
+            # 参照し、OS のバイパス一覧（Windows レジストリ等）は見ない。
+            orig_type = req.type
+            if callable(parse_proxy):
+                proxy_type, user, password, hostport = _unpack_proxy(
+                    parse_proxy(proxy))
+            else:
+                proxy_type, user, password, hostport = None, None, None, proxy
+            if proxy_type is None:
+                proxy_type = orig_type
+            host = getattr(req, "host", None)
+            proxies = getattr(self, "proxies", {})
+            if host and callable(bypass) and bypass(host, proxies):
+                return None
+            if user and password:
+                user_pass = (
+                    urllib.parse.unquote(user) + ":"
+                    + urllib.parse.unquote(password))
+                creds = base64.b64encode(
+                    user_pass.encode()).decode("ascii")
+                req.add_header("Proxy-authorization", "Basic " + creds)
+            hostport = urllib.parse.unquote(str(hostport))
+            req.set_proxy(hostport, proxy_type)
+            if orig_type == proxy_type or orig_type == "https":
+                return None
+            return self.parent.open(req, timeout=req.timeout)
+
+    return _EnvOnlyProxyHandler(urllib.request.getproxies_environment())
+
+
 def _make_opener() -> Any:
     import urllib.request
 
     return urllib.request.build_opener(
-        _make_redirect_handler(), _make_https_handler())
+        _make_proxy_handler(),
+        _make_redirect_handler(),
+        _make_https_handler(),
+        _make_https_only_blocker())
 
 
-_HTTPS_OPENER: Any = None
+def _make_https_only_blocker() -> Any:
+    import urllib.error
+    import urllib.request
+
+    class _Blocker(urllib.request.BaseHandler):
+        # 明示的なプロキシ設定でも http/ftp へは出さない（https のみ）。
+        handler_order = 100
+
+        def http_open(self, req: Any) -> Any:
+            raise urllib.error.URLError("only https URLs are allowed")
+
+        def ftp_open(self, req: Any) -> Any:
+            raise urllib.error.URLError("only https URLs are allowed")
+
+    return _Blocker()
 
 
 def _open_url(
@@ -1357,11 +1494,12 @@ def _open_url(
 ) -> Any:
     """https 限定の opener で URL を開く（リダイレクトも https のみ許可）。
 
-    ``deadline`` をリクエストへ載せ、open・リダイレクト・ヘッダ段階でも残り
-    時間を timeout へ反映する。返却されたレスポンスの ``fp`` は
-    ``_DeadlineReader`` で、本文・chunk-size・trailer の読み込み中も期限を強制する。
+    opener は呼び出しごとに構築する（環境変数プロキシの変更を反映し、
+    プロセス全体のキャッシュを持たない）。``deadline`` をリクエストへ載せ、
+    open・リダイレクト・ヘッダ段階でも残り時間を timeout へ反映する。
+    返却されたレスポンスの ``fp`` は ``_DeadlineReader`` で、本文・chunk-size・
+    trailer の読み込み中も期限を強制する。
     """
-    global _HTTPS_OPENER
     import urllib.request
 
     if deadline is not None:
@@ -1370,12 +1508,10 @@ def _open_url(
             raise ValueError("material fetch deadline exceeded")
         remaining = max(0.001, remaining)
         timeout_s = min(timeout_s, remaining)
-    if _HTTPS_OPENER is None:
-        _HTTPS_OPENER = _make_opener()
     request = urllib.request.Request(url)
     request.deadline = deadline  # type: ignore[attr-defined]
     request.timeout = timeout_s
-    return _HTTPS_OPENER.open(request, timeout=timeout_s)
+    return _make_opener().open(request, timeout=timeout_s)
 
 
 def _response_socket(response: Any) -> Any:
@@ -1421,13 +1557,15 @@ def _default_fetcher(
     max_bytes: int,
     deadline: float | None,
 ) -> bytes:
-    """既定 fetcher。open/ヘッダ/リダイレクト/本文の全体で上限と期限を強制する。
+    """既定 fetcher。リダイレクト・ヘッダ・本文の読み込みで上限と期限を強制する。
 
     urlopen の timeout はソケットの無通信タイムアウトで、少しずつ届く低速応答
     ではリセットされるため、接続後のソケットを期限付きリーダで包み、ヘッダ行・
     chunk-size 行・trailer 行・本文のどの読み込みでも残り時間をソケット timeout
-    へ反映する。リダイレクト応答本文は読まずに閉じる。上限超過・期限超過は
-    ``ValueError`` で打ち切る。
+    へ反映する。接続前の DNS/TCP/CONNECT/TLS は残り時間でソケット timeout を
+    絞るが、ブロッキング呼び出しの内部で wall-clock 期限は再強制しない。
+    リダイレクト応答本文は読まずに閉じる（同時 recv 分の最大 64KiB は保持）。
+    上限超過・期限超過は ``ValueError`` で打ち切る。
     """
     chunks: list[bytes] = []
     total = 0
@@ -1516,8 +1654,11 @@ def fetch_calibration_material(
       はマニフェスト側の安全な ASCII 名だけを結合する。
     - ファイル数（``MAX_MATERIAL_FILES``）・1ファイル（``MAX_MATERIAL_FILE_BYTES``）・
       合計（``MAX_MATERIAL_TOTAL_BYTES``）に上限を置き、宣言超過は取得前に失敗、
-      既定 fetcher は open・リダイレクト・ヘッダ・chunk-size/trailer 行・本文の
-      全段階で上限超過・期限超過を打ち切る。``timeout_s`` 省略時は
+      既定 fetcher は本文の読み込み中に上限超過を打ち切り、リダイレクト・ヘッダ・
+      chunk-size/trailer 行・本文の読み込み中に期限超過を打ち切る（ヘッダ・
+      リダイレクト応答のバイトは本文上限に数えない。接続段階の DNS/TCP/CONNECT/
+      TLS は段階ごとのソケット timeout で絞るが、ブロッキング呼び出しの内部で
+      wall-clock 期限は再強制しない）。``timeout_s`` 省略時は
       ``DEFAULT_MATERIAL_FETCH_TIMEOUT_S``、全体期限は ``max_fetch_s`` 省略時
       ``DEFAULT_MATERIAL_MAX_FETCH_S`` を使う。
     - ``fetcher`` は URL を受け取り bytes を返す callable（テスト・差し替え用）。

@@ -1284,8 +1284,8 @@ CHANGELOG entry.
   real-image extraction itself is not implemented. See
   [Calibration material (test charts)](#calibration-material-test-charts) for
   the composition table, deterministic design and the measured decode-cost
-  result (aggregate ratios are near 1x, but per-format ratios are not
-  equivalent: JPEG 0.48x / PNG 1.44x / WebP 0.74x).
+  result (per-format median ratios JPEG 0.97x / PNG 1.13-1.14x / WebP
+  0.99-1.01x, all within 0.8x-1.25x; equivalent per format and overall).
 ### Not guaranteed
 
 - Any name not listed above. In particular `tagger_engine.text_io` as a whole,
@@ -2232,11 +2232,14 @@ values.
 Trust boundary and limits: `manifest_url` must be `https` with no query or
 fragment, and the default fetcher's opener also rejects redirects to any
 non-https URL (https-to-https redirects such as GitHub Release asset redirects
-are allowed). The opener is built internally (it does not call
-`urllib.request.install_opener()`); only the standard environment-variable
-proxy handler (`HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`) applies, and an
-application-installed opener or custom proxy setup is not picked up (pass a
-custom `fetcher` if needed). Chart file names are safe ASCII names from the
+are allowed). The opener is built per call (it does not call
+`urllib.request.install_opener()`, and there is no process-wide opener cache);
+proxy settings are read from the environment variables at call time
+(`HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`, case-insensitive as in
+`urllib.request.getproxies_environment()`), and OS-level system proxies
+(Windows registry / macOS sysconf) and application-installed openers are not
+used. Changing proxy environment variables takes effect on the next fetch.
+Chart file names are safe ASCII names from the
 manifest joined to the manifest's base URL; manifest files may declare at most
 64 entries, 64 MiB per file and 256 MiB in total (`MAX_MATERIAL_FILES`,
 `MAX_MATERIAL_FILE_BYTES`, `MAX_MATERIAL_TOTAL_BYTES`). Declared overruns fail
@@ -2244,22 +2247,35 @@ before any file download; the default fetcher also aborts while reading when a
 response exceeds the manifest/file size limit, using a per-request timeout of
 30 s (`DEFAULT_MATERIAL_FETCH_TIMEOUT_S` when `timeout_s` is omitted) and an
 overall fetch deadline of 300 s (`DEFAULT_MATERIAL_MAX_FETCH_S` when
-`max_fetch_s` is omitted). The overall deadline applies to **open, redirects,
-headers and body, including chunk-size and trailer lines**: the default opener
-wraps the connection socket so every read (header line, chunk-size line,
-trailer line, body chunk) recomputes the remaining time and sets the socket
-timeout to the smaller of the per-request timeout and the remaining time, reads
-with `read1` when available, and aborts with a deadline failure once the
-deadline has passed even for a slow drip response. Redirect response bodies are
-never read (the response file object is closed without reading), so a huge or
-slow redirect body cannot consume memory or exceed the deadline, while
-https-to-https redirects keep working. A custom `fetcher` is not passed a
+`max_fetch_s` is omitted). The overall deadline applies to **redirects, headers and body, including
+chunk-size and trailer lines**: the default opener wraps the connection socket
+so every read (header line, chunk-size line, trailer line, body chunk)
+recomputes the remaining time and sets the socket timeout to the smaller of the
+per-request timeout and the remaining time, reads with `read1` when available,
+and aborts with a deadline failure once the deadline has passed even for a slow
+drip response. Sending request bytes also recomputes the remaining time before
+each send. The connect stage (DNS resolution via `getaddrinfo`, TCP connect per
+resolved address, proxy CONNECT and TLS handshake) is bounded by setting the
+socket timeout to the remaining time before each address connect and before the
+handshake, but the wall-clock deadline is not re-enforced inside those blocking
+OS/TLS calls: a slow-drip DNS/TCP/CONNECT/TLS peer can block the calling thread
+past `max_fetch_s` (the deadline is checked again as soon as connect/handshake
+returns, so a past-deadline success is never returned). Redirect response
+bodies are not read (the response file object is closed without reading); the
+only bytes retained are those already received in the same recv as the headers
+(at most 64 KiB), so a huge or slow redirect body is bounded and cannot exceed
+the deadline, while https-to-https redirects keep working. Location headers are
+normalized (spaces to `%20`, percent-encoding including non-ASCII values) and
+the `uri` fallback header is accepted; a redirect without a Location/uri header
+closes the response without reading and returns the normal HTTP error. A custom `fetcher` is not passed a
 timeout and must manage its own deadlines; the limit and deadline checks still
 apply after it returns. The manifest itself is not signed; integrity relies on
 the HTTPS Release asset delivery plus SHA256 verification. Verification decodes
 each image body with `image.load()`, so a large image such as 8192x8192
 temporarily needs about 201 MB of RGB pixels plus working memory (about 268 MB
-for RGBA or CMYK; files are decoded one at a time). The cache is keyed by version
+for RGBA or CMYK; files are decoded one at a time). Peak memory during a fetch
+also includes the compressed bytes retained in memory (manifest up to 1 MiB,
+each file up to 64 MiB, total declared up to 256 MiB). The cache is keyed by version
 and a valid cached version is never re-downloaded; a changed version fetches a
 new cache directory. Cache corruption fails permanently for that version until
 the cache directory `cache_dir/<version>/` is removed and the fetch is retried.

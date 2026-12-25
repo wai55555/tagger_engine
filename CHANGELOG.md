@@ -138,14 +138,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   composition, documented in README.
   Retrieval enforces https-only manifest URLs (no query/fragment) and rejects
   redirects to non-https URLs in the default opener (https-to-https redirects
-  are allowed), safe ASCII file names, declared file count/file/total byte
+  are allowed); the opener is built per call with an env-only ProxyHandler
+  (environment variables read at call time, no system proxies, no cache),
+  safe ASCII file names, declared file count/file/total byte
   limits (64 files, 64 MiB per file, 256 MiB total), streaming abort on limit
   overflow, default timeouts (30 s per request, 300 s overall deadline) with
-  the overall deadline enforced during reading (remaining time lowered into the
-  response socket timeout per chunk, `read1` where available, slow-drip bodies
-  aborted at the deadline), actual image decode verification
+  the overall deadline enforced during redirects/headers/body reading
+  (remaining time lowered into the response socket timeout per chunk, `read1`
+  where available, slow-drip bodies aborted at the deadline; connect-stage
+  DNS/TCP/CONNECT/TLS calls are bounded by per-stage socket timeout but not
+  re-enforced by wall clock inside the blocking calls), actual image decode verification
   (transcoded/truncated bodies rejected; 8192x8192 temporarily needs about
-  201 MB of RGB pixels plus working memory), per-version cache without
+  201 MB of RGB pixels plus working memory, about 268 MB for RGBA/CMYK, plus
+  retained compressed bytes up to the declared limits), per-version cache without
   refetching the same version, and failed results with no material so
   calibration is undetermined and table automatic values are used; retrieval
   time is returned separately as elapsed_s. Generated-test-chart material is
@@ -189,10 +194,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   なし）とし、既定 opener は https 以外へのリダイレクトも拒否（https→https は
   許可）、ファイル名を安全な ASCII 名に限定し、宣言ファイル数・1ファイル・合計の
   上限（64 件・64 MiB・256 MiB）と読み込み中の上限打ち切り、既定 timeout（30
-  秒／全体 300 秒）を追加。全体期限は読み込み中にも強制し、チャンクごとに残り
-  時間を応答ソケットの timeout へ反映、可能なら `read1` を使い、低速 drip でも
-  期限超過で打ち切ります。実際の画像デコード確認（切り詰め画像拒否、8192x8192
-  は RGB 画素で約 201MB＋作業領域）も実施。版ごとにキャッシュして同じ版は再取得
+  秒／全体 300 秒）を追加。全体期限はリダイレクト・ヘッダ・本文の読み込み中に
+  強制し、チャンクごとに残り時間を応答ソケットの timeout へ反映、可能なら
+  `read1` を使い、低速 drip でも期限超過で打ち切ります（接続段階の
+  DNS/TCP/CONNECT/TLS は段階ごとのソケット timeout で絞るが、ブロッキング呼び出し
+  内部で wall-clock 期限は再強制しません）。opener は呼び出しごとに構築し、環境変数
+  プロキシだけを呼び出し時に読む（システムプロキシ・キャッシュなし）。実際の画像デコード確認（切り詰め画像拒否、8192x8192
+  は RGB 画素で約 201MB＋作業領域、RGBA/CMYK は約 268MB、取得中は宣言上限までの
+  圧縮バイトも保持）も実施。版ごとにキャッシュして同じ版は再取得
   せず、失敗・破損・オフラインは material=None の失敗で較正を判定不能として表引き
   自動値へ戻し、取得時間を elapsed_s で別途返します。生成テストチャートは既定 24
   ファイル仕様（または呼び出し側の expected_specs）へ固定し、24 件のままでも圧縮

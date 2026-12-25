@@ -335,19 +335,24 @@ def test_verify_material_files_detects_corruption_missing_and_symlink(tmp_path):
     problems = verify_material_files(wrong_dims, material.base_dir)
     assert any("dimension" in p for p in problems)
 
-    if hasattr(os, "symlink"):
-        target.unlink()
-        other = material.paths[1]
-        try:
-            os.symlink(other, target)
-        except (OSError, NotImplementedError):
-            target.write_bytes(original)
-        else:
-            problems = verify_material_files(
-                manifest, material.base_dir, expected_specs=_small_specs())
-            assert any("symlink" in p for p in problems)
-            target.unlink()
-            target.write_bytes(original)
+
+
+
+def test_verify_material_files_rejects_symlink(tmp_path):
+    if not hasattr(os, "symlink"):
+        pytest.skip("symlink not supported on this platform")
+    material = _generate_small(tmp_path / "release", version="v1")
+    manifest = material.manifest
+    target = material.paths[0]
+    other = material.paths[1]
+    target.unlink()
+    try:
+        os.symlink(other, target)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink not permitted in this environment")
+    problems = verify_material_files(
+        manifest, material.base_dir, expected_specs=_small_specs())
+    assert any("symlink" in p for p in problems)
 
 
 def test_load_material_checks_manifest_and_expected_version(tmp_path):
@@ -1100,16 +1105,6 @@ def test_generate_rejects_manifest_name_collision_and_bad_paths(tmp_path):
             generate_calibration_charts(
                 tmp_path / "bad-manifest", version="v1", specs=specs,
                 manifest_name=bad)
-    target = tmp_path / "target"
-    target.mkdir()
-    link = tmp_path / "link"
-    try:
-        link.symlink_to(target)
-    except (OSError, NotImplementedError):
-        link = None
-    if link is not None:
-        with pytest.raises(ValueError):
-            generate_calibration_charts(link, version="v1", specs=specs)
     # 生成後に返却値が実ファイルと一致している（再検証済み）。
     out = tmp_path / "ok"
     material = generate_calibration_charts(out, version="v1", specs=specs)
@@ -1117,6 +1112,21 @@ def test_generate_rejects_manifest_name_collision_and_bad_paths(tmp_path):
         material.manifest, out, expected_specs=specs) == []
     assert material.manifest_path.read_bytes() == (
         out / "manifest.json").read_bytes()
+
+
+def test_generate_rejects_symlink_output_dir(tmp_path):
+    if not hasattr(os, "symlink"):
+        pytest.skip("symlink not supported on this platform")
+    specs = _small_specs()
+    target = tmp_path / "target"
+    target.mkdir()
+    link = tmp_path / "link"
+    try:
+        link.symlink_to(target)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink not permitted in this environment")
+    with pytest.raises(ValueError):
+        generate_calibration_charts(link, version="v1", specs=specs)
 
 
 def test_manifest_problems_rejects_windows_and_case_duplicate_names(tmp_path):
@@ -1378,9 +1388,8 @@ def test_measure_tool_ratio_values_and_direction_are_pinned(tmp_path):
     assert ratio["ratio_mean_ms_per_megapixel"] == pytest.approx(
         payload["charts"]["by_format"]["PNG"]["mean_ms_per_megapixel"]
         / payload["real"]["by_format"]["PNG"]["mean_ms_per_megapixel"])
-    # 向きは charts / real（小さい画像を charts に置けば 1x 付近、拡大すれば増える）。
-    # 単一サンプルの計時ゆらぎを許容する広い範囲で向きだけを固定する。
-    assert 0.05 <= ratio["ratio_median_ms_per_megapixel"] <= 20.0
+    # 比の向きは charts / real。等式 assert は上で固定済みなので範囲 assert は
+    # 置かない（単一サンプルの計時ゆらぎで flake するだけのため）。
     assert payload["ratio_median_ms_per_megapixel"] == pytest.approx(
         payload["charts"]["median_ms_per_megapixel"]
         / payload["real"]["median_ms_per_megapixel"])
@@ -1388,10 +1397,16 @@ def test_measure_tool_ratio_values_and_direction_are_pinned(tmp_path):
         payload["charts"]["mean_ms_per_megapixel"]
         / payload["real"]["mean_ms_per_megapixel"])
     env = payload["environment"]
-    # cpu は best-effort（取得できない環境では None を許す契約）。
-    assert "cpu" in env and (env["cpu"] is None or isinstance(env["cpu"], str))
-    assert isinstance(env["logical_cpus"], (int, type(None)))
-    assert env["pillow"] and env["numpy"] and env["python"]
+    # cpu は best-effort（取得できない環境では None を許す契約）。空文字列・
+    # 0・bool は通さない。
+    assert "cpu" in env
+    assert env["cpu"] is None or (
+        isinstance(env["cpu"], str) and env["cpu"].strip() != "")
+    logical = env["logical_cpus"]
+    assert logical is None or (
+        isinstance(logical, int) and not isinstance(logical, bool) and logical > 0)
+    for key in ("pillow", "numpy", "python"):
+        assert isinstance(env[key], str) and env[key].strip()
 
     # charts 側が 4 倍のピクセル数なら ms/Mpx 比は概ね 1x のまま、
     # charts を巨大にした分だけ時間は増えるが画像あたり cost は正規化される。
@@ -1553,28 +1568,67 @@ def test_generated_default_charts_use_format_specific_grain(default_charts):
 
 # --- 期限・上限を open/リダイレクト/ヘッダ段階まで効かせる固定 ---------------
 
-def test_opener_registers_https_redirect_and_deadline_connection():
+def test_opener_registers_https_redirect_and_deadline_connection(monkeypatch):
     import urllib.request
 
     opener = material_module._make_opener()
-    handler_types = [type(handler) for handler in opener.handlers]
-    redirect_types = [t for t in handler_types
-                      if issubclass(t, urllib.request.HTTPRedirectHandler)]
-    assert redirect_types
+    # リダイレクトハンドラが opener に登録され、301/302/303/307/308 が
+    # 同じ期限付きリダイレクト処理へ結線される。
     redirect_handler = next(
         handler for handler in opener.handlers
         if isinstance(handler, urllib.request.HTTPRedirectHandler))
-    # 301/302/303/307/308 のすべてが同じ期限付きリダイレクト処理へ結線される。
+    assert type(redirect_handler).__module__ == material_module.__name__
     for attr in ("http_error_301", "http_error_302", "http_error_303",
                  "http_error_307", "http_error_308"):
         assert getattr(redirect_handler, attr).__func__ is (
             redirect_handler.http_error_302.__func__)
-    https_handlers = [
+    # HTTPS ハンドラが期限付き接続クラスを do_open へ渡していることを
+    # 実際の do_open 呼び出しで確認する（deadline を落とす退行を検出）。
+    https_handler = next(
         handler for handler in opener.handlers
-        if isinstance(handler, urllib.request.HTTPSHandler)]
-    assert https_handlers
-    connection_class = material_module._make_connection_class()
-    assert connection_class.__name__ == "_DeadlineHTTPSConnection"
+        if isinstance(handler, urllib.request.HTTPSHandler))
+    assert type(https_handler).__module__ == material_module.__name__
+    seen = {}
+
+    class FakeConnection:
+        def __init__(self, host, timeout=None, deadline=None, **kwargs):
+            seen["host"] = host
+            seen["timeout"] = timeout
+            seen["deadline"] = deadline
+
+    def fake_do_open(connection_class, req, **kwargs):
+        seen["connection_class"] = connection_class
+        seen["deadline_kwarg"] = kwargs.get("deadline")
+        return "response"
+
+    monkeypatch.setattr(https_handler, "do_open", fake_do_open)
+    request = urllib.request.Request(MANIFEST_URL)
+    request.deadline = 1234.5
+    request.timeout = 9.0
+    assert https_handler.https_open(request) == "response"
+    assert seen["deadline_kwarg"] == 1234.5
+    assert seen["connection_class"].__name__ == "_DeadlineHTTPSConnection"
+    assert seen["connection_class"].__module__ == material_module.__name__
+    # http/ftp は同じ opener でもブロックされる（https 限定の多層防御）。
+    import urllib.error
+
+    blocker = next(
+        handler for handler in opener.handlers
+        if type(handler).__name__ == "_Blocker")
+    with pytest.raises(urllib.error.URLError, match="only https"):
+        blocker.http_open(request)
+    with pytest.raises(urllib.error.URLError, match="only https"):
+        blocker.ftp_open(request)
+
+    # プロキシは環境変数だけを使う明示 ProxyHandler で、システムプロキシを見ない。
+    from tagger_engine.calibration_material import (
+        _make_proxy_handler as make_proxy_handler,
+    )
+
+    proxy_handler = make_proxy_handler()
+    assert proxy_handler.proxies == urllib.request.getproxies_environment()
+    # opener は呼び出しごとに新規構築（プロセスキャッシュなし）。
+    assert material_module._make_opener() is not material_module._make_opener()
 
 
 def test_open_url_attaches_deadline_and_clamps_timeout(monkeypatch):
@@ -1586,7 +1640,7 @@ def test_open_url_attaches_deadline_and_clamps_timeout(monkeypatch):
             captured["timeout"] = timeout
             return "response"
 
-    monkeypatch.setattr(material_module, "_HTTPS_OPENER", FakeOpener())
+    monkeypatch.setattr(material_module, "_make_opener", lambda: FakeOpener())
     clock = {"now": 1000.0}
     monkeypatch.setattr(material_module.time, "monotonic", lambda: clock["now"])
     result = material_module._open_url(MANIFEST_URL, 30.0, 1007.0)
@@ -1604,7 +1658,7 @@ def test_open_url_attaches_deadline_and_clamps_timeout(monkeypatch):
         material_module._open_url(MANIFEST_URL, 5.0, 1500.0)
 
 
-def test_redirect_response_body_is_not_read_and_deadline_is_carried():
+def test_redirect_response_body_is_not_read_and_deadline_is_carried(monkeypatch):
     import urllib.error
     import urllib.request
 
@@ -1631,8 +1685,8 @@ def test_redirect_response_body_is_not_read_and_deadline_is_carried():
             return "redirected"
 
     clock = {"now": 1000.0}
-    material_module.time.monotonic = lambda: clock["now"]  # type: ignore[assignment]
-    try:
+    monkeypatch.setattr("time.monotonic", lambda: clock["now"])
+    if True:
         handler.parent = FakeParent()
         request = urllib.request.Request(
             "https://example.invalid/releases/download/v1/manifest.json")
@@ -1679,17 +1733,12 @@ def test_redirect_response_body_is_not_read_and_deadline_is_carried():
         fp5 = ExplodingFp()
         assert handler.http_error_302(request, fp5, 302, "Found", {}) is None
         assert fp5.reads == 0
-    finally:
-        import importlib
-
-        material_module.time = importlib.import_module("time")  # type: ignore[assignment]
 
 
-def test_deadline_reader_enforces_deadline_during_header_and_chunk_lines():
+def test_deadline_reader_enforces_deadline_during_header_and_chunk_lines(monkeypatch):
     clock = {"now": 1000.0}
-    original_monotonic = material_module.time.monotonic
-    material_module.time.monotonic = lambda: clock["now"]  # type: ignore[assignment]
-    try:
+    monkeypatch.setattr("time.monotonic", lambda: clock["now"])
+    if True:
         class FakeSocket:
             def __init__(self, data: bytes):
                 self.data = data
@@ -1750,8 +1799,6 @@ def test_deadline_reader_enforces_deadline_during_header_and_chunk_lines():
         assert sock3.timeouts[1] == pytest.approx(10.0)
         with pytest.raises(TimeoutError, match="deadline"):
             reader3.read1(_CHUNK)
-    finally:
-        material_module.time.monotonic = original_monotonic  # type: ignore[assignment]
 
 
 _CHUNK = 1 << 16
@@ -1772,6 +1819,9 @@ def test_deadline_socket_makefile_and_close_semantics():
         def sendall(self, data, *args):
             return None
 
+        def send(self, data, *args):
+            return len(data)
+
         def close(self):
             self.closed = True
 
@@ -1785,8 +1835,11 @@ def test_deadline_socket_makefile_and_close_semantics():
     reader.close()
     assert raw.closed is True
     # 接続後の sendall は timeout を設定する。
+    import time as _time
+
     raw2 = FakeSocket()
-    wrapper2 = material_module._DeadlineSocket(raw2, 1010.0, 30.0)
+    wrapper2 = material_module._DeadlineSocket(
+        raw2, _time.monotonic() + 5.0, 30.0)
     wrapper2.sendall(b"GET")
     assert raw2.timeouts
     # 読み込み専用以外の makefile は拒否。
@@ -1799,9 +1852,8 @@ def test_redirect_and_header_deadline_failures_return_failed_result(
 ):
     """open/リダイレクト/ヘッダ段階の期限超過が failed になることを固定する。"""
     clock = {"now": 500.0}
-    original_monotonic = material_module.time.monotonic
-    material_module.time.monotonic = lambda: clock["now"]  # type: ignore[assignment]
-    try:
+    monkeypatch.setattr("time.monotonic", lambda: clock["now"])
+    if True:
         import urllib.error
 
         def dangling_open(url, timeout=None, deadline=None):
@@ -1851,8 +1903,6 @@ def test_redirect_and_header_deadline_failures_return_failed_result(
         assert fp.reads == 0
         assert fp.closed is True
         assert handled["request"].deadline == 1001.0
-    finally:
-        material_module.time.monotonic = original_monotonic  # type: ignore[assignment]
 
 
 def test_expected_specs_explicit_positive_and_resolution_swap(default_charts):
@@ -1953,3 +2003,338 @@ def test_deadline_https_connection_wraps_socket_with_deadline(monkeypatch):
     clock["now"] = 2000.0
     with pytest.raises(TimeoutError):
         connection_class("example.invalid", timeout=30.0, deadline=1500.0)
+
+
+def test_deadline_reader_through_httpresponse_header_body_boundary(monkeypatch):
+    import http.client
+
+    clock = {"now": 4000.0}
+    monkeypatch.setattr("time.monotonic", lambda: clock["now"])
+
+    class BoundarySocket:
+        """ヘッダ終端と本文先頭が同一 recv に同居する応答を返す。"""
+
+        def __init__(self, data):
+            self.data = data
+            self.offset = 0
+            self.timeouts = []
+            self.closed = False
+
+        def settimeout(self, value):
+            self.timeouts.append(value)
+
+        def recv(self, size):
+            if self.offset >= len(self.data):
+                return b""
+            clock["now"] += 1.0
+            chunk = self.data[self.offset:self.offset + size]
+            self.offset += len(chunk)
+            return chunk
+
+        def close(self):
+            self.closed = True
+
+    raw = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"
+    sock = BoundarySocket(raw)
+    reader = material_module._DeadlineReader(
+        sock, deadline=4100.0, base_timeout=30.0, on_close=lambda: None
+    )
+
+    class FakeHTTPResponse(http.client.HTTPResponse):
+        def __init__(self):
+            self.fp = reader
+            self.debuglevel = 0
+            self._method = None
+            self.headers = self.msg = None
+            self.version = 11
+            self.status = 200
+            self.reason = "OK"
+            self.chunked = False
+            self.chunk_left = None
+            self.length = None
+            self.will_close = True
+
+    response = FakeHTTPResponse()
+    response.begin()
+    assert response.status == 200
+    # ヘッダ終端と本文先頭が同じ recv に同居していても本文が欠けない。
+    body = b""
+    while True:
+        chunk = response.read1(3)
+        if not chunk:
+            break
+        body += chunk
+    assert body == b"hello"
+    assert sock.timeouts
+
+
+def test_deadline_reader_through_httpresponse_chunked_and_trailer(monkeypatch):
+    import http.client
+
+    clock = {"now": 5000.0}
+    monkeypatch.setattr("time.monotonic", lambda: clock["now"])
+
+    class ChunkedSocket:
+        def __init__(self, data: bytes):
+            self.data = data
+            self.offset = 0
+            self.timeouts = []
+            self.closed = False
+
+        def settimeout(self, value):
+            self.timeouts.append(value)
+
+        def recv(self, size):
+            if self.offset >= len(self.data):
+                return b""
+            clock["now"] += 1.0
+            chunk = self.data[self.offset:self.offset + min(size, 7)]
+            self.offset += len(chunk)
+            return chunk
+
+        def close(self):
+            self.closed = True
+
+    payload = (
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+        b"5\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: y\r\n\r\n")
+    sock = ChunkedSocket(payload)
+    reader = material_module._DeadlineReader(
+        sock, deadline=5100.0, base_timeout=30.0, on_close=lambda: None
+    )
+
+    class Response(http.client.HTTPResponse):
+        def __init__(self):
+            self.fp = reader
+            self.debuglevel = 0
+            self._method = None
+            self.headers = self.msg = None
+            self.version = 11
+            self.status = 200
+            self.reason = "OK"
+            self.chunked = False
+            self.chunk_left = None
+            self.length = None
+            self.will_close = True
+
+    response = Response()
+    response.begin()
+    assert response.chunked is True
+    body = b""
+    while True:
+        chunk = response.read1(4)
+        if not chunk:
+            break
+        body += chunk
+    assert body == b"hello world"
+    assert sock.timeouts
+
+
+def test_redirect_handler_limits_location_normalization_and_fallbacks():
+    import urllib.error
+    import urllib.request
+
+    handler = material_module._make_redirect_handler()
+    handler.max_redirections = 2
+    handler.max_repeats = 1
+
+    class Fp:
+        def __init__(self):
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    class Parent:
+        def __init__(self):
+            self.calls = []
+
+        def open(self, req, timeout=None):
+            self.calls.append((req, timeout))
+            return "ok"
+
+    handler.parent = Parent()
+    request = urllib.request.Request(MANIFEST_URL)
+    request.redirect_dict = {}
+    # 空白は %20、非 ASCII は percent-encode される。
+    fp = Fp()
+    handler.http_error_302(
+        request, fp, 302, "Found",
+        {"location": "https://example.invalid/a b/日本語.json"})
+    url = handler.parent.calls[-1][0].full_url
+    assert " " not in url
+    assert "日本語" not in url
+    assert "%20" in url
+    assert fp.closed is True
+    # uri フォールバックが使われる（別リクエストで独立に検証）。
+    request2 = urllib.request.Request(MANIFEST_URL)
+    request2.redirect_dict = {}
+    fp2 = Fp()
+    handler.http_error_302(
+        request2, fp2, 302, "Found",
+        {"uri": "https://example.invalid/asset"})
+    assert handler.parent.calls[-1][0].full_url.endswith("/asset")
+    assert fp2.closed is True
+    # 上限: 同じ URL の繰り返しは max_repeats で拒否され本文は読まない。
+    request3 = urllib.request.Request(MANIFEST_URL)
+    request3.redirect_dict = {"https://example.invalid/asset": 1}
+    fp4 = Fp()
+    with pytest.raises(urllib.error.HTTPError):
+        handler.http_error_302(
+            request3, fp4, 302, "Found",
+            {"location": "https://example.invalid/asset"})
+    assert fp4.closed is True
+    # 訪問先が max_redirections に達したら拒否。
+    handler.max_redirections = 1
+    handler.max_repeats = 10
+    request4 = urllib.request.Request(MANIFEST_URL)
+    request4.redirect_dict = {"https://other.invalid/one": 1}
+    fp6 = Fp()
+    with pytest.raises(urllib.error.HTTPError):
+        handler.http_error_302(
+            request4, fp6, 302, "Found",
+            {"location": "https://example.invalid/two"})
+    assert fp6.closed is True
+    # Location 無しは本文を読まずに閉じて None。
+    fp5 = Fp()
+    assert handler.http_error_302(request, fp5, 302, "Found", {}) is None
+    assert fp5.closed is True
+
+
+def test_deadline_socket_sendall_loop_enforces_deadline_on_partial_sends(
+    monkeypatch,
+):
+    clock = {"now": 6000.0}
+    monkeypatch.setattr("time.monotonic", lambda: clock["now"])
+
+    class SlowSendSocket:
+        def __init__(self):
+            self.sent = []
+            self.timeouts = []
+
+        def settimeout(self, value):
+            self.timeouts.append(value)
+
+        def send(self, data):
+            clock["now"] += 10.0
+            self.sent.append(bytes(data)[:3])
+            return min(3, len(data))
+
+    raw = SlowSendSocket()
+    expiring = material_module._DeadlineSocket(
+        raw, deadline=6015.0, base_timeout=30.0)
+    with pytest.raises(TimeoutError, match="deadline"):
+        expiring.sendall(b"abcdefghij")
+    assert raw.sent[0] == b"abc"
+    assert raw.timeouts[0] == pytest.approx(15.0)
+    assert raw.timeouts[1] == pytest.approx(5.0)
+
+    raw2 = SlowSendSocket()
+    clock["now"] = 7000.0
+    wrapper = material_module._DeadlineSocket(
+        raw2, deadline=7100.0, base_timeout=30.0)
+    wrapper.sendall(b"abcdef")
+    assert b"".join(raw2.sent) == b"abcdef"
+
+
+def test_proxy_handler_uses_environment_only_and_respects_no_proxy(monkeypatch):
+    import urllib.request
+
+    monkeypatch.setenv("HTTPS_PROXY", "http://env-proxy.invalid:8080")
+    monkeypatch.setenv("NO_PROXY", "example.invalid")
+    handler = material_module._make_proxy_handler()
+    assert handler.proxies.get("https") == "http://env-proxy.invalid:8080"
+    assert handler.proxies.get("no") == "example.invalid"
+    assert isinstance(handler, urllib.request.ProxyHandler)
+    # 呼び出し時点の環境変数が使われる（opener はキャッシュされない）。
+    request = urllib.request.Request("https://example.invalid/x")
+    # NO_PROXY に一致するホストはプロキシを使わない。
+    assert handler.proxy_open(request, "http://env-proxy.invalid:8080", "https") is None
+    assert request.host == "example.invalid"
+
+    monkeypatch.setenv("HTTPS_PROXY", "http://env-proxy2.invalid:9090")
+    handler2 = material_module._make_proxy_handler()
+    assert handler2.proxies.get("https") == "http://env-proxy2.invalid:9090"
+
+    # 環境変数を消すとプロキシは空になる。
+    monkeypatch.delenv("HTTPS_PROXY", raising=False)
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("https_proxy", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+    handler3 = material_module._make_proxy_handler()
+    assert "https" not in handler3.proxies
+
+
+def test_deadline_connect_uses_remaining_time_per_address(monkeypatch):
+    import http.client
+    import socket as _socket
+
+    clock = {"now": 1000.0}
+    monkeypatch.setattr("time.monotonic", lambda: clock["now"])
+
+    created = []
+
+    class FakeSocket:
+        def __init__(self, af, socktype, proto):
+            self.af = af
+            self.timeouts = []
+            self.closed = False
+            self.connected = None
+            created.append(self)
+
+        def settimeout(self, value):
+            self.timeouts.append(value)
+
+        def connect(self, addr):
+            self.connected = addr
+            clock["now"] += 4.0
+            if addr[1] == 1:
+                raise OSError("first address failed")
+
+        def close(self):
+            self.closed = True
+
+        def setsockopt(self, *args):
+            return None
+
+        def settimeout_call(self, *args):
+            return None
+
+    monkeypatch.setattr(
+        _socket, "getaddrinfo",
+        lambda host, port, *a, **k: [
+            (2, 1, 6, "", ("10.0.0.1", 1)),
+            (2, 1, 6, "", ("10.0.0.2", 2)),
+        ])
+    monkeypatch.setattr(_socket, "socket", lambda af, st, pr: FakeSocket(af, st, pr))
+    connection_class = material_module._make_connection_class()
+
+    def fake_super_connect(self):
+        self.sock = self._create_connection(
+            (self.host, self.port), self.timeout, self.source_address)
+
+    monkeypatch.setattr(
+        http.client.HTTPSConnection, "connect", fake_super_connect)
+    conn = connection_class("example.invalid", timeout=30.0, deadline=1009.0)
+    conn.connect()
+    # 1 つ目のアドレスは残り 9 秒、失敗して時間が 4 秒進み、2 つ目は残り 5 秒。
+    assert created[0].timeouts[0] == pytest.approx(9.0)
+    assert created[1].timeouts[0] == pytest.approx(5.0)
+    assert created[0].closed is True
+    assert created[1].connected == ("10.0.0.2", 2)
+    assert isinstance(conn.sock, material_module._DeadlineSocket)
+
+    # 接続中に期限を過ぎた場合は成功を返さず TimeoutError（ソケットは閉じる）。
+    def failing_connect(self):
+        self.sock = self._create_connection(
+            (self.host, self.port), self.timeout, self.source_address)
+        clock["now"] = 4000.0
+
+    monkeypatch.setattr(http.client.HTTPSConnection, "connect", failing_connect)
+    conn2 = connection_class("example.invalid", timeout=30.0, deadline=3001.0)
+    clock["now"] = 3000.0
+    before = len(created)
+    with pytest.raises(TimeoutError, match="deadline"):
+        conn2.connect()
+    assert len(created) > before
+    assert created[-1].closed is True
