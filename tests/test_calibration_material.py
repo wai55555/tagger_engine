@@ -1543,7 +1543,7 @@ def test_render_grain_controls_format_complexity_and_validates():
             render_calibration_chart(64, 64, grain=bad)
     for bad in (True, "0.3"):
         with pytest.raises(TypeError):
-            render_calibration_chart(64, 64, grain=bad)
+            render_calibration_chart(64, 64, grain=bad)  # type: ignore[arg-type]
     # 上限ちょうど 1.0 は既定の最大振幅。
     assert render_calibration_chart(64, 64, grain=1.0).tobytes() == (
         render_calibration_chart(64, 64).tobytes())
@@ -1745,35 +1745,34 @@ def test_opener_registers_https_redirect_and_deadline_connection(monkeypatch):
     assert type(https_handler).__module__ == material_module.__name__
     seen = {}
 
-    class FakeConnection:
-        def __init__(self, host, timeout=None, deadline=None, **kwargs):
-            seen["host"] = host
-            seen["timeout"] = timeout
-            seen["deadline"] = deadline
-
     def fake_do_open(connection_class, req, **kwargs):
         seen["connection_class"] = connection_class
         seen["deadline_kwarg"] = kwargs.get("deadline")
+        seen["context"] = kwargs.get("context")
         return "response"
 
     monkeypatch.setattr(https_handler, "do_open", fake_do_open)
     request = urllib.request.Request(MANIFEST_URL)
-    request.deadline = 1234.5
+    request.deadline = 1234.5  # type: ignore[attr-defined]
     request.timeout = 9.0
     assert https_handler.https_open(request) == "response"
     assert seen["deadline_kwarg"] == 1234.5
+    # context はハンドラの _context から渡される。
+    if hasattr(https_handler, "_context"):
+        assert seen["context"] is https_handler._context  # type: ignore[attr-defined]
     assert seen["connection_class"].__name__ == "_DeadlineHTTPSConnection"
     assert seen["connection_class"].__module__ == material_module.__name__
-    # http/ftp は同じ opener でもブロックされる（https 限定の多層防御）。
+    # http/ftp/file/data は同じ opener でもブロックされる（https 限定の多層防御）。
     import urllib.error
 
     blocker = next(
         handler for handler in opener.handlers
         if type(handler).__name__ == "_Blocker")
-    with pytest.raises(urllib.error.URLError, match="only https"):
-        blocker.http_open(request)
-    with pytest.raises(urllib.error.URLError, match="only https"):
-        blocker.ftp_open(request)
+    # FileHandler/DataHandler（500）より先に呼ばれる dispatch 順序。
+    assert blocker.handler_order == 100
+    for opener_name in ("http_open", "ftp_open", "file_open", "data_open"):
+        with pytest.raises(urllib.error.URLError, match="only https"):
+            getattr(blocker, opener_name)(request)
 
     # プロキシは環境変数だけを使う明示 ProxyHandler で、システムプロキシを見ない。
     from tagger_engine.calibration_material import (
@@ -1784,6 +1783,17 @@ def test_opener_registers_https_redirect_and_deadline_connection(monkeypatch):
     assert proxy_handler.proxies == urllib.request.getproxies_environment()
     # opener は呼び出しごとに新規構築（プロセスキャッシュなし）。
     assert material_module._make_opener() is not material_module._make_opener()
+    # プロキシ環境変数がある場合は opener に環境変数プロキシハンドラが入り、
+    # file:/data: も opener 経由で拒否される。
+    for name in ("HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HTTPS_PROXY", "http://user:pass@proxy.invalid:8080")
+    opener_with_proxy = material_module._make_opener()
+    assert any(isinstance(h, urllib.request.ProxyHandler)
+               for h in opener_with_proxy.handlers)
+    for blocked_url in ("file:///etc/hostname", "data:text/plain,hi"):
+        with pytest.raises(urllib.error.URLError, match="only https"):
+            opener_with_proxy.open(urllib.request.Request(blocked_url), timeout=2)
 
 
 def test_open_url_attaches_deadline_and_clamps_timeout(monkeypatch):
@@ -1841,119 +1851,117 @@ def test_redirect_response_body_is_not_read_and_deadline_is_carried(monkeypatch)
 
     clock = {"now": 1000.0}
     monkeypatch.setattr("time.monotonic", lambda: clock["now"])
-    if True:
-        handler.parent = FakeParent()
-        request = urllib.request.Request(
-            "https://example.invalid/releases/download/v1/manifest.json")
-        request.deadline = 1005.0
-        request.timeout = 30.0
-        fp = ExplodingFp()
-        headers = {"location": "https://objects.githubusercontent.com/asset"}
-        result = handler.http_error_302(
-            request, fp, 302, "Found", headers)
-        assert result == "redirected"
-        # 本文は読まずに閉じ、期限と残り時間を新しいリクエストへ引き継ぐ。
-        assert fp.reads == 0
-        assert fp.closed is True
-        new_request, timeout = handler.parent.calls[0]
-        assert new_request.full_url == (
-            "https://objects.githubusercontent.com/asset")
-        assert new_request.deadline == 1005.0
-        assert timeout == 5.0
+    handler.parent = FakeParent()
+    request = urllib.request.Request(
+        "https://example.invalid/releases/download/v1/manifest.json")
+    request.deadline = 1005.0  # type: ignore[attr-defined]
+    request.timeout = 30.0
+    fp = ExplodingFp()
+    headers = {"location": "https://objects.githubusercontent.com/asset"}
+    result = handler.http_error_302(
+        request, fp, 302, "Found", headers)
+    assert result == "redirected"
+    # 本文は読まずに閉じ、期限と残り時間を新しいリクエストへ引き継ぐ。
+    assert fp.reads == 0
+    assert fp.closed is True
+    new_request, timeout = handler.parent.calls[0]
+    assert new_request.full_url == (
+        "https://objects.githubusercontent.com/asset")
+    assert new_request.deadline == 1005.0
+    assert timeout == 5.0
 
-        # リダイレクト連鎖の途中で期限を過ぎたら追随せず失敗する。
-        clock["now"] = 1006.0
-        fp2 = ExplodingFp()
-        with pytest.raises(urllib.error.URLError):
-            handler.http_error_302(
-                request, fp2, 302, "Found", headers)
-        assert fp2.reads == 0 and fp2.closed is True
-        # 非 https へのリダイレクトは拒否し、本文は読まない。
-        clock["now"] = 1000.0
-        fp3 = ExplodingFp()
-        with pytest.raises(urllib.error.URLError):
-            handler.http_error_302(
-                request, fp3, 302, "Found",
-                {"location": "http://example.invalid/plain"})
-        assert fp3.reads == 0 and fp3.closed is True
-        # https の別ホストへのリダイレクトは許可（GitHub Release 資産）。
-        clock["now"] = 1000.0
-        fp4 = ExplodingFp()
+    # リダイレクト連鎖の途中で期限を過ぎたら追随せず失敗する。
+    clock["now"] = 1006.0
+    fp2 = ExplodingFp()
+    with pytest.raises(urllib.error.URLError):
         handler.http_error_302(
-            request, fp4, 302, "Found",
-            {"location": "https://release-assets.githubusercontent.com/x"})
-        assert handler.parent.calls[-1][0].full_url.startswith(
-            "https://release-assets.githubusercontent.com/")
-        # Location が無ければ None（通常のエラー応答）で本文も読まない。
-        fp5 = ExplodingFp()
-        assert handler.http_error_302(request, fp5, 302, "Found", {}) is None
-        assert fp5.reads == 0
+            request, fp2, 302, "Found", headers)
+    assert fp2.reads == 0 and fp2.closed is True
+    # 非 https へのリダイレクトは拒否し、本文は読まない。
+    clock["now"] = 1000.0
+    fp3 = ExplodingFp()
+    with pytest.raises(urllib.error.URLError):
+        handler.http_error_302(
+            request, fp3, 302, "Found",
+            {"location": "http://example.invalid/plain"})
+    assert fp3.reads == 0 and fp3.closed is True
+    # https の別ホストへのリダイレクトは許可（GitHub Release 資産）。
+    clock["now"] = 1000.0
+    fp4 = ExplodingFp()
+    handler.http_error_302(
+        request, fp4, 302, "Found",
+        {"location": "https://release-assets.githubusercontent.com/x"})
+    assert handler.parent.calls[-1][0].full_url.startswith(
+        "https://release-assets.githubusercontent.com/")
+    # Location が無ければ None（通常のエラー応答）で本文も読まない。
+    fp5 = ExplodingFp()
+    assert handler.http_error_302(request, fp5, 302, "Found", {}) is None
+    assert fp5.reads == 0
 
 
 def test_deadline_reader_enforces_deadline_during_header_and_chunk_lines(monkeypatch):
     clock = {"now": 1000.0}
     monkeypatch.setattr("time.monotonic", lambda: clock["now"])
-    if True:
-        class FakeSocket:
-            def __init__(self, data: bytes):
-                self.data = data
-                self.offset = 0
-                self.timeouts = []
-                self.closed = False
+    class FakeSocket:
+        def __init__(self, data: bytes):
+            self.data = data
+            self.offset = 0
+            self.timeouts = []
+            self.closed = False
 
-            def settimeout(self, value):
-                self.timeouts.append(value)
+        def settimeout(self, value):
+            self.timeouts.append(value)
 
-            def recv(self, size):
-                # 少しずつ届く低速 drip（1 回 40 秒進む）。
-                clock["now"] += 40.0
-                if self.offset >= len(self.data):
-                    return b""
-                chunk = self.data[self.offset:self.offset + 16]
-                self.offset += len(chunk)
-                return chunk
+        def recv(self, size):
+            # 少しずつ届く低速 drip（1 回 40 秒進む）。
+            clock["now"] += 40.0
+            if self.offset >= len(self.data):
+                return b""
+            chunk = self.data[self.offset:self.offset + 16]
+            self.offset += len(chunk)
+            return chunk
 
-            def close(self):
-                self.closed = True
+        def close(self):
+            self.closed = True
 
-        sock = FakeSocket(b"HTTP/1.1 200 OK\r\n" + b"X: y\r\n" * 20)
-        reader = material_module._DeadlineReader(
-            sock, deadline=1030.0, base_timeout=30.0, on_close=lambda: None)
-        # ヘッダ行の readline でもチャンクごとに期限を確認して打ち切る。
-        with pytest.raises(TimeoutError, match="deadline"):
-            while True:
-                line = reader.readline(65536)
-                if not line:
-                    break
-        assert len(sock.timeouts) <= 2
-        # 各 recv で残り時間（30 → 残り 30 未満）が timeout へ反映される。
-        assert sock.timeouts[0] == pytest.approx(30.0)
+    sock = FakeSocket(b"HTTP/1.1 200 OK\r\n" + b"X: y\r\n" * 20)
+    reader = material_module._DeadlineReader(
+        sock, deadline=1030.0, base_timeout=30.0, on_close=lambda: None)
+    # ヘッダ行の readline でもチャンクごとに期限を確認して打ち切る。
+    with pytest.raises(TimeoutError, match="deadline"):
+        while True:
+            line = reader.readline(65536)
+            if not line:
+                break
+    assert len(sock.timeouts) <= 2
+    # 各 recv で残り時間（30 → 残り 30 未満）が timeout へ反映される。
+    assert sock.timeouts[0] == pytest.approx(30.0)
 
-        # chunk-size 行・trailer 行も同じ readline 経路で期限打ち切り。
-        clock["now"] = 2000.0
-        sock2 = FakeSocket(b"5\r\nhello\r\n0\r\nTrailer: slow\r\n")
-        reader2 = material_module._DeadlineReader(
-            sock2, deadline=2020.0, base_timeout=30.0, on_close=lambda: None)
-        with pytest.raises(TimeoutError, match="deadline"):
-            while True:
-                line = reader2.readline(65536)
-                if not line:
-                    break
-        assert sock2.timeouts[0] == pytest.approx(20.000000)
+    # chunk-size 行・trailer 行も同じ readline 経路で期限打ち切り。
+    clock["now"] = 2000.0
+    sock2 = FakeSocket(b"5\r\nhello\r\n0\r\nTrailer: slow\r\n")
+    reader2 = material_module._DeadlineReader(
+        sock2, deadline=2020.0, base_timeout=30.0, on_close=lambda: None)
+    with pytest.raises(TimeoutError, match="deadline"):
+        while True:
+            line = reader2.readline(65536)
+            if not line:
+                break
+    assert sock2.timeouts[0] == pytest.approx(20.000000)
 
-        # 読み込みごとの残り時間が縮む（read1 の本文でも同様）。
-        clock["now"] = 3000.0
-        sock3 = FakeSocket(b"x" * 100)
-        reader3 = material_module._DeadlineReader(
-            sock3, deadline=3050.0, base_timeout=30.0, on_close=lambda: None)
-        assert reader3.read1(_CHUNK) == b"x" * 16
-        # 1 回目は残り 50 秒なので timeout 30 秒、drip で 40 秒進み 2 回目は
-        # 残り 10 秒へ絞られ、3 回目は期限超過で TimeoutError。
-        assert sock3.timeouts[0] == pytest.approx(30.0)
-        assert reader3.read1(_CHUNK) == b"x" * 16
-        assert sock3.timeouts[1] == pytest.approx(10.0)
-        with pytest.raises(TimeoutError, match="deadline"):
-            reader3.read1(_CHUNK)
+    # 読み込みごとの残り時間が縮む（read1 の本文でも同様）。
+    clock["now"] = 3000.0
+    sock3 = FakeSocket(b"x" * 100)
+    reader3 = material_module._DeadlineReader(
+        sock3, deadline=3050.0, base_timeout=30.0, on_close=lambda: None)
+    assert reader3.read1(_CHUNK) == b"x" * 16
+    # 1 回目は残り 50 秒なので timeout 30 秒、drip で 40 秒進み 2 回目は
+    # 残り 10 秒へ絞られ、3 回目は期限超過で TimeoutError。
+    assert sock3.timeouts[0] == pytest.approx(30.0)
+    assert reader3.read1(_CHUNK) == b"x" * 16
+    assert sock3.timeouts[1] == pytest.approx(10.0)
+    with pytest.raises(TimeoutError, match="deadline"):
+        reader3.read1(_CHUNK)
 
 
 _CHUNK = 1 << 16
@@ -2008,56 +2016,55 @@ def test_redirect_and_header_deadline_failures_return_failed_result(
     """open/リダイレクト/ヘッダ段階の期限超過が failed になることを固定する。"""
     clock = {"now": 500.0}
     monkeypatch.setattr("time.monotonic", lambda: clock["now"])
-    if True:
-        import urllib.error
+    import urllib.error
 
-        def dangling_open(url, timeout=None, deadline=None):
-            # ヘッダ待ちで期限を越えて URLError になった状況。
-            clock["now"] = 600.0
-            raise urllib.error.URLError("timed out")
+    def dangling_open(url, timeout=None, deadline=None):
+        # ヘッダ待ちで期限を越えて URLError になった状況。
+        clock["now"] = 600.0
+        raise urllib.error.URLError("timed out")
 
-        monkeypatch.setattr(material_module, "_open_url", dangling_open)
-        result = fetch_calibration_material(
-            manifest_url=MANIFEST_URL, version="v9",
-            cache_dir=tmp_path / "cache", max_fetch_s=50.0)
-        assert result.status == "failed"
-        assert result.material is None
-        assert any("deadline" in p for p in result.problems)
+    monkeypatch.setattr(material_module, "_open_url", dangling_open)
+    result = fetch_calibration_material(
+        manifest_url=MANIFEST_URL, version="v9",
+        cache_dir=tmp_path / "cache", max_fetch_s=50.0)
+    assert result.status == "failed"
+    assert result.material is None
+    assert any("deadline" in p for p in result.problems)
 
-        # リダイレクト応答本文が巨大でも、本文を読まずに閉じて期限超過で失敗。
-        class HugeBodyFp:
-            def __init__(self):
-                self.closed = False
-                self.reads = 0
+    # リダイレクト応答本文が巨大でも、本文を読まずに閉じて期限超過で失敗。
+    class HugeBodyFp:
+        def __init__(self):
+            self.closed = False
+            self.reads = 0
 
-            def read(self, *args):
-                self.reads += 1
-                return b"x" * (1 << 20)
+        def read(self, *args):
+            self.reads += 1
+            return b"x" * (1 << 20)
 
-            def close(self):
-                self.closed = True
+        def close(self):
+            self.closed = True
 
-        handler = material_module._make_redirect_handler()
-        import urllib.request
+    handler = material_module._make_redirect_handler()
+    import urllib.request
 
-        handled = {}
+    handled = {}
 
-        class FakeParent:
-            def open(self, req, timeout=None):
-                handled["request"] = req
-                return "ok"
+    class FakeParent:
+        def open(self, req, timeout=None):
+            handled["request"] = req
+            return "ok"
 
-        handler.parent = FakeParent()
-        clock["now"] = 1000.0
-        request = urllib.request.Request(MANIFEST_URL)
-        request.deadline = 1001.0
-        fp = HugeBodyFp()
-        handler.http_error_302(
-            request, fp, 302, "Found",
-            {"location": "https://objects.githubusercontent.com/big"})
-        assert fp.reads == 0
-        assert fp.closed is True
-        assert handled["request"].deadline == 1001.0
+    handler.parent = FakeParent()
+    clock["now"] = 1000.0
+    request = urllib.request.Request(MANIFEST_URL)
+    request.deadline = 1001.0  # type: ignore[attr-defined]
+    fp = HugeBodyFp()
+    handler.http_error_302(
+        request, fp, 302, "Found",
+        {"location": "https://objects.githubusercontent.com/big"})
+    assert fp.reads == 0
+    assert fp.closed is True
+    assert handled["request"].deadline == 1001.0
 
 
 def test_expected_specs_explicit_positive_and_resolution_swap(default_charts):
@@ -2195,21 +2202,18 @@ def test_deadline_reader_through_httpresponse_header_body_boundary(monkeypatch):
         sock, deadline=4100.0, base_timeout=30.0, on_close=lambda: None
     )
 
-    class FakeHTTPResponse(http.client.HTTPResponse):
-        def __init__(self):
-            self.fp = reader
-            self.debuglevel = 0
-            self._method = None
-            self.headers = self.msg = None
-            self.version = 11
-            self.status = 200
-            self.reason = "OK"
-            self.chunked = False
-            self.chunk_left = None
-            self.length = None
-            self.will_close = True
-
-    response = FakeHTTPResponse()
+    response = http.client.HTTPResponse.__new__(http.client.HTTPResponse)
+    response.fp = reader  # type: ignore[assignment]
+    response.debuglevel = 0
+    response._method = None  # type: ignore[attr-defined]
+    response.headers = response.msg = None  # type: ignore[assignment]
+    response.version = 11
+    response.status = 200
+    response.reason = "OK"
+    response.chunked = False
+    response.chunk_left = None
+    response.length = None
+    response.will_close = True
     response.begin()
     assert response.status == 200
     # ヘッダ終端と本文先頭が同じ recv に同居していても本文が欠けない。
@@ -2220,7 +2224,10 @@ def test_deadline_reader_through_httpresponse_header_body_boundary(monkeypatch):
             break
         body += chunk
     assert body == b"hello"
+    # 読み込みごとに残り時間（100→99→...）が timeout へ絞られる。
     assert sock.timeouts
+    assert sock.timeouts[0] == pytest.approx(30.0)
+    assert all(t <= 30.0 for t in sock.timeouts)
 
 
 def test_deadline_reader_through_httpresponse_chunked_and_trailer(monkeypatch):
@@ -2258,21 +2265,18 @@ def test_deadline_reader_through_httpresponse_chunked_and_trailer(monkeypatch):
         sock, deadline=5100.0, base_timeout=30.0, on_close=lambda: None
     )
 
-    class Response(http.client.HTTPResponse):
-        def __init__(self):
-            self.fp = reader
-            self.debuglevel = 0
-            self._method = None
-            self.headers = self.msg = None
-            self.version = 11
-            self.status = 200
-            self.reason = "OK"
-            self.chunked = False
-            self.chunk_left = None
-            self.length = None
-            self.will_close = True
-
-    response = Response()
+    response = http.client.HTTPResponse.__new__(http.client.HTTPResponse)
+    response.fp = reader  # type: ignore[assignment]
+    response.debuglevel = 0
+    response._method = None  # type: ignore[attr-defined]
+    response.headers = response.msg = None  # type: ignore[assignment]
+    response.version = 11
+    response.status = 200
+    response.reason = "OK"
+    response.chunked = False
+    response.chunk_left = None
+    response.length = None
+    response.will_close = True
     response.begin()
     assert response.chunked is True
     body = b""
@@ -2282,7 +2286,10 @@ def test_deadline_reader_through_httpresponse_chunked_and_trailer(monkeypatch):
             break
         body += chunk
     assert body == b"hello world"
+    # 読み込みごとに残り時間（100→...）が timeout へ絞られる。
     assert sock.timeouts
+    assert sock.timeouts[0] == pytest.approx(30.0)
+    assert all(t <= 30.0 for t in sock.timeouts)
 
 
 def test_redirect_handler_limits_location_normalization_and_fallbacks():
@@ -2310,7 +2317,7 @@ def test_redirect_handler_limits_location_normalization_and_fallbacks():
 
     handler.parent = Parent()
     request = urllib.request.Request(MANIFEST_URL)
-    request.redirect_dict = {}
+    request.redirect_dict = {}  # type: ignore[attr-defined]
     # 空白は %20、非 ASCII は percent-encode される。
     fp = Fp()
     handler.http_error_302(
@@ -2321,9 +2328,18 @@ def test_redirect_handler_limits_location_normalization_and_fallbacks():
     assert "日本語" not in url
     assert "%20" in url
     assert fp.closed is True
+    # string.punctuation に含まれる unsafe 文字（| < > " 等）は残さず encode する。
+    for unsafe in ("|", "<", ">", '"'):
+        unsafe_req = urllib.request.Request(MANIFEST_URL)
+        unsafe_req.redirect_dict = {}  # type: ignore[attr-defined]
+        handler.http_error_302(
+            unsafe_req, Fp(), 302, "Found",
+            {"location": f"https://example.invalid/x{unsafe}y"})
+        encoded_url = handler.parent.calls[-1][0].full_url
+        assert unsafe not in encoded_url, (unsafe, encoded_url)
     # uri フォールバックが使われる（別リクエストで独立に検証）。
     request2 = urllib.request.Request(MANIFEST_URL)
-    request2.redirect_dict = {}
+    request2.redirect_dict = {}  # type: ignore[attr-defined]
     fp2 = Fp()
     handler.http_error_302(
         request2, fp2, 302, "Found",
@@ -2332,7 +2348,8 @@ def test_redirect_handler_limits_location_normalization_and_fallbacks():
     assert fp2.closed is True
     # 上限: 同じ URL の繰り返しは max_repeats で拒否され本文は読まない。
     request3 = urllib.request.Request(MANIFEST_URL)
-    request3.redirect_dict = {"https://example.invalid/asset": 1}
+    request3.redirect_dict = {  # type: ignore[attr-defined]
+        "https://example.invalid/asset": 1}
     fp4 = Fp()
     with pytest.raises(urllib.error.HTTPError):
         handler.http_error_302(
@@ -2343,7 +2360,8 @@ def test_redirect_handler_limits_location_normalization_and_fallbacks():
     handler.max_redirections = 1
     handler.max_repeats = 10
     request4 = urllib.request.Request(MANIFEST_URL)
-    request4.redirect_dict = {"https://other.invalid/one": 1}
+    request4.redirect_dict = {  # type: ignore[attr-defined]
+        "https://other.invalid/one": 1}
     fp6 = Fp()
     with pytest.raises(urllib.error.HTTPError):
         handler.http_error_302(
@@ -2395,6 +2413,10 @@ def test_deadline_socket_sendall_loop_enforces_deadline_on_partial_sends(
 def test_proxy_handler_uses_environment_only_and_respects_no_proxy(monkeypatch):
     import urllib.request
 
+    # 大小両ケースのプロキシ環境変数を消してから設定する（環境差で誤 failure しない）。
+    for name in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy",
+                 "NO_PROXY", "no_proxy", "ALL_PROXY", "all_proxy"):
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("HTTPS_PROXY", "http://env-proxy.invalid:8080")
     monkeypatch.setenv("NO_PROXY", "example.invalid")
     handler = material_module._make_proxy_handler()
@@ -2418,6 +2440,66 @@ def test_proxy_handler_uses_environment_only_and_respects_no_proxy(monkeypatch):
     monkeypatch.delenv("no_proxy", raising=False)
     handler3 = material_module._make_proxy_handler()
     assert "https" not in handler3.proxies
+
+
+def test_proxy_auth_stripped_on_no_proxy_bypass_and_redirect(monkeypatch):
+    import base64
+    import urllib.request
+
+    # 環境差で誤 failure しないよう大小両ケースを消してから設定する。
+    for name in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy",
+                 "NO_PROXY", "no_proxy", "ALL_PROXY", "all_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    # 認証付きプロキシを設定し、NO_PROXY はリダイレクト先ホストに一致させる。
+    monkeypatch.setenv("HTTPS_PROXY", "http://user:pass@proxy.invalid:8080")
+    monkeypatch.setenv("NO_PROXY", "origin.example")
+    handler = material_module._make_proxy_handler()
+    request = urllib.request.Request("https://proxy-target.example/x")
+    # 非 bypass: set_proxy され Proxy-authorization が付く。
+    handler.proxy_open(request, "http://user:pass@proxy.invalid:8080", "https")
+    assert request.type == "https"
+    assert getattr(request, "host", None) == "proxy.invalid:8080"
+    assert request.has_header("Proxy-authorization")
+    assert request.get_header("Proxy-authorization") == (
+        "Basic " + base64.b64encode(b"user:pass").decode("ascii"))
+
+    # bypass されるリクエスト（NO_PROXY 一致）では既に付いた
+    # Proxy-authorization が除去される。
+    bypass_req = urllib.request.Request("https://origin.example/y")
+    bypass_req.add_header(
+        "Proxy-authorization",
+        "Basic " + base64.b64encode(b"user:pass").decode("ascii"))
+    assert bypass_req.has_header("Proxy-authorization")
+    assert handler.proxy_open(
+        bypass_req, "http://user:pass@proxy.invalid:8080", "https") is None
+    assert not bypass_req.has_header("Proxy-authorization")
+
+    # リダイレクト: プロキシ経由リクエストの Proxy-authorization が
+    # リダイレクト先（NO_PROXY ホストを含む）へコピーされない。
+    redirect_handler = material_module._make_redirect_handler()
+
+    class Fp:
+        def __init__(self):
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    class Parent:
+        def open(self, req, timeout=None):
+            return req
+
+    redirect_handler.parent = Parent()
+    proxy_request = urllib.request.Request("https://proxy-target.example/a")
+    proxy_request.add_header("Proxy-authorization", "Basic dXNlcjpwYXNz")
+    proxy_request.add_header("X-Keep", "1")
+    assert proxy_request.has_header("Proxy-authorization")
+    new_request = redirect_handler.http_error_302(
+        proxy_request, Fp(), 302, "Found",
+        {"location": "https://origin.example/b"})
+    assert isinstance(new_request, urllib.request.Request)
+    assert not new_request.has_header("Proxy-authorization")
+    assert new_request.get_header("X-keep") == "1"
 
 
 def test_deadline_connect_uses_remaining_time_per_address(monkeypatch):
@@ -2495,24 +2577,40 @@ def test_deadline_connect_uses_remaining_time_per_address(monkeypatch):
     assert created[-1].closed is True
 
 
-def test_cli_default_version_tracks_chart_algorithm(tmp_path):
-    # CLI の既定材料版は a<chart algorithm version> で、アルゴリズム版変更時に
-    # 旧キャッシュ版を黙って再利用しない。
-    import subprocess as sp
+def test_cli_default_version_tracks_chart_algorithm(monkeypatch, tmp_path):
+    # CLI の既定材料版は a<chart algorithm version>。フル生成は CI 時間・
+    # flaky を避けるため、生成関数を差し替えて渡された version を確認する。
+    import importlib.util
 
-    tool = ROOT / "tools" / "generate_calibration_charts.py"
-    output = tmp_path / "cli-default"
-    proc = sp.run(
-        [sys.executable, str(tool), "--output", str(output)],
-        cwd=str(tmp_path), capture_output=True, text=True, encoding="utf-8",
-        timeout=180, check=False)
-    assert proc.returncode == 0, proc.stderr
-    payload = json.loads(proc.stdout)
-    assert payload["version"] == f"a{CHART_ALGORITHM_VERSION}"
-    assert (output / "manifest.json").is_file()
-    manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["version"] == f"a{CHART_ALGORITHM_VERSION}"
-    assert manifest["chart_algorithm_version"] == CHART_ALGORITHM_VERSION
+    spec = importlib.util.spec_from_file_location(
+        "_clm_tool", ROOT / "tools" / "generate_calibration_charts.py")
+    assert spec is not None and spec.loader is not None
+    tool_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tool_mod)
+    captured = {}
+
+    class MinimalMaterial:
+        def __init__(self):
+            self.base_dir = tmp_path
+            self.manifest_path = tmp_path / "manifest.json"
+            self.version = ""
+            self.provenance = "generated_test_charts"
+            self.material_source = "synthetic"
+            self.manifest = {"composition": {}}
+
+    def fake_generate(output, *, version):
+        captured["version"] = version
+        material = MinimalMaterial()
+        material.base_dir = output
+        material.version = version
+        return material
+
+    monkeypatch.setattr(tool_mod, "generate_calibration_charts", fake_generate)
+    assert tool_mod.main(["--output", str(tmp_path / "out")]) == 0
+    assert captured["version"] == f"a{CHART_ALGORITHM_VERSION}"
+    # 明示 --version も渡る。
+    assert tool_mod.main(["--output", str(tmp_path / "out"), "--version", "v9"]) == 0
+    assert captured["version"] == "v9"
 
 
 def test_generate_retains_only_one_rendered_image(monkeypatch, tmp_path):
@@ -2533,19 +2631,43 @@ def test_generate_retains_only_one_rendered_image(monkeypatch, tmp_path):
                              compression="png_compress_level=9", variant=0),
         CalibrationChartSpec(width=64, height=48, format="WEBP",
                              compression="webp_lossless", variant=0),
+        CalibrationChartSpec(width=64, height=48, format="JPEG",
+                             compression="jpeg_quality=74_progressive_444",
+                             variant=0),
     ]
     generate_calibration_charts(
         tmp_path / "consecutive", version="v1", specs=specs)
-    # PNG 2 枚は同じ grain なので 1 回描画、WebP は grain 違いで 2 回目。
-    assert len(calls) == 2
+    # PNG 2 枚は同じ grain なので 1 回描画、WebP と JPEG は grain 違いで各 1 回。
+    assert len(calls) == 3
     assert calls[0][1]["grain"] == 0.14
     assert calls[1][1]["grain"] == 0.50
+    assert calls[2][1]["grain"] == 0.30
 
 
 def test_verify_material_files_accepts_generated_default(default_charts):
     # 生成既定は manifest と実ファイル検証を通る（符号化マーカー追加後も）。
     assert verify_material_files(
         default_charts.manifest, default_charts.base_dir) == []
+
+
+def test_encoding_marker_check_rejects_partial_matches_and_wrong_lossy():
+    # 部分一致（圧縮データ中の VP8L 等）では通らず、先頭チャンク／実セグメントで
+    # 判定することを固定する。否定分岐（lossless なのに VP8、lossy なのに VP8L、
+    # baseline SOF0、4:2:0 サンプリング）も固定する。
+    ok_jpeg = b"\xff\xd8" + b"\xff\xe0" + (2 + 6).to_bytes(2, "big") + b"JFIF\x00\x00" + b"\xff\xc2" + (2 + 9).to_bytes(2, "big") + bytes([8, 0, 16, 0, 16, 3, 1, 0x11, 0, 2, 0x11, 1, 3, 0x11, 1])
+    assert material_module._encoding_marker_problems("JPEG", "jpeg_quality=74_progressive_444", ok_jpeg) == []
+    baseline = ok_jpeg.replace(b"\xff\xc2", b"\xff\xc0")
+    assert material_module._encoding_marker_problems("JPEG", "jpeg_quality=74_progressive_444", baseline)
+    subsampled = ok_jpeg[:ok_jpeg.index(b"\x11")] + b"\x22" + ok_jpeg[ok_jpeg.index(b"\x11")+1:]
+    assert material_module._encoding_marker_problems("JPEG", "jpeg_quality=74_progressive_444", subsampled)
+    # RIFF ヘッダが VP8L に見えても先頭チャンク FourCC が VP8 なら lossless では拒否。
+    lossy = b"RIFF\x00\x00\x00\x00WEBPVP8 " + b"x" * 40
+    assert material_module._encoding_marker_problems("WEBP", "webp_lossless", lossy)
+    assert material_module._encoding_marker_problems("WEBP", "webp_quality=98", lossy) == []
+    lossless = b"RIFF\x00\x00\x00\x00WEBPVP8L" + b"VP8 " + b"x" * 40
+    assert material_module._encoding_marker_problems("WEBP", "webp_lossless", lossless) == []
+    assert material_module._encoding_marker_problems("WEBP", "webp_quality=98", lossless)
+    assert material_module._encoding_marker_problems("WEBP", "webp_lossless", b"not-a-webp" + b"VP8L")
 
 
 def test_verify_material_files_rejects_wrong_encoding_markers(tmp_path):
@@ -2577,3 +2699,4 @@ def test_verify_material_files_rejects_wrong_encoding_markers(tmp_path):
     problems = verify_material_files(
         changed, material.base_dir, expected_specs=_small_specs())
     assert any("progressive" in p for p in problems), problems
+

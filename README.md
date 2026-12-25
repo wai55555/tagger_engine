@@ -1271,7 +1271,11 @@ CHANGELOG entry.
   a manifest with version, file list, SHA256, sizes, formats, resolutions and
   compression settings (no timestamps). `material_manifest_problems` and
   `verify_material_files` validate the manifest, SHA256, regular files, format
-  and dimensions. `fetch_calibration_material` downloads from a Release asset
+  and dimensions; for generated_test_charts verification also checks encoding
+  markers directly from the bytes (JPEG frame header segment must be progressive
+  SOF2 with 4:4:4 sampling; WebP first chunk FourCC must be VP8L for lossless
+  and VP8 for lossy), and the manifest composition is pinned as documented
+  below. `fetch_calibration_material` downloads from a Release asset
   manifest URL only when explicitly called, verifies every downloaded file,
   caches under the version directory and never refetches the same version;
   corruption, hash/size mismatch, offline or fetch failure returns status
@@ -1285,7 +1289,9 @@ CHANGELOG entry.
   [Calibration material (test charts)](#calibration-material-test-charts) for
   the composition table, deterministic design and the measured decode-cost
   result (per-format median ratios JPEG 0.97x / PNG 1.13-1.14x / WebP
-  0.99-1.01x, all within 0.8x-1.25x; equivalent per format and overall).
+  0.99-1.01x, all within 0.8x-1.25x; equivalent per format and overall, within
+  the scope of the fixed 88-image real set, charts/real ratio, ms/Mpx and the
+  measured environment described there).
 ### Not guaranteed
 
 - Any name not listed above. In particular `tagger_engine.text_io` as a whole,
@@ -2137,10 +2143,13 @@ and variants are shared across formats, but the pre-encoding pixels are NOT the
 same per format: the fine calibration-grain amplitude is format-specific (JPEG
 0.30, PNG 0.14, WebP 0.50) as the deterministic complexity control. Calling
 `render_calibration_chart` directly with its default `grain=1.0` does not match
-any format value in the material set, and `grain` scales only the fine
-full-frame noise (drawing step 5); the structural targets (color checker,
+any format value in the material set; `grain` must be in 0..1 (out-of-range or
+non-finite values raise ValueError, non-numbers raise TypeError), and `grain`
+scales only the fine
+full-frame noise (drawing step 5) that is added across the whole frame,
+including over the structural targets; the targets themselves (color checker,
 grayscale wedge, gradient, resolution wedges, Siemens star, compression texture,
-alignment bars) are unchanged. Compression is tuned per format to match real
+alignment bars) are not resized, moved or removed, only overlaid with noise. Compression is tuned per format to match real
 format-wise decode cost: JPEG uses progressive 4:4:4 at quality 74 and 78, PNG is
 lossless at compress_level 8 and 9, WebP is lossless (quality 80, method 4) and
 lossy quality 98. The manifest records the exact per-file SHA256, byte size,
@@ -2222,7 +2231,7 @@ tuned against this same real set, these ratios are not independent validation;
 re-measure against another real corpus for a different workload. The per-file
 mean/median time ratios (~1.45x) are higher than the per-megapixel ratios
 because the real set is dominated by 1100x606 images while the charts include
-larger resolutions (the 1600x1200 charts are 3.2 MP), i.e. a resolution-mix
+larger resolutions (the 1600x1200 charts are 1.92 MP), i.e. a resolution-mix
 difference, not a per-pixel cost difference. The "overall" row is total time
 divided by total pixels (not the median of per-file ratios); the five-run
 overall 1.14x figure is the median of per-run median ms/Mpx ratios, and the
@@ -2254,11 +2263,17 @@ fragment, and the default fetcher's opener also rejects redirects to any
 non-https URL (https-to-https redirects such as GitHub Release asset redirects
 are allowed). The opener is built per call (it does not call
 `urllib.request.install_opener()`, and there is no process-wide opener cache);
+its https-only blocker also rejects `file:` and `data:` URLs before the standard
+FileHandler/DataHandler can run (multi-layer defense);
 proxy settings are read from the environment variables at call time
 (`HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`, case-insensitive as in
 `urllib.request.getproxies_environment()`), and OS-level system proxies
 (Windows registry / macOS sysconf) and application-installed openers are not
-used. Changing proxy environment variables takes effect on the next fetch.
+used. The opener is rebuilt for each request (manifest and every file), so
+changing proxy environment variables takes effect from the next request (for
+example the next file in the same fetch), not only the next fetch call.
+`Proxy-authorization` credentials are stripped on NO_PROXY bypass and on every
+redirect request so proxy credentials never reach an origin server.
 Chart file names are safe ASCII names from the
 manifest joined to the manifest's base URL; manifest files may declare at most
 64 entries, 64 MiB per file and 256 MiB in total (`MAX_MATERIAL_FILES`,
@@ -2274,13 +2289,15 @@ recomputes the remaining time and sets the socket timeout to the smaller of the
 per-request timeout and the remaining time, reads with `read1` when available,
 and aborts with a deadline failure once the deadline has passed even for a slow
 drip response. Sending request bytes also recomputes the remaining time before
-each send. The connect stage (DNS resolution via `getaddrinfo`, TCP connect per
-resolved address, proxy CONNECT and TLS handshake) is bounded by setting the
-socket timeout to the remaining time before each address connect and before the
-handshake, but the wall-clock deadline is not re-enforced inside those blocking
-OS/TLS calls: a slow-drip DNS/TCP/CONNECT/TLS peer can block the calling thread
-past `max_fetch_s` (the deadline is checked again as soon as connect/handshake
-returns, so a past-deadline success is never returned). Redirect response
+each send. The connect stage is **not bounded** by the overall deadline. DNS resolution
+(`getaddrinfo`) has no timeout at all and can block indefinitely in the OS
+resolver. TCP connect per resolved address, proxy CONNECT and TLS handshake
+set the socket timeout to the remaining time before each address connect and
+before the handshake, but that is an inactivity timeout only: a slow-drip
+peer can reset it and block indefinitely, and the wall-clock deadline is not
+re-enforced inside those blocking OS/TLS calls. The deadline is checked again
+as soon as connect/handshake returns, so a past-deadline success is never
+returned, but the calling thread can block past `max_fetch_s`. Redirect response
 bodies are not read (the response file object is closed without reading); the
 only bytes retained are those already received in the same recv as the headers
 (at most 64 KiB), so a huge or slow redirect body is bounded and cannot exceed

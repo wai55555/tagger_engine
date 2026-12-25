@@ -138,16 +138,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   composition, documented in README.
   Retrieval enforces https-only manifest URLs (no query/fragment) and rejects
   redirects to non-https URLs in the default opener (https-to-https redirects
-  are allowed); the opener is built per call with an env-only ProxyHandler
+  are allowed) and its https-only blocker also rejects file:/data: URLs; the
+  opener is built per call with an env-only ProxyHandler
   (environment variables read at call time, no system proxies, no cache),
   safe ASCII file names, declared file count/file/total byte
   limits (64 files, 64 MiB per file, 256 MiB total), streaming abort on limit
   overflow, default timeouts (30 s per request, 300 s overall deadline) with
   the overall deadline enforced during redirects/headers/body reading
   (remaining time lowered into the response socket timeout per chunk, `read1`
-  where available, slow-drip bodies aborted at the deadline; connect-stage
-  DNS/TCP/CONNECT/TLS calls are bounded by per-stage socket timeout but not
-  re-enforced by wall clock inside the blocking calls), actual image decode verification
+  where available, slow-drip bodies aborted at the deadline; the connect stage
+  is not bounded by the overall deadline: DNS getaddrinfo has no timeout and
+  TCP/CONNECT/TLS use only an inactivity timeout that a slow-drip peer can
+  reset, so the calling thread can block indefinitely and the wall-clock
+  deadline is not re-enforced inside those blocking calls; a past-deadline
+  success is never returned), actual image decode verification
   (transcoded/truncated bodies rejected; 8192x8192 temporarily needs about
   201 MB of RGB pixels plus working memory, about 268 MB for RGBA/CMYK, plus
   retained compressed bytes up to the declared limits), per-version cache without
@@ -167,8 +171,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `render_calibration_chart(..., grain=<format grain>)`), and each compression
   label maps to an explicit save-parameter table (JPEG progressive + 4:4:4
   sampling, WebP VP8L lossless and VP8 lossy, PNG levels 8/9) with unknown
-  labels raising an error; grain is bounded to 0..1 (ValueError beyond) and only
-  the most recent rendered image is retained. The CLI default material version
+  labels raising an error; grain is bounded to 0..1 (ValueError for out-of-range
+  or non-finite values, TypeError for non-numbers) and only the most recent
+  rendered image is retained. `verify_material_files` also checks generated
+  chart encoding markers from the bytes (JPEG segment-scan SOF2 + 4:4:4
+  sampling, WebP first-chunk FourCC VP8L/VP8), and `material_manifest_problems`
+  pins the generated composition. The CLI default material version
   is `a<chart algorithm version>` (`a2`), so a new algorithm version does not
   reuse an old cache directory; changing the material version is documented.
   Decode-cost equivalence is explicitly scoped to the same fixed 88-image real
@@ -205,14 +213,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   すべて 0.8x〜1.25x 内です。想定ワークロードは形式構成の平均で効く前提である
   旨を README に明記しました。取得は manifest_url を https のみ（query/fragment
   なし）とし、既定 opener は https 以外へのリダイレクトも拒否（https→https は
-  許可）、ファイル名を安全な ASCII 名に限定し、宣言ファイル数・1ファイル・合計の
+  許可）、https 限定ブロッカーで file:/data: URL も拒否、ファイル名を安全な ASCII 名に限定し、宣言ファイル数・1ファイル・合計の
   上限（64 件・64 MiB・256 MiB）と読み込み中の上限打ち切り、既定 timeout（30
   秒／全体 300 秒）を追加。全体期限はリダイレクト・ヘッダ・本文の読み込み中に
   強制し、チャンクごとに残り時間を応答ソケットの timeout へ反映、可能なら
-  `read1` を使い、低速 drip でも期限超過で打ち切ります（接続段階の
-  DNS/TCP/CONNECT/TLS は段階ごとのソケット timeout で絞るが、ブロッキング呼び出し
-  内部で wall-clock 期限は再強制しません）。opener は呼び出しごとに構築し、環境変数
-  プロキシだけを呼び出し時に読む（システムプロキシ・キャッシュなし）。実際の画像デコード確認（切り詰め画像拒否、8192x8192
+  `read1` を使い、低速 drip でも期限超過で打ち切ります。接続段階は全体期限で有界
+  ではありません（DNS getaddrinfo は timeout なし、TCP/CONNECT/TLS は無通信 timeout
+  のみで低速 drip によりリセットされ無期限にブロックし得る。ブロッキング呼び出し
+  内部で wall-clock 期限は再強制しませんが、戻った直後の再確認で期限超過後の成功は
+  返しません）。opener はリクエストごとに構築し、環境変数プロキシだけを呼び出し時に
+  読む（システムプロキシ・キャッシュなし）。Proxy-authorization は NO_PROXY bypass と
+  リダイレクトで除去します。実際の画像デコード確認（transcoded/切り詰め画像の拒否、8192x8192
   は RGB 画素で約 201MB＋作業領域、RGBA/CMYK は約 268MB、取得中は宣言上限までの
   圧縮バイトも保持）も実施。版ごとにキャッシュして同じ版は再取得
   せず、失敗・破損・オフラインは material=None の失敗で較正を判定不能として表引き
@@ -226,7 +237,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   （PNG と WebP lossless の復号画素が形式別 grain 指定の
   `render_calibration_chart` と一致）、圧縮ラベルは明示保存対応表（JPEG は
   progressive・4:4:4、WebP は VP8L/VP8、PNG は level 8/9）で符号化し未知ラベルは
-  例外にします。grain は 0..1 に制限し、保持描画画像は直前の 1 枚だけにします。
+  例外にします。grain は 0..1 に制限し（範囲外・非有限は ValueError、非数値は
+  TypeError）、保持描画画像は直前の 1 枚だけにします。`verify_material_files` は
+  生成チャートの符号化マーカー（JPEG はセグメント走査で SOF2・4:4:4 サンプリング、
+  WebP は先頭チャンク FourCC の VP8L/VP8）もバイト列から検査し、
+  `material_manifest_problems` が生成構成を固定します。
   CLI の既定材料版を `a<チャートアルゴリズム版>`（現在 `a2`）にして新アルゴリズムで
   旧キャッシュ版を再利用しないようにし、材料版を上げる運用も文書化しました。
   デコードコスト同等の結論は同じ固定実画像 88 枚（JPEG 2 / WebP 4 / PNG 82）・

@@ -19,20 +19,27 @@
   再取得しない。取得・検証の所要時間は ``elapsed_s`` で別途返し、較正本体の
   予算には含めない。
 - 取得の信頼境界と上限: manifest_url は https のみ（query/fragment なし）で、
-  既定 fetcher は https 以外へのリダイレクトも拒否する。既定 opener は内部で
-  毎回構築し install_opener を使わない。プロキシは呼び出し時点の環境変数
+  既定 fetcher は https 以外へのリダイレクトも拒否し、https 限定ブロッカーで
+  `file:`・`data:` URL も拒否する。既定 opener は内部で毎回構築し
+  install_opener を使わない。プロキシは呼び出し時点の環境変数
   （`HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` 等、大小文字無視）だけを使い、OS の
   システムプロキシ設定（Windows レジストリ／macOS sysconf）やアプリ側で install
-  した opener は使わない（環境変数の変更は次回取得から反映される）。ファイル名は
-  マニフェスト側の安全な ASCII 名。ファイル数・1ファイル・合計の上限は宣言値と
-  本文の読み込み中に検査する（ヘッダ・リダイレクト応答のバイトは本文上限には
-  数えない）。既定 fetcher は接続ソケットを包んだ期限付きリーダでリダイレクト・
-  ヘッダ・chunk-size/trailer 行・本文の読み込みに残り時間を反映し、全体期限
-  （既定 300 秒）を強制する（1 リクエストの timeout 既定 30 秒）。DNS 解決と
-  OS の TCP 接続・プロキシ CONNECT・TLS ハンドシェイクは、開始時点の残り時間で
-  絞ったソケット timeout を使うが、低速 drip に対する wall-clock の全体期限は
-  強制しない（その境界は README 記載）。リダイレクト応答本文は読まずに閉じる
-  （ヘッダと同時に recv 済みの最大 64KiB のバッファ分だけは保持され得る）。
+  した opener は使わない（opener はリクエストごとに構築するため、環境変数の変更は
+  次のリクエスト＝同一取得内の次ファイルから反映される）。プロキシ認証情報
+  （Proxy-authorization）は NO_PROXY でバイパスするリクエストとリダイレクト先
+  リクエストから除去する。ファイル名はマニフェスト側の安全な ASCII 名。ファイル数・
+  1ファイル・合計の上限は宣言値と本文の読み込み中に検査する（ヘッダ・リダイレクト
+  応答のバイトは本文上限には数えない）。既定 fetcher は接続ソケットを包んだ
+  期限付きリーダでリダイレクト・ヘッダ・chunk-size/trailer 行・本文の読み込みに
+  残り時間を反映し、全体期限（既定 300 秒）を強制する（1 リクエストの timeout
+  既定 30 秒）。接続段階は全体期限で有界ではない: DNS 解決（getaddrinfo）には
+  timeout がなく OS リゾルバの待ちで無期限にブロックし得る。OS の TCP 接続・
+  プロキシ CONNECT・TLS ハンドシェイクは、開始前に残り時間で絞ったソケット
+  timeout を使うが、これは無通信 timeout であり、低速 drip の相手では timeout が
+  リセットされて無期限にブロックし得る（wall-clock の全体期限はそれらのブロッキング
+  呼び出しの内部では再強制しない。戻った直後に期限を再確認し、期限超過後の成功は
+  返さない）。リダイレクト応答本文は読まずに閉じる（ヘッダと同時に recv 済みの
+  最大 64KiB のバッファ分だけは保持され得る）。
   カスタム fetcher には timeout を渡さないため、期限管理は呼び出し側の責務。
   マニフェスト自体の署名検証は行わず、完全性はリリース資産の HTTPS 配信と
   SHA256 照合に依存する。検証時は画像を実デコードするため、8192x8192 のような
@@ -294,10 +301,12 @@ def render_calibration_chart(
     色チェッカー、グレースケール段階、カラーグラデーション、解像度ウェッジ、
     ジーメンススター、圧縮ストレステクスチャ、細かい較正グレイン、位置合わせバーを
     含む、較正専用と分かる構成のチャート。``grain`` は微細グレイン（工程 5 の
-    全面ノイズ）の振幅係数で、既定生成では形式別（JPEG 0.30 / PNG 0.14 /
-    WebP 0.50）に調整して形式別のデコードコストを実画像へ寄せる。関数の既定
-    ``grain=1.0`` は最大振幅で、既定材料セットのどの形式値とも一致しない。
-    ``grain`` は構造ターゲットの大きさを変えず、微細ノイズだけをスケールする。
+    全面ノイズ）の振幅係数（0..1、範囲外・非有限は ValueError、非数値は
+    TypeError）で、既定生成では形式別（JPEG 0.30 / PNG 0.14 / WebP 0.50）に
+    調整して形式別のデコードコストを実画像へ寄せる。関数の既定 ``grain=1.0`` は
+    最大振幅で、既定材料セットのどの形式値とも一致しない。``grain`` は構造
+    ターゲットの形状・大きさを変えずに全面へ加算する微細ノイズだけをスケールする
+    （構造ターゲットの画素にもノイズは重なる）。
     乱数は固定 seed の決定論的生成器だけを使う。Pillow/NumPy は呼び出し時に
     遅延 import する。
     """
@@ -717,46 +726,84 @@ def _generated_composition_problems(
     return problems
 
 
+def _jpeg_frame_segment(prefix: bytes) -> tuple[int, int] | None:
+    """SOI からマーカーを走査し、最初の SOF セグメントの (marker, offset) を返す。"""
+    if prefix[:2] != b"\xff\xd8":
+        return None
+    pos = 2
+    length = len(prefix)
+    while pos + 3 < length:
+        if prefix[pos] != 0xFF:
+            return None
+        marker = prefix[pos + 1]
+        if marker == 0xD9:  # EOI
+            return None
+        if marker == 0x01 or 0xD0 <= marker <= 0xD8:
+            pos += 2
+            continue
+        if marker == 0xDA:  # SOS: entropy-coded data follows
+            return None
+        seg_len = (prefix[pos + 2] << 8) | prefix[pos + 3]
+        if seg_len < 2:
+            return None
+        if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
+                      0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+            return marker, pos
+        pos += 2 + seg_len
+    return None
+
+
+def _webp_first_chunk_tag(prefix: bytes) -> bytes | None:
+    """RIFF/WEBP の先頭チャンク FourCC（VP8 / VP8L 等）を返す。"""
+    if len(prefix) < 16 or prefix[:4] != b"RIFF" or prefix[8:12] != b"WEBP":
+        return None
+    return prefix[12:16]
+
+
 def _encoding_marker_problems(
     format_name: str,
     compression: str,
     prefix: bytes,
 ) -> list[str]:
-    """生成材料の符号化マーカー（progressive/4:4:4, VP8L/VP8）を確認する。"""
+    """生成材料の符号化マーカー（progressive/4:4:4, VP8L/VP8）を確認する。
+
+    JPEG はセグメント列を走査して SOF マーカーを判定し、WebP は先頭チャンクの
+    FourCC を判定する（部分一致による誤判定を避ける）。
+    """
     problems: list[str] = []
     if format_name == "JPEG":
-        idx = prefix.find(b"\xff\xc2")
-        if idx < 0:
-            problems.append("JPEG progressive frame marker is missing")
-        if b"\xff\xc0" in prefix:
-            problems.append("JPEG baseline frame marker is unexpected")
-        if idx >= 0 and idx + 10 < len(prefix):
-            nf = prefix[idx + 9]
-            if nf != 3:
-                problems.append("JPEG frame component count is not 3")
+        frame = _jpeg_frame_segment(prefix)
+        if frame is None:
+            problems.append("JPEG frame header is missing")
+        else:
+            marker, idx = frame
+            if marker != 0xC2:
+                problems.append("JPEG progressive frame marker is missing")
+            if idx + 10 >= len(prefix):
+                problems.append("JPEG frame header is truncated")
             else:
-                for component in range(nf):
-                    offset = idx + 10 + component * 3
-                    if offset + 1 >= len(prefix):
-                        problems.append("JPEG frame header is truncated")
-                        break
-                    if prefix[offset + 1] != 0x11:
-                        problems.append("JPEG sampling is not 4:4:4")
-                        break
+                nf = prefix[idx + 9]
+                if nf != 3:
+                    problems.append("JPEG frame component count is not 3")
+                else:
+                    for component in range(nf):
+                        offset = idx + 10 + component * 3
+                        if offset + 1 >= len(prefix):
+                            problems.append("JPEG frame header is truncated")
+                            break
+                        if prefix[offset + 1] != 0x11:
+                            problems.append("JPEG sampling is not 4:4:4")
+                            break
     elif format_name == "WEBP":
-        head = prefix[:64]
-        if not (head[:4] == b"RIFF" and head[8:12] == b"WEBP"):
+        tag = _webp_first_chunk_tag(prefix)
+        if tag is None:
             problems.append("WebP header is invalid")
         elif compression == "webp_lossless":
-            if b"VP8L" not in head:
+            if tag != b"VP8L":
                 problems.append("WebP lossless (VP8L) chunk is missing")
-            if b"VP8 " in head:
-                problems.append("WebP lossy (VP8) chunk is unexpected")
         else:
-            if b"VP8 " not in head:
+            if tag != b"VP8 ":
                 problems.append("WebP lossy (VP8) chunk is missing")
-            if b"VP8L" in head:
-                problems.append("WebP lossless (VP8L) chunk is unexpected")
     return problems
 
 
@@ -1394,6 +1441,20 @@ def _make_connection_class() -> Any:
     return _DeadlineHTTPSConnection
 
 
+#: URL の quote でそのまま残す文字（RFC 3986 の予約文字・非予約文字・% のみ。
+#: string.punctuation は `|<>"\\^`{}`` も残すため使わない。
+_URL_SAFE_CHARS = "/:?#[]@!$&'()*+,;=-._~%"
+
+
+def _strip_proxy_authorization(req: Any) -> None:
+    """リクエストから Proxy-authorization ヘッダを大小文字無視で除去する。"""
+    for attr in ("headers", "unredirected_hdrs"):
+        headers = getattr(req, attr, None)
+        if isinstance(headers, dict):
+            for key in [k for k in headers if str(k).lower() == "proxy-authorization"]:
+                headers.pop(key, None)
+
+
 def _make_redirect_handler() -> Any:
     import urllib.error
     import urllib.parse
@@ -1410,13 +1471,14 @@ def _make_redirect_handler() -> Any:
             if parsed.scheme.lower() != "https":
                 raise urllib.error.URLError(
                     "redirect to a non-https URL is not allowed")
-            return super().redirect_request(
+            new = super().redirect_request(
                 req, fp, code, msg, headers, absolute)
+            if new is not None:
+                _strip_proxy_authorization(new)
+            return new
 
         def http_error_302(self, req: Any, fp: Any, code: int, msg: str,
                            headers: Any) -> Any:
-            import string
-
             try:
                 newurl = None
                 if "location" in headers:
@@ -1430,12 +1492,12 @@ def _make_redirect_handler() -> Any:
                 raw = str(newurl).replace(" ", "%20")
                 try:
                     raw = urllib.parse.quote(
-                        raw, encoding="iso-8859-1", safe=string.punctuation)
+                        raw, encoding="iso-8859-1", safe=_URL_SAFE_CHARS)
                 except UnicodeEncodeError:
                     # ヘッダが ISO-8859-1 で復号できない非 ASCII を含む場合は
                     # UTF-8 として percent-encode する。
                     raw = urllib.parse.quote(
-                        raw, encoding="utf-8", safe=string.punctuation)
+                        raw, encoding="utf-8", safe=_URL_SAFE_CHARS)
                 raw = urllib.parse.urljoin(req.full_url, raw)
                 new = self.redirect_request(
                     req, fp, code, msg, headers, raw)
@@ -1528,6 +1590,8 @@ def _make_proxy_handler() -> Any:
             host = getattr(req, "host", None)
             proxies = getattr(self, "proxies", {})
             if host and callable(bypass) and bypass(host, proxies):
+                # プロキシ資格情報をオリジンへ送らない。
+                _strip_proxy_authorization(req)
                 return None
             if user and password:
                 user_pass = (
@@ -1560,14 +1624,18 @@ def _make_https_only_blocker() -> Any:
     import urllib.request
 
     class _Blocker(urllib.request.BaseHandler):
-        # 明示的なプロキシ設定でも http/ftp へは出さない（https のみ）。
+        # https 以外のスキーム（http/ftp/file/data）を遮断する多層防御。
+        # handler_order 100 は既定の FileHandler/DataHandler/FTPHandler（500）より
+        # 先に呼ばれるため、file:/data: もここで拒否される。
         handler_order = 100
 
-        def http_open(self, req: Any) -> Any:
+        def _blocked(self, req: Any) -> Any:
             raise urllib.error.URLError("only https URLs are allowed")
 
-        def ftp_open(self, req: Any) -> Any:
-            raise urllib.error.URLError("only https URLs are allowed")
+        http_open = _blocked
+        ftp_open = _blocked
+        file_open = _blocked
+        data_open = _blocked
 
     return _Blocker()
 
@@ -1745,7 +1813,9 @@ def fetch_calibration_material(
       TLS は段階ごとのソケット timeout で絞るが、ブロッキング呼び出しの内部で
       wall-clock 期限は再強制しない）。``timeout_s`` 省略時は
       ``DEFAULT_MATERIAL_FETCH_TIMEOUT_S``、全体期限は ``max_fetch_s`` 省略時
-      ``DEFAULT_MATERIAL_MAX_FETCH_S`` を使う。
+      ``DEFAULT_MATERIAL_MAX_FETCH_S`` を使う。接続段階は全体期限で有界ではない
+      （DNS は timeout なし、TCP/CONNECT/TLS は無通信 timeout のみで低速 drip では
+      無期限にブロックし得る。戻った直後の期限再確認で期限超過後の成功は返さない）。
     - ``fetcher`` は URL を受け取り bytes を返す callable（テスト・差し替え用）。
       省略時のみ urllib で取得する（import 時・通常の import ではネットワークなし）。
       カスタム fetcher には timeout を渡さないため、期限管理は呼び出し側の責務

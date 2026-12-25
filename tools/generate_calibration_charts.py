@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """較正用テストチャート群とマニフェストを生成する CLI。
 
 出力先に JPEG/PNG/WebP のテストチャートと manifest.json を書き出す。生成は
