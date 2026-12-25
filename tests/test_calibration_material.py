@@ -1062,7 +1062,9 @@ def test_fetch_explicit_timeout_and_remaining_time_propagation(
     assert opened[2][1] == pytest.approx(0.2)
     assert all(entry[1] < 1.0 for entry in opened[1:])
 
-def test_fetch_custom_fetcher_exceeding_limit_or_deadline_fails(tmp_path):
+def test_fetch_custom_fetcher_exceeding_limit_or_deadline_fails(
+    monkeypatch, tmp_path,
+):
     release = tmp_path / "release"
     _generate_small(release, version="v1")
     _, _, mapping = _server_from_release(release)
@@ -1076,6 +1078,15 @@ def test_fetch_custom_fetcher_exceeding_limit_or_deadline_fails(tmp_path):
     assert result.status == "failed"
     assert result.material is None
 
+    # 期限切れを実時間の解像度に依存させず、時計を進めて決定的に確認する
+    # （Windows の粗い monotonic でも同じ結果になる）。
+    clock = {"now": 1000.0}
+
+    def advancing_monotonic():
+        clock["now"] += 0.5
+        return clock["now"]
+
+    monkeypatch.setattr("time.monotonic", advancing_monotonic)
     calls = {"n": 0}
 
     def slow(url):
@@ -1084,7 +1095,7 @@ def test_fetch_custom_fetcher_exceeding_limit_or_deadline_fails(tmp_path):
 
     result2 = fetch_calibration_material(
         manifest_url=MANIFEST_URL, version="v1",
-        cache_dir=tmp_path / "c2", fetcher=slow, max_fetch_s=1e-9)
+        cache_dir=tmp_path / "c2", fetcher=slow, max_fetch_s=0.1)
     assert result2.status == "failed"
     assert result2.material is None
     assert any("deadline" in p for p in result2.problems)
