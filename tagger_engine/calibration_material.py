@@ -110,6 +110,31 @@ _ALLOWED_COMPRESSION = {
 #: 振幅）。JPEG は 4:4:4 プログレッシブ、PNG は低グレイン、WebP は高グレインで
 #: 符号化し、形式別の 1 画素あたりデコード時間を同等範囲へ調整する。
 _CHART_GRAIN_BY_FORMAT = {"JPEG": 0.30, "PNG": 0.14, "WEBP": 0.50}
+#: 微細グレイン振幅の上限（既定 1.0 が最大。構造チャートの可視性を保つ範囲）。
+_MAX_CHART_GRAIN = 1.0
+#: 圧縮ラベル → Pillow 保存引数の明示対応表（未知ラベルは例外にする）。
+_SAVE_PARAMS: dict[str, dict[str, Any]] = {
+    "jpeg_quality=74_progressive_444": {
+        "format": "JPEG", "quality": 74, "optimize": False,
+        "progressive": True, "subsampling": 0,
+    },
+    "jpeg_quality=78_progressive_444": {
+        "format": "JPEG", "quality": 78, "optimize": False,
+        "progressive": True, "subsampling": 0,
+    },
+    "png_compress_level=8": {
+        "format": "PNG", "compress_level": 8, "optimize": False,
+    },
+    "png_compress_level=9": {
+        "format": "PNG", "compress_level": 9, "optimize": False,
+    },
+    "webp_lossless": {
+        "format": "WEBP", "lossless": True, "quality": 80, "method": 4,
+    },
+    "webp_quality=98": {
+        "format": "WEBP", "quality": 98, "method": 4,
+    },
+}
 _ALLOWED_MANIFEST_KEYS = frozenset({
     "schema_version",
     "version",
@@ -268,10 +293,13 @@ def render_calibration_chart(
 
     色チェッカー、グレースケール段階、カラーグラデーション、解像度ウェッジ、
     ジーメンススター、圧縮ストレステクスチャ、細かい較正グレイン、位置合わせバーを
-    含む、較正専用と分かる構成のチャート。``grain`` は微細グレインの振幅係数で、
-    既定生成では形式別（JPEG 0.30 / PNG 0.14 / WebP 0.50）に調整して形式別の
-    デコードコストを実画像へ寄せる。乱数は固定 seed の決定論的生成器だけを使う。
-    Pillow/NumPy は呼び出し時に遅延 import する。
+    含む、較正専用と分かる構成のチャート。``grain`` は微細グレイン（工程 5 の
+    全面ノイズ）の振幅係数で、既定生成では形式別（JPEG 0.30 / PNG 0.14 /
+    WebP 0.50）に調整して形式別のデコードコストを実画像へ寄せる。関数の既定
+    ``grain=1.0`` は最大振幅で、既定材料セットのどの形式値とも一致しない。
+    ``grain`` は構造ターゲットの大きさを変えず、微細ノイズだけをスケールする。
+    乱数は固定 seed の決定論的生成器だけを使う。Pillow/NumPy は呼び出し時に
+    遅延 import する。
     """
     if not _is_int(width) or not (16 <= width <= 8192):
         raise ValueError("width must be an integer in 16..8192")
@@ -279,9 +307,12 @@ def render_calibration_chart(
         raise ValueError("height must be an integer in 16..8192")
     if not _is_int(variant) or variant < 0:
         raise ValueError("variant must be a non-negative integer")
-    if (not isinstance(grain, (int, float)) or isinstance(grain, bool)
-            or not math.isfinite(float(grain)) or float(grain) < 0):
-        raise ValueError("grain must be a finite non-negative number")
+    if (not isinstance(grain, (int, float)) or isinstance(grain, bool)):
+        raise TypeError("grain must be a finite number in 0..1")
+    if isinstance(grain, float) and not math.isfinite(grain):
+        raise ValueError("grain must be a finite number in 0..1")
+    if grain < 0 or grain > _MAX_CHART_GRAIN:
+        raise ValueError("grain must be a finite number in 0..1")
     # 上限 8192x8192 は float64 作業配列で数 GB を要する。既定構成は最大
     # 1600x1200（約 46 MB の作業配列）で、8192 級は明示的な大容量環境専用。
     np = importlib.import_module("numpy")
@@ -384,7 +415,8 @@ def render_calibration_chart(
     rng2 = np.random.default_rng(9000 + variant)
     coarse = rng2.integers(-4, 5, size=(height, width, 3), dtype=np.int16)
     channel_shift = rng2.integers(-3, 4, size=(height, width, 1), dtype=np.int16)
-    arr = arr + float(grain) * (coarse * 0.6 + channel_shift)
+    grain_value = float(grain)
+    arr = arr + grain_value * (coarse * 0.6 + channel_shift)
 
     # 6) 位置合わせマーカーバー（四隅の向き）
     bar = max(4, margin * 2)
@@ -394,20 +426,16 @@ def render_calibration_chart(
 
 
 def _save_chart(image: Any, path: Path, spec: CalibrationChartSpec) -> None:
-    if spec.format == "JPEG":
-        quality = 74 if spec.compression == "jpeg_quality=74_progressive_444" else 78
-        image.save(
-            path, format="JPEG", quality=quality, optimize=False,
-            progressive=True, subsampling=0)
-    elif spec.format == "WEBP":
-        if spec.compression == "webp_lossless":
-            image.save(
-                path, format="WEBP", lossless=True, quality=80, method=4)
-        else:
-            image.save(path, format="WEBP", quality=98, method=4)
-    else:
-        level = 8 if spec.compression == "png_compress_level=8" else 9
-        image.save(path, format="PNG", compress_level=level, optimize=False)
+    params = _SAVE_PARAMS.get(spec.compression)
+    if params is None or params.get("format") != spec.format:
+        raise ValueError("compression is not supported for the format")
+    image.save(path, **params)
+
+
+def _chart_grain_for_format(format_name: str) -> float:
+    if format_name not in _CHART_GRAIN_BY_FORMAT:
+        raise ValueError("no chart grain is defined for the format")
+    return _CHART_GRAIN_BY_FORMAT[format_name]
 
 
 def _composition_for_files(files: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
@@ -689,6 +717,49 @@ def _generated_composition_problems(
     return problems
 
 
+def _encoding_marker_problems(
+    format_name: str,
+    compression: str,
+    prefix: bytes,
+) -> list[str]:
+    """生成材料の符号化マーカー（progressive/4:4:4, VP8L/VP8）を確認する。"""
+    problems: list[str] = []
+    if format_name == "JPEG":
+        idx = prefix.find(b"\xff\xc2")
+        if idx < 0:
+            problems.append("JPEG progressive frame marker is missing")
+        if b"\xff\xc0" in prefix:
+            problems.append("JPEG baseline frame marker is unexpected")
+        if idx >= 0 and idx + 10 < len(prefix):
+            nf = prefix[idx + 9]
+            if nf != 3:
+                problems.append("JPEG frame component count is not 3")
+            else:
+                for component in range(nf):
+                    offset = idx + 10 + component * 3
+                    if offset + 1 >= len(prefix):
+                        problems.append("JPEG frame header is truncated")
+                        break
+                    if prefix[offset + 1] != 0x11:
+                        problems.append("JPEG sampling is not 4:4:4")
+                        break
+    elif format_name == "WEBP":
+        head = prefix[:64]
+        if not (head[:4] == b"RIFF" and head[8:12] == b"WEBP"):
+            problems.append("WebP header is invalid")
+        elif compression == "webp_lossless":
+            if b"VP8L" not in head:
+                problems.append("WebP lossless (VP8L) chunk is missing")
+            if b"VP8 " in head:
+                problems.append("WebP lossy (VP8) chunk is unexpected")
+        else:
+            if b"VP8 " not in head:
+                problems.append("WebP lossy (VP8) chunk is missing")
+            if b"VP8L" in head:
+                problems.append("WebP lossless (VP8L) chunk is unexpected")
+    return problems
+
+
 def verify_material_files(
     manifest: Any,
     base_dir: str | os.PathLike[str],
@@ -725,6 +796,7 @@ def verify_material_files(
         if st.st_size != int(entry["bytes"]):
             result.append(f"{name}: byte size mismatch")
             continue
+        prefix = bytearray()
         try:
             digest = hashlib.sha256()
             with path.open("rb") as handle:
@@ -733,12 +805,20 @@ def verify_material_files(
                     if not chunk:
                         break
                     digest.update(chunk)
+                    if len(prefix) < (1 << 20):
+                        prefix.extend(chunk[: (1 << 20) - len(prefix)])
         except OSError as exc:
             result.append(f"{name}: could not be read ({type(exc).__name__})")
             continue
         if digest.hexdigest() != entry["sha256"]:
             result.append(f"{name}: sha256 mismatch")
             continue
+        if manifest.get("material_provenance") == "generated_test_charts":
+            marker_problems = _encoding_marker_problems(
+                str(entry["format"]), str(entry["compression"]), bytes(prefix))
+            if marker_problems:
+                result.extend(f"{name}: {problem}" for problem in marker_problems)
+                continue
         if verify_image_headers:
             try:
                 Image = importlib.import_module("PIL.Image")
@@ -776,8 +856,10 @@ def generate_calibration_charts(
     拒否し、マニフェストは一時ファイルから置換、返却前にマニフェストと全画像を
     再検証する。画像ファイル群は個別に in-place 書き込みするため集合としての
     原子性はなく、再生成中のクラッシュで旧材料が混在し得る（集合の入れ替えは
-    新しいディレクトリへ生成してから行う）。8192x8192 級の仕様は作業配列で数 GB
-    を要するため大容量環境専用。
+    新しいディレクトリへ生成してから行う）。形式別グレインのため同一解像度でも
+    形式ごとに別描画になるが、保持する描画画像は直前の 1 枚だけ（同じ解像度・
+    variant・形式の 2 圧縮は再利用）。1 枚の描画作業配列は最大
+    8192x8192 で数 GB を要するため、大きなカスタム仕様は大容量環境専用。
     """
     version_value = _validate_version(version)
     name_problem = _safe_file_name_problem(manifest_name, "manifest_name")
@@ -806,17 +888,20 @@ def generate_calibration_charts(
         raise ValueError("output_dir must be a directory or a non-symlink path")
     root.mkdir(parents=True, exist_ok=True)
 
-    rendered: dict[tuple[int, int, int, float], Any] = {}
+    rendered_key: tuple[int, int, int, float] | None = None
+    rendered_image: Any = None
     entries: list[dict[str, Any]] = []
     paths: list[Path] = []
     for index, spec in enumerate(spec_list, start=1):
-        grain = _CHART_GRAIN_BY_FORMAT.get(spec.format, 1.0)
+        grain = _chart_grain_for_format(spec.format)
         key = (spec.width, spec.height, spec.variant, round(grain, 6))
-        image = rendered.get(key)
-        if image is None:
+        if rendered_key == key and rendered_image is not None:
+            image = rendered_image
+        else:
             image = render_calibration_chart(
                 spec.width, spec.height, variant=spec.variant, grain=grain)
-            rendered[key] = image
+            rendered_key = key
+            rendered_image = image
         name = chart_names[index - 1]
         path = root / name
         if path.is_symlink() or (path.exists() and not path.is_file()):

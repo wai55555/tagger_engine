@@ -2133,14 +2133,23 @@ and is not re-downloaded for every condition or run).
 
 Each resolution contributes 3 formats x 2 compression tiers (8 files per format
 overall). The format corpus mix stays 8 JPEG / 8 PNG / 8 WebP and the resolutions
-and variants are shared across formats, so the same chart content is compared per
-format. Compression and chart complexity are tuned per format to match real
+and variants are shared across formats, but the pre-encoding pixels are NOT the
+same per format: the fine calibration-grain amplitude is format-specific (JPEG
+0.30, PNG 0.14, WebP 0.50) as the deterministic complexity control. Calling
+`render_calibration_chart` directly with its default `grain=1.0` does not match
+any format value in the material set, and `grain` scales only the fine
+full-frame noise (drawing step 5); the structural targets (color checker,
+grayscale wedge, gradient, resolution wedges, Siemens star, compression texture,
+alignment bars) are unchanged. Compression is tuned per format to match real
 format-wise decode cost: JPEG uses progressive 4:4:4 at quality 74 and 78, PNG is
 lossless at compress_level 8 and 9, WebP is lossless (quality 80, method 4) and
-lossy quality 98. The fine calibration-grain amplitude is format-specific (JPEG
-0.30, PNG 0.14, WebP 0.50) as the deterministic complexity control. The manifest
-records the exact per-file SHA256, byte size, format, width, height, compression
-label and variant, plus the aggregated composition summary.
+lossy quality 98. The manifest records the exact per-file SHA256, byte size,
+format, width, height, compression label and variant, plus the aggregated
+composition summary. Each format/compression encoding is explicit (JPEG
+progressive + 4:4:4 sampling, WebP VP8L lossless and VP8 lossy) and the
+generator keeps only the most recent rendered image in memory (same-resolution,
+variant and format compression tiers reuse it); a large custom spec (up to
+8192x8192) needs several GB for one render buffer.
 
 ### Test chart design and determinism
 
@@ -2205,15 +2214,26 @@ aggregate ratios are within the 0.8x-1.25x range in every run; the per-format
 mean-ms/Mpx ratios were JPEG 0.94x-1.01x, PNG 1.12x-1.16x and WebP 1.05x-1.08x.
 
 The test charts are therefore treated as decode-cost equivalent at both the
-per-format and aggregate level. **Intended workload**: the calibration sweep
-decodes the mixed-format chart set as a workload, so the effective cost is the
-average over the format composition (8 JPEG / 8 PNG / 8 WebP, shared resolutions
-and variants), not a single isolated format. A caller that feeds only one format
-should compare that format's ratio and re-measure in its own environment. The
-real-image set has a different mix (82 PNG / 4 WebP / 2 JPEG), and its aggregate
-ratio is still close to 1x. Decode time depends on hardware and library versions;
-re-run `tools/measure_calibration_chart_decode.py` in the target environment when
-changing the decoder stack.
+per-format and aggregate level, **within the scope of this measurement**: the
+same fixed 88-image real set (JPEG 2 / WebP 4 / PNG 82), ratio direction
+charts / real, per-image decode time in **ms per megapixel** (PIL open + load +
+RGB convert), measured in the environment above. Because the chart set was
+tuned against this same real set, these ratios are not independent validation;
+re-measure against another real corpus for a different workload. The per-file
+mean/median time ratios (~1.45x) are higher than the per-megapixel ratios
+because the real set is dominated by 1100x606 images while the charts include
+larger resolutions (the 1600x1200 charts are 3.2 MP), i.e. a resolution-mix
+difference, not a per-pixel cost difference. The "overall" row is total time
+divided by total pixels (not the median of per-file ratios); the five-run
+overall 1.14x figure is the median of per-run median ms/Mpx ratios, and the
+five-run values are also reported separately from the representative run.
+**Intended workload**: the calibration sweep decodes the mixed-format chart set
+as a workload, so the effective cost is the average over the format composition
+(8 JPEG / 8 PNG / 8 WebP, shared resolutions and variants), not a single isolated
+format. A caller that feeds only one format should compare that format's ratio
+and re-measure in its own environment. Decode time depends on hardware and
+library versions; re-run `tools/measure_calibration_chart_decode.py` in the
+target environment when changing the decoder stack.
 
 ### Retrieval, verification and cache
 
@@ -2294,7 +2314,13 @@ default but can be pinned by passing `expected_specs` explicitly. `chart_algorit
 schema field for both provenances and must equal 2 (`CHART_ALGORITHM_VERSION`);
 for
 `extracted_real` it identifies the metadata/verification contract rather than
-the image generator. The generator writes into the target directory without
+the image generator. The CLI default material version is `a<chart algorithm
+version>` (currently `a2`), so regenerating with a new algorithm version does
+not reuse an old cache directory; a caller reusing a fixed version across
+algorithm changes must bump the material version (or delete the cached
+version directory) or fetching will fail on the mismatched manifest.
+`extracted_real` has no generator algorithm, so its version bump follows the
+metadata/verification contract, not the chart algorithm version. The generator writes into the target directory without
 deleting existing files (`generate_calibration_charts` is an explicit offline
 authoring tool; the manifest is replaced atomically and generated output is
 re-verified before returning). The image files themselves are written in place

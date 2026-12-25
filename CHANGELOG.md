@@ -162,10 +162,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   one, so the set is not atomic across a crash during regeneration).
   Material provenance maps generated_test_charts to synthetic and
   extracted_real to original and can be passed to the sweep so saved results
-  keep the material source category. The decode measurement tool rejects
-  missing/empty/unreadable inputs on both chart and real sides and reports
-  per-format median/mean ms/Mpx ratios (charts / real), resolution
-  distributions and the measured environment including cpu and logical_cpus.
+  keep the material source category. Per-format grain is wired explicitly into
+  generation (PNG and WebP lossless decoded pixels equal
+  `render_calibration_chart(..., grain=<format grain>)`), and each compression
+  label maps to an explicit save-parameter table (JPEG progressive + 4:4:4
+  sampling, WebP VP8L lossless and VP8 lossy, PNG levels 8/9) with unknown
+  labels raising an error; grain is bounded to 0..1 (ValueError beyond) and only
+  the most recent rendered image is retained. The CLI default material version
+  is `a<chart algorithm version>` (`a2`), so a new algorithm version does not
+  reuse an old cache directory; changing the material version is documented.
+  Decode-cost equivalence is explicitly scoped to the same fixed 88-image real
+  set (JPEG 2 / WebP 4 / PNG 82), charts/real ratio, ms/Mpx, the measured
+  environment, resolution-mix explanation for the per-file ratio, and the
+  overall-row definition; it is tuning, not independent validation. The decode
+  measurement tool rejects missing/empty/unreadable inputs on both chart and
+  real sides and reports per-format median/mean ms/Mpx ratios (charts / real),
+  resolution distributions and the measured environment including cpu and
+  logical_cpus.
   No Release publishing, tagging, upload, network at import, real-image
   extraction or Layer A changes are included.
 - 較正材料テストチャート（層B）: `MATERIAL_MANIFEST_SCHEMA_VERSION`、
@@ -209,7 +222,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   衝突する manifest_name も拒否、返却前に再検証します（マニフェストは原子的に置換、
   画像は 1 枚ずつ in-place のため再生成中のクラッシュで集合は非原子的）。材料出所は
   generated_test_charts → synthetic、extracted_real → original に対応し、掃引へ
-  渡すと保存結果の material_source に残ります。計測ツールはチャート側・実画像側とも
+  渡すと保存結果の material_source に残ります。形式別 grain は生成へ明示配線し
+  （PNG と WebP lossless の復号画素が形式別 grain 指定の
+  `render_calibration_chart` と一致）、圧縮ラベルは明示保存対応表（JPEG は
+  progressive・4:4:4、WebP は VP8L/VP8、PNG は level 8/9）で符号化し未知ラベルは
+  例外にします。grain は 0..1 に制限し、保持描画画像は直前の 1 枚だけにします。
+  CLI の既定材料版を `a<チャートアルゴリズム版>`（現在 `a2`）にして新アルゴリズムで
+  旧キャッシュ版を再利用しないようにし、材料版を上げる運用も文書化しました。
+  デコードコスト同等の結論は同じ固定実画像 88 枚（JPEG 2 / WebP 4 / PNG 82）・
+  charts/real 比・ms/Mpx・実測環境・解像度構成差の説明・overall の定義まで範囲を
+  明記し、独立検証ではないことを記載しました。計測ツールはチャート側・実画像側とも
   不存在・空・読取不能をエラー終了とし、形式別の中央値/平均 ms/Mpx 比（charts /
   real）・解像度分布・cpu と logical_cpus を含む実測環境を出力します。Release 公開・
   タグ・アップロード・import 時ネットワーク・実画像抽出・層A変更は含みません。

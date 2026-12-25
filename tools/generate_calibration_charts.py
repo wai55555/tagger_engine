@@ -16,6 +16,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from tagger_engine.calibration_material import (
+    CHART_ALGORITHM_VERSION,
     default_chart_specs,
     generate_calibration_charts,
 )
@@ -24,7 +25,10 @@ from tagger_engine.calibration_material import (
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, help="output directory for charts")
-    parser.add_argument("--version", default="1", help="material manifest version")
+    parser.add_argument(
+        "--version", default=f"a{CHART_ALGORITHM_VERSION}",
+        help=("material manifest version (default: a<chart algorithm version>, "
+              "so a new algorithm version does not reuse an old cache directory)"))
     args = parser.parse_args(argv)
     material = generate_calibration_charts(Path(args.output), version=args.version)
     print(json.dumps({

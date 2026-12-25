@@ -81,7 +81,11 @@ def _server_from_release(
 
 @pytest.fixture(scope="module")
 def default_charts(tmp_path_factory):
-    """既定 24 ファイル構成をテストモジュールで 1 回だけ生成して共有する。"""
+    """既定 24 ファイル構成をテストモジュールで 1 回だけ生成して共有する。
+
+    共有 fixture のファイルは読み取り専用として扱う（変更するテストは
+    tmp_path に別途生成する）。
+    """
     directory = tmp_path_factory.mktemp("default-charts")
     return generate_calibration_charts(directory, version="1")
 
@@ -152,7 +156,6 @@ def test_default_chart_specs_composition_table():
 
 def test_generate_default_charts_manifest_and_verify(default_charts):
     material = default_charts
-    assert material.base_dir.name
     assert isinstance(material, CalibrationMaterial)
     assert material.version == "1"
     assert material.provenance == "generated_test_charts"
@@ -1522,22 +1525,52 @@ def test_render_grain_controls_format_complexity_and_validates():
     # 同じ grain の再描画は同一バイト列（決定論性）。
     assert heavy.tobytes() == render_calibration_chart(
         160, 120, variant=0, grain=0.50).tobytes()
-    # grain が大きいほどユニーク色数が増える（微細グレインの複雑さが単調）。
-    def _colors(image):
-        return len(image.getcolors(maxcolors=1_000_000) or [])
-    assert _colors(heavy) > _colors(light) > _colors(sharp)
-    # 既定 grain=1.0 は最大振幅で、どの形式別グレインより複雑。
-    default = render_calibration_chart(160, 120, variant=0)
-    assert _colors(default) > _colors(heavy)
-    for bad in (-0.1, float("nan"), float("inf"), True, "0.3"):
+    # grain 差が画素差として現れる（構造ターゲットを除く全面ノイズ）。
+    # 脆い色数単調性に依存せず、画素差の大きさで比較する。
+    import numpy as _np
+
+    def _pixel_diff(a, b):
+        arr_a = _np.asarray(a.convert("RGB"), dtype=_np.int16)
+        arr_b = _np.asarray(b.convert("RGB"), dtype=_np.int16)
+        return float(_np.abs(arr_a - arr_b).mean())
+
+    assert _pixel_diff(heavy, sharp) > _pixel_diff(light, sharp) > 0
+    assert _pixel_diff(render_calibration_chart(160, 120, grain=1.0),
+                       sharp) > _pixel_diff(heavy, sharp)
+    for bad in (-0.1, 1.01, 10**400, 1e308, float("nan"),
+                float("inf"), float("-inf")):
         with pytest.raises(ValueError):
             render_calibration_chart(64, 64, grain=bad)
+    for bad in (True, "0.3"):
+        with pytest.raises(TypeError):
+            render_calibration_chart(64, 64, grain=bad)
+    # 上限ちょうど 1.0 は既定の最大振幅。
+    assert render_calibration_chart(64, 64, grain=1.0).tobytes() == (
+        render_calibration_chart(64, 64).tobytes())
     assert isinstance(sharp, Image.Image)
 
 
+def test_render_grain_only_scales_fine_noise_not_structure():
+    # 構造ターゲット（色チェッカー・位置合わせバー）は grain で変化しない。
+    low = render_calibration_chart(160, 120, variant=0, grain=0.0)
+    high = render_calibration_chart(160, 120, variant=0, grain=1.0)
+    width, height = 160, 120
+    margin = max(4, int(min(width, height) * 0.015))
+    # 位置合わせバーは grain の後に描かれるので完全一致。
+    for point in ((margin + 1, margin + 1),
+                  (width - margin - 2, margin + 1)):
+        assert low.getpixel(point) == high.getpixel(point)
+    # 全面ノイズは grain で変わる。
+    assert low.tobytes() != high.tobytes()
+
+
 def test_generated_default_charts_use_format_specific_grain(default_charts):
-    # 既定生成は形式別グレインを使い、同一解像度でも PNG と JPEG/WebP で
-    # 符号化前の画素が異なる（形式別のデコードコスト調整が効いている）。
+    # 既定生成は形式別グレインを使い、生成済み PNG / WebP lossless の復号画素が
+    # render_calibration_chart(..., grain=<形式別グレイン>) と完全一致することを
+    # 固定する（grain 配線を全形式 1.0 にしたり形式間で入れ替えたりすると落ちる）。
+    import importlib
+
+    Image = importlib.import_module("PIL.Image")
     material = default_charts
     by_format: dict[str, list] = {}
     for entry in material.manifest["files"]:
@@ -1545,14 +1578,35 @@ def test_generated_default_charts_use_format_specific_grain(default_charts):
     assert {k: len(v) for k, v in by_format.items()} == {
         "JPEG": 8, "PNG": 8, "WEBP": 8}
     assert material.manifest["chart_algorithm_version"] == 2
-    # 同じ 640x480 variant の画素を grain 既定 vs 形式指定で描画したものは一致しない。
-    png_pixels = render_calibration_chart(
-        640, 480, variant=0, grain=0.14).tobytes()
-    jpeg_pixels = render_calibration_chart(
-        640, 480, variant=0, grain=0.30).tobytes()
-    webp_pixels = render_calibration_chart(
-        640, 480, variant=0, grain=0.50).tobytes()
-    assert len({png_pixels, jpeg_pixels, webp_pixels}) == 3
+
+    def _decoded(path: Path):
+        with Image.open(path) as image:
+            image.load()
+            return image.convert("RGB").tobytes()
+
+    # PNG（lossless）と WebP lossless は復号画素が完全一致する。
+    png_entries = by_format["PNG"]
+    webp_entries = by_format["WEBP"]
+    assert [e["compression"] for e in webp_entries].count("webp_lossless") == 4
+    for entry in png_entries + [
+            e for e in webp_entries if e["compression"] == "webp_lossless"]:
+        expected = render_calibration_chart(
+            entry["width"], entry["height"], variant=entry["variant"],
+            grain=material_module._CHART_GRAIN_BY_FORMAT[entry["format"]])
+        path = Path(material.base_dir) / entry["name"]
+        assert _decoded(path) == expected.convert("RGB").tobytes(), entry["name"]
+    # 形式別 grain が異なるため、同一解像度・variant の PNG と WebP lossless の
+    # 復号画素は一致しない（grain の取り違えを検出）。
+    png0 = next(e for e in png_entries if e["width"] == 640)
+    webp0 = next(e for e in webp_entries
+                 if e["compression"] == "webp_lossless" and e["width"] == 640)
+    assert _decoded(Path(material.base_dir) / png0["name"]) != _decoded(
+        Path(material.base_dir) / webp0["name"])
+    # 誤った grain（既定 1.0）の画素とは一致しない。
+    wrong = render_calibration_chart(
+        png0["width"], png0["height"], variant=png0["variant"], grain=1.0)
+    assert _decoded(Path(material.base_dir) / png0["name"]) != wrong.convert(
+        "RGB").tobytes()
     # 生成された PNG は lossless の指定どおり、同解像度の他形式より大きい。
     png_bytes = sum(e["bytes"] for e in by_format["PNG"])
     jpeg_bytes = sum(e["bytes"] for e in by_format["JPEG"])
@@ -1564,6 +1618,107 @@ def test_generated_default_charts_use_format_specific_grain(default_charts):
             material_module._ALLOWED_COMPRESSION[fmt])
         for label in set(labels):
             assert labels.count(label) == 4
+
+
+def test_save_chart_encoding_markers_match_compression_labels(default_charts):
+    # 生成バイトから JPEG の progressive / 4:4:4 サンプリング、WebP の
+    # VP8L（lossless）/ VP8（lossy）を確認する（保存引数を落とすと落ちる）。
+    import importlib
+
+    Image = importlib.import_module("PIL.Image")
+    material = default_charts
+    for entry in material.manifest["files"]:
+        path = Path(material.base_dir) / entry["name"]
+        data = path.read_bytes()
+        if entry["format"] == "JPEG":
+            assert data[:2] == b"\xff\xd8"
+            # Progressive JPEG は SOF2（0xFFC2）を持つ。Baseline は SOF0（0xFFC0）。
+            has_sof2 = b"\xff\xc2" in data
+            has_sof0 = b"\xff\xc0" in data
+            assert has_sof2 and not has_sof0, entry["name"]
+            # 4:4:4 はサンプリングファクタ 1x1（Y の水平/垂直が 0x11）。
+            with Image.open(path) as image:
+                # progressive であることは Pillow の info でも確認できる。
+                image.load()
+                assert image.size == (entry["width"], entry["height"])
+                assert image.format == "JPEG"
+                assert image.info.get("progressive") in (1, True)
+            sof_idx = data.index(b"\xff\xc2")
+            # SOF2 セグメント: FF C2 Lp(2) P(1) Y(2) X(2) Nf(1) その後 Nf*3
+            nf = data[sof_idx + 9]
+            assert nf == 3
+            for component in range(nf):
+                offset = sof_idx + 10 + component * 3
+                sampling = data[offset + 1]
+                assert sampling == 0x11, (entry["name"], sampling)
+        elif entry["format"] == "WEBP":
+            assert data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+            if entry["compression"] == "webp_lossless":
+                assert b"VP8L" in data[:64], entry["name"]
+                assert b"VP8 " not in data[:64], entry["name"]
+            else:
+                assert b"VP8 " in data[:64], entry["name"]
+                assert b"VP8L" not in data[:64], entry["name"]
+        elif entry["format"] == "PNG":
+            assert data[:8] == b"\x89PNG\r\n\x1a\n"
+
+
+def test_save_chart_forwards_exact_save_parameters(monkeypatch, tmp_path):
+    # 画像ファイルから復元できない PNG level と WebP quality/method は
+    # Image.save の引数捕捉で固定する。
+    import importlib
+
+    Image = importlib.import_module("PIL.Image")
+    image = Image.new("RGB", (16, 16), (1, 2, 3))
+    expected = {
+        "jpeg_quality=74_progressive_444": {
+            "format": "JPEG", "quality": 74, "optimize": False,
+            "progressive": True, "subsampling": 0},
+        "jpeg_quality=78_progressive_444": {
+            "format": "JPEG", "quality": 78, "optimize": False,
+            "progressive": True, "subsampling": 0},
+        "png_compress_level=8": {
+            "format": "PNG", "compress_level": 8, "optimize": False},
+        "png_compress_level=9": {
+            "format": "PNG", "compress_level": 9, "optimize": False},
+        "webp_lossless": {
+            "format": "WEBP", "lossless": True, "quality": 80, "method": 4},
+        "webp_quality=98": {
+            "format": "WEBP", "quality": 98, "method": 4},
+    }
+    assert set(expected) == set(material_module._SAVE_PARAMS)
+    for label, params in expected.items():
+        assert material_module._SAVE_PARAMS[label] == params, label
+        captured = {}
+
+        def fake_save(path, _captured=captured, **kwargs):
+            _captured.update(kwargs)
+
+        monkeypatch.setattr(image, "save", fake_save)
+        fmt = params["format"]
+        compression = label
+        spec = CalibrationChartSpec(
+            width=16, height=16, format=fmt, compression=compression)
+        material_module._save_chart(image, tmp_path / "x", spec)
+        assert captured == params, label
+    # 未知ラベルは黙って第2段として符号化せず例外にする。
+    unknown = object.__new__(CalibrationChartSpec)
+    object.__setattr__(unknown, "width", 16)
+    object.__setattr__(unknown, "height", 16)
+    object.__setattr__(unknown, "format", "PNG")
+    object.__setattr__(unknown, "compression", "png_compress_level=1")
+    object.__setattr__(unknown, "variant", 0)
+    with pytest.raises(ValueError):
+        material_module._save_chart(image, tmp_path / "y", unknown)
+    # 形式とラベルの不一致も拒否。
+    mismatch = object.__new__(CalibrationChartSpec)
+    object.__setattr__(mismatch, "width", 16)
+    object.__setattr__(mismatch, "height", 16)
+    object.__setattr__(mismatch, "format", "PNG")
+    object.__setattr__(mismatch, "compression", "webp_lossless")
+    object.__setattr__(mismatch, "variant", 0)
+    with pytest.raises(ValueError):
+        material_module._save_chart(image, tmp_path / "z", mismatch)
 
 
 # --- 期限・上限を open/リダイレクト/ヘッダ段階まで効かせる固定 ---------------
@@ -2338,3 +2493,87 @@ def test_deadline_connect_uses_remaining_time_per_address(monkeypatch):
         conn2.connect()
     assert len(created) > before
     assert created[-1].closed is True
+
+
+def test_cli_default_version_tracks_chart_algorithm(tmp_path):
+    # CLI の既定材料版は a<chart algorithm version> で、アルゴリズム版変更時に
+    # 旧キャッシュ版を黙って再利用しない。
+    import subprocess as sp
+
+    tool = ROOT / "tools" / "generate_calibration_charts.py"
+    output = tmp_path / "cli-default"
+    proc = sp.run(
+        [sys.executable, str(tool), "--output", str(output)],
+        cwd=str(tmp_path), capture_output=True, text=True, encoding="utf-8",
+        timeout=180, check=False)
+    assert proc.returncode == 0, proc.stderr
+    payload = json.loads(proc.stdout)
+    assert payload["version"] == f"a{CHART_ALGORITHM_VERSION}"
+    assert (output / "manifest.json").is_file()
+    manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["version"] == f"a{CHART_ALGORITHM_VERSION}"
+    assert manifest["chart_algorithm_version"] == CHART_ALGORITHM_VERSION
+
+
+def test_generate_retains_only_one_rendered_image(monkeypatch, tmp_path):
+    # 形式別 grain でも保持する描画画像は直前の 1 枚だけ。
+    calls = []
+    original = material_module.render_calibration_chart
+
+    def counting_render(*args, **kwargs):
+        calls.append((args, kwargs))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(
+        material_module, "render_calibration_chart", counting_render)
+    specs = [
+        CalibrationChartSpec(width=64, height=48, format="PNG",
+                             compression="png_compress_level=8", variant=0),
+        CalibrationChartSpec(width=64, height=48, format="PNG",
+                             compression="png_compress_level=9", variant=0),
+        CalibrationChartSpec(width=64, height=48, format="WEBP",
+                             compression="webp_lossless", variant=0),
+    ]
+    generate_calibration_charts(
+        tmp_path / "consecutive", version="v1", specs=specs)
+    # PNG 2 枚は同じ grain なので 1 回描画、WebP は grain 違いで 2 回目。
+    assert len(calls) == 2
+    assert calls[0][1]["grain"] == 0.14
+    assert calls[1][1]["grain"] == 0.50
+
+
+def test_verify_material_files_accepts_generated_default(default_charts):
+    # 生成既定は manifest と実ファイル検証を通る（符号化マーカー追加後も）。
+    assert verify_material_files(
+        default_charts.manifest, default_charts.base_dir) == []
+
+
+def test_verify_material_files_rejects_wrong_encoding_markers(tmp_path):
+    # 生成物の符号化マーカー（progressive/4:4:4、VP8L/VP8）検証を固定する。
+    material = _generate_small(tmp_path / "release", version="v1")
+    manifest = material.manifest
+    jpeg_entry = next(
+        e for e in manifest["files"] if e["format"] == "JPEG")
+    jpeg_path = Path(material.base_dir) / jpeg_entry["name"]
+    # 同じ画素を baseline JPEG として再符号化し、マニフェストを自己整合に
+    # 書き換えてもマーカー検証で拒否される。
+    import importlib
+
+    Image = importlib.import_module("PIL.Image")
+    with Image.open(jpeg_path) as image:
+        image.load()
+        baseline = image.copy()
+    baseline_path = tmp_path / "baseline.jpg"
+    baseline.save(baseline_path, format="JPEG", quality=74, progressive=False,
+                  subsampling=0)
+    raw = baseline_path.read_bytes()
+    jpeg_path.write_bytes(raw)
+    changed = copy.deepcopy(manifest)
+    changed["files"][manifest["files"].index(jpeg_entry)]["bytes"] = len(raw)
+    changed["files"][manifest["files"].index(jpeg_entry)]["sha256"] = (
+        material_module._sha256_bytes(raw))
+    changed["composition"] = material_module._composition_for_files(
+        changed["files"])
+    problems = verify_material_files(
+        changed, material.base_dir, expected_specs=_small_specs())
+    assert any("progressive" in p for p in problems), problems
