@@ -1003,19 +1003,46 @@ float/float16/double/整数/bool を許容、活性化は `sigmoid` と `none` �
   のみ有効です。`rejected` の掃引結果は判定不能な選択（不採用）と payload なしを
   返します。タイムアウト・余裕幅・回収上限・ポーリング間隔・予算・刻み・天井は
   固定既定値を持たない検証済み引数です。
+- 較正材料テストチャート（`tagger_engine.calibration_material` から再輸出）:
+  `MATERIAL_MANIFEST_SCHEMA_VERSION`, `CHART_ALGORITHM_VERSION`,
+  `CALIBRATION_MATERIAL_PROVENANCES`, `CalibrationChartSpec`,
+  `CalibrationMaterial`, `CalibrationMaterialFetch`,
+  `material_source_for_provenance`, `default_chart_specs`,
+  `render_calibration_chart`, `material_manifest_problems`,
+  `verify_material_files`, `generate_calibration_charts`,
+  `load_calibration_material`, `fetch_calibration_material`。
+  `generate_calibration_charts` はテストチャート群と版・ファイル一覧・SHA256・
+  サイズ・形式・解像度・圧縮構成のマニフェストを決定論的に生成します（時刻なし）。
+  `material_manifest_problems` と `verify_material_files` はマニフェスト・
+  SHA256・通常ファイル・形式・寸法を検証します。`generated_test_charts` では
+  `verify_image_headers` の値に関係なく、バイト列から符号化マーカー（JPEG は
+  セグメント走査で progressive SOF2・4:4:4 サンプリング、WebP は先頭チャンク
+  FourCC の VP8L/VP8）も検査します。`fetch_calibration_material` は
+  明示呼び出し時だけ Release 資産 URL を取得し、全ファイルを検証して版ごとに
+  キャッシュし、同じ版は再取得しません。取得失敗・オフライン・破損・ハッシュ／
+  サイズ不一致では material=None の失敗を返し、較正は判定不能として保存せず
+  表引き自動値へ戻します。取得・検証の所要は elapsed_s で別途返し、較正本体の
+  予算には含めません。材料出所は generated_test_charts → synthetic、
+  extracted_real → original に対応し、`CalibrationMaterial.material_source` を
+  `run_calibration_sweep` へ渡すことで保存結果へ残せます。実画像抽出の実装は
+  含みません。構成表・決定論性・デコードコスト実測結果（形式別中央値比は
+  JPEG 0.97x / PNG 1.13〜1.14x / WebP 0.99〜1.01x で全て 0.8x〜1.25x 内、
+  形式別・全体とも同等。ただし固定の実画像 88 枚・charts/real 比・ms/Mpx・
+  実測環境の範囲内）は
+  [較正材料（テストチャート）](#較正材料テストチャート) を参照。
 ### 保証外
 
 - 上記以外の名前。特に `tagger_engine.text_io` 全体、アンダースコア始まりの全名前、
   `tagger_engine.providers`・`tagger_engine.calibration`・
-  `tagger_engine.calibration_sweep` の Layer B 名以外のサブモジュール import は
-  内部実装で予告なく改名され得ます。
+  `tagger_engine.calibration_sweep`・`tagger_engine.calibration_material` の
+  Layer B 名以外のサブモジュール import は内部実装で予告なく改名され得ます。
 - 次の名前はどちらの層にも含まれず **`__all__` からも削除済み**です:
   `DEFAULT_CHARACTER_THRESHOLD`, `DEFAULT_TAG_OUTPUT_CAP`,
   `flatten_alpha_to_rgb`, `make_cpu_session_options`,
   `normalize_hidden_onnx_value`, `pixai_fallback_entry`, `resampling_filter`。
   0.2.0 で `__all__` から外し、パッケージルート再輸出も止めました。必要なら定義
   サブモジュール（`tagger_engine.core`, `tagger_engine.registry`）から import
-  しますが、そこでも非保証です。`__all__` は現在84名（Layer A/B のみ）。
+  しますが、そこでも非保証です。`__all__` は現在98名（Layer A/B のみ）。
 
 ### 振る舞い契約
 
@@ -1523,6 +1550,170 @@ decode 時に `DecompressionBombError`、1〜2倍は警告のみ、2倍超は例
 （パイプライン interface の無い tagger の `infer_batch`）と単一画像推論
 （`tag_image_file`）は coordinator 予算を通らず従来のメモリ挙動です。ゲートされる
 のは二段 tagger のバッチパイプライン（`run_tagging` / `collect_tag_results`）です。
+
+## 較正材料（テストチャート）
+
+較正材料は無意味なノイズ画像群ではなく、較正専用に設計したテストチャート群です。
+`tools/generate_calibration_charts.py`（`tagger_engine.calibration_material.generate_calibration_charts`）
+が決定論的に生成します。Release 公開・タグ・アップロードは別操作で、本モジュールは
+行いません。
+
+- **構成表**: 合計 **24ファイル・13,353,282 バイト（12.74 MiB）**。解像度は
+  640x480 / 1024x768 / 1280x720 / 1600x1200（すべて 448px 級モデル入力より
+  大きい原画像帯）。各解像度 3 形式（JPEG / PNG / WebP）× 2 圧縮で 6 ファイル、
+  4 解像度で 24 ファイル（形式別の内訳は 8 JPEG / 8 PNG / 8 WebP、解像度と
+  variant は形式間で共通）。ただし符号化前の画素は形式間で同一ではありません:
+  チャートの微細グレイン振幅を形式別（JPEG 0.30 / PNG 0.14 / WebP 0.50）にして
+  おり、これが決定論的な複雑さの調整パラメータです。`render_calibration_chart` を
+  既定 `grain=1.0` で直接呼んだ画素は材料セットのどの形式値とも一致しません。
+  `grain` は 0..1 の数値（範囲外・非有限は ValueError、非数値は TypeError）で、
+  工程 5 の微細ノイズをスケールし、このノイズは構造ターゲットを含む全面へ
+  加算されます。
+  構造ターゲット（カラー チェッカー、グレー段階、グラデーション、解像度ウェッジ、
+  ジーメンススター、圧縮テクスチャ、位置合わせバー）自体の形状・大きさ・配置は
+  変えませんが、ノイズはターゲットの画素にも重なります。形式別のデコードコストを実画像へ
+  寄せるため、圧縮率も形式ごとに調整しています: JPEG は quality 74/78 の
+  プログレッシブ 4:4:4、PNG は lossless compress_level 8/9、WebP は lossless
+  （quality 80、method 4）と lossy quality 98。各形式・圧縮の符号化は明示対応表で
+  固定し（JPEG の progressive/4:4:4、WebP の VP8L/VP8）、生成器が保持する描画画像は
+  直前の 1 枚だけ（同一解像度・variant・形式の 2 圧縮は再利用）です。8192x8192 級の
+  大きなカスタム仕様は 1 枚の作業配列に数 GB を要します。24 枚は 1 条件の材料パスを
+  短く保ち、版ごとに 1 回だけキャッシュすれば約2分の較正予算とダウンロード負担に
+  見合う容量です。
+- **チャート設計と決定論性**: 6x4 カラーチェッカー、16段グレースケール、カラー
+  グラデーション、解像度ウェッジ（周期 2〜24px）、ジーメンススター、圧縮ストレス
+  用テクスチャ、微細な較正グレイン、較正グリッド、四隅の位置合わせバーを含みます。
+  Pillow プリミティブと NumPy の固定 seed のみを使い、時刻・フォント・EXIF・
+  環境依存メタデータを含めません。`CHART_ALGORITHM_VERSION` は 2（形式別の複雑さ
+  と圧縮の再配分）です。同じ版・同じ仕様の再生成は同一バイト列と同一マニフェストに
+  なります（実測環境: Python 3.12.3 / Pillow 13.0.0 / NumPy 2.5.5 / x86_64 Linux。
+  Pillow/libwebp の版が変わると符号化バイト列は変わり得るため、その環境で生成した
+  マニフェストのハッシュを正とします）。
+- **デコードコスト実測（形式別・全体とも同等。計測範囲は固定 88 枚・charts/real 比・ms/Mpx・実測環境）**:
+  `tools/measure_calibration_chart_decode.py` で 24 チャートと前回と同じ実画像
+  88 枚（PNG 82・WebP 4・JPEG 2、22,987,437 バイト / 21.92 MiB。リポジトリ非同梱）
+  を PIL open+load+RGB convert、3枚ウォームアップ、各ファイル5回の中央値、単一
+  プロセスで計測しました。単位は **ms/Mpx（ミリ秒／メガピクセル）**、比は
+  charts / real で、0.8x〜1.25x を同等目安とします。実測環境（ツールの
+  `environment` も `python`/`platform`/`machine`/`cpu`/`logical_cpus`/`pillow`/
+  `numpy` を出力）は Python 3.12.3 / Pillow 13.0.0 / NumPy 2.5.5 /
+  Linux-6.18.40.1-microsoft-standard-WSL2 x86_64 (glibc 2.39) /
+  13th Gen Intel Core i5-13600KF（20 論理 CPU）です。
+  実画像の解像度分布は 1100x606×70、1100x688×7、520x420×2、他 9 種各1枚
+  （1002x1029、1289x1077、1342x1080、1915x1080、1930x1074、915x1001、924x1029、
+  977x1007、977x1109）、チャートは 640x480/1024x768/1280x720/1600x1200 各6枚。
+
+  代表計測（チャート 24 枚 vs 実画像 88 枚）:
+
+  | 指標 | テストチャート (24) | 実画像 (88) | 比 (charts / real) |
+  |---|---:|---:|---:|
+  | 1ファイルあたり平均デコード時間 | 11.75 ms | 8.10 ms | 1.45x |
+  | 1ファイルあたり中央値デコード時間 | 10.36 ms | 7.19 ms | 1.44x |
+  | 平均デコード ms/Mpx | 11.95 | 11.04 | 1.08x |
+  | 中央値デコード ms/Mpx | 12.13 | 10.74 | 1.13x |
+  | 総時間/総画素 ms/Mpx | 11.94 | 11.08 | 1.08x |
+
+  形式別比較（中央値 ms/Mpx。実画像は JPEG 2 枚・WebP 4 枚）:
+
+  | 形式 | チャート (n) | チャート ms/Mpx | 実画像 (n) | 実画像 ms/Mpx | 中央値 ms/Mpx 比 |
+  |---|---:|---:|---:|---:|---:|
+  | JPEG | 8 | 7.81 | 2 | 8.06 | 0.97x |
+  | PNG | 8 | 12.13 | 82 | 10.74 | 1.13x |
+  | WebP | 8 | 15.74 | 4 | 15.62 | 1.01x |
+
+  5 回繰り返し計測の各回中央値比の中央値は JPEG 0.97x（範囲 0.94x〜0.98x）、
+  PNG 1.14x（1.13x〜1.16x）、WebP 0.99x（0.95x〜1.01x）、全体 1.14x
+  （1.13x〜1.16x）でした。すべての回で形式別比・全体比とも 0.8x〜1.25x の
+  範囲内です（形式別の平均 ms/Mpx 比は JPEG 0.94x〜1.01x、PNG 1.12x〜1.16x、
+  WebP 1.05x〜1.08x）。したがってテストチャートは形式別・全体ともデコード
+  コスト同等と扱います。ただし**この計測の範囲内**（同じ固定の実画像 88 枚
+  = JPEG 2 / WebP 4 / PNG 82、比は charts / real、1 画像あたりのデコード時間を
+  **ms/Mpx** で評価、PIL open+load+RGB convert、上記環境）での結論です。
+  チャートは同じ実画像セットに合わせて調整したため独立検証ではなく、別の実画像
+  コーパスでは再計測してください。1 ファイルあたりの平均・中央値時間比（約 1.45x）
+  が 1 画素あたり比より大きいのは、実画像が 1100x606 中心なのに対しチャートが
+  1600x1200（1.92MP）を含む解像度構成差によるもので、1 画素あたりコスト差では
+  ありません。表の「総時間/総画素」行は総時間÷総画素（ファイル別比の中央値では
+  ない）で、5 回計測の「全体 1.14x」は各回中央値比の中央値です（代表計測と
+  5 回計測は別に記載）。**想定ワークロード**: 較正掃引は混在形式のチャート
+  セットをまとめてデコードするため、実効コストは形式構成（8 JPEG / 8 PNG /
+  8 WebP、解像度・variant 共通）の平均で効く前提です。単一形式だけを入力する
+  呼び出し側はその形式の比を確認し、対象環境で再計測してください。
+  ハードウェアやライブラリ版を変えた場合は対象環境で再計測してください。
+- **取得・検証・キャッシュ**: `fetch_calibration_material` は Release マニフェスト
+  URL から明示呼び出し時だけ取得し、各ファイルのサイズ・SHA256・通常ファイル・
+  形式・寸法を検証し、実際にデコード（`image.load()`）して切り詰め画像・
+  transcoded 画像も拒否します。失敗・オフライン・破損・不一致は material=None の失敗と elapsed_s
+  （取得・検証の所要。較正本体の予算外で UI 表示用）を返し、較正は判定不能として
+  保存せず表引き自動値で処理します。
+
+  信頼境界と上限: `manifest_url` は https のみで query・fragment を含みません。
+  既定 fetcher の opener は https 以外へのリダイレクトも拒否します（GitHub
+  Release の https→https リダイレクトは許可）。https 限定ブロッカーは標準の
+  FileHandler/DataHandler より先に `file:`・`data:` URL も拒否します（多層防御）。
+  opener はリクエストごとに構築し
+  （`urllib.request.install_opener()` を使用せず、プロセス全体の opener キャッシュ
+  も持ちません）、プロキシはリクエスト時点の環境変数（`HTTP_PROXY`/`HTTPS_PROXY`/
+  `NO_PROXY`、`urllib.request.getproxies_environment()` と同様に大小文字無視）だけを
+  使います。OS のシステムプロキシ（Windows レジストリ／macOS sysconf）やアプリ側で
+  install した opener は使いません。opener はリクエストごと（マニフェストと
+  各ファイル）に構築するため、環境変数の変更は次のリクエスト（同一取得内の
+  次ファイル）から反映されます。`Proxy-authorization` は NO_PROXY での bypass 時
+  とリダイレクトのたびに除去し、プロキシ資格情報がオリジンへ届かないようにします。
+  ファイル名はマニフェスト側の安全な ASCII 名だけを結合します。
+  マニフェストのファイル数は最大 64（`MAX_MATERIAL_FILES`）、1ファイル最大
+  64 MiB（`MAX_MATERIAL_FILE_BYTES`）、合計最大 256 MiB
+  （`MAX_MATERIAL_TOTAL_BYTES`）で、宣言超過はファイル取得前に失敗します。
+  既定 fetcher は読み込み中にマニフェスト／ファイルサイズ上限を超えたら打ち切り、
+  リクエストごとの timeout（`timeout_s` 省略時 30 秒、
+  `DEFAULT_MATERIAL_FETCH_TIMEOUT_S`）と取得全体の期限（`max_fetch_s` 省略時
+  300 秒、`DEFAULT_MATERIAL_MAX_FETCH_S`）を持ちます。全体期限は **リダイレクト・
+  ヘッダ・本文（chunk-size/trailer 行を含む）** の全体で強制し、既定 opener が
+  接続ソケットを包んで、ヘッダ行・chunk-size 行・trailer 行・本文チャンクのどの
+  読み込みでも残り時間を再計算してソケット timeout をリクエスト timeout と残り
+  時間の小さい方へ更新し、可能なら `read1` で読み、低速 drip でも期限超過で
+  打ち切ります。送信も 1 回ごとに残り時間を再計算します。接続段階（`getaddrinfo`
+  による DNS、解決アドレスごとの TCP 接続、プロキシ CONNECT、TLS ハンドシェイク）
+  は、各アドレス接続前とハンドシェイク前に残り時間でソケット timeout を絞りますが、
+  これは無通信 timeout であり接続段階は全体期限で有界ではありません。DNS
+  （`getaddrinfo`）は timeout 自体がなく OS リゾルバの待ちで無期限にブロックし得ます。
+  TCP 接続・プロキシ CONNECT・TLS ハンドシェイクも低速 drip の相手では timeout が
+  リセットされて無期限にブロックし得ます。これらのブロッキングな OS/TLS 呼び出しの
+  内部で wall-clock の全体期限は再強制しません（接続・ハンドシェイクから戻った直後に
+  期限を再確認するため、期限超過後の成功は返しません）。リダイレクト応答の本文は読まずに閉じます
+  （ヘッダと同じ recv で受信済みの最大 64KiB のバッファ分だけは保持され得るため、
+  巨大・低速なリダイレクト本文は有界で期限も超えません）。Location は正規化
+  （空白は `%20`、非 ASCII を含め percent-encode）し、`uri` フォールバックも
+  受け付けます。Location/uri が無いリダイレクトは本文を読まずに応答を閉じて通常の
+  HTTP エラーを返します。https→https リダイレクトは維持します。カスタム fetcher には timeout を渡さないため期限管理は
+  呼び出し側の責務ですが、返却後に上限・期限の検査を行います。マニフェスト自体の
+  署名検証は行わず、完全性は HTTPS の Release 資産配信と SHA256 照合に依存します。
+  検証は `image.load()` で実デコードするため、8192x8192 のような大寸法画像では
+  RGB 画素で約 201MB と作業領域を一時的に要します（RGBA/CMYK では約 268MB、
+  1 ファイルずつ順次デコード）。取得中のピークメモリには保持する圧縮バイト
+  （マニフェスト最大 1MiB、1ファイル最大 64MiB、合計宣言最大 256MiB）も含まれます。キャッシュは版ごとで、
+  有効な同じ版は再取得しません。キャッシュ破損時は同じ版では失敗し続けるため、
+  `cache_dir/<version>/` を削除して再実行して復旧します。同時取得で rename が競合
+  した場合は既存キャッシュを再検証して使います。版名・マニフェスト名は安全名のみ、
+  マニフェストはサイズ確認後に読み、symlink は拒否します。
+
+  `generated_test_charts` は構成を固定し、既定では 24 ファイルの既定仕様（名前・
+  形式・寸法・圧縮・variant）と完全一致を要求します。カスタム構成を生成した場合は
+  `load_calibration_material` / `fetch_calibration_material` に `expected_specs`
+  を渡して固定し、不一致は失敗します。`extracted_real` は既定では固定しませんが、
+  `expected_specs` を明示すれば同様に固定できます。`chart_algorithm_version` は
+  両出所で必須のマニフェスト項目で 2（`CHART_ALGORITHM_VERSION`）固定です。
+  `extracted_real` では画像生成器ではなく検証・メタデータ契約の版を表します。
+  CLI の既定材料版は `a<chart algorithm version>`（現在 `a2`）で、アルゴリズム版を
+  上げて再生成しても旧キャッシュ版を再利用しません。固定版を使い回す場合は材料版を
+  上げる（またはキャッシュの版ディレクトリを削除する）必要があります。
+  `extracted_real` には生成アルゴリズムがないため、版の更新はチャートアルゴリズム
+  版ではなくメタデータ・検証契約に従います。生成器は出力先の既存ファイルを
+  削除せず（明示的なオフライン生成ツール）、マニフェストは一時ファイルから原子的に
+  置換し、返却前に全体を再検証します。画像ファイル群は 1 枚ずつ in-place で書く
+  ため集合としての原子性はなく、再生成中のクラッシュで旧材料と新材料が混在し得ます
+  （集合ごと入れ替えるなら新しいディレクトリへ生成してください）。8192x8192 級の
+  生成は作業配列に数 GB を要するため大容量環境専用です。
 
 ## ライセンス
 

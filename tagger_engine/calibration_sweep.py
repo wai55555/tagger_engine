@@ -1038,7 +1038,7 @@ def run_calibration_sweep(
     *,
     measure: Callable[[SweepCondition], Any],
     context: CalibrationContext,
-    material_source: str,
+    material_source: Any,
     batch_step: int,
     workers_step: int,
     batch_ceiling: int,
@@ -1070,12 +1070,19 @@ def run_calibration_sweep(
       保存ゲートを通した payload だけを返す。合成構成は全体確認がないと保存せず、
       安全側採用（safe_fallback）は全体確認より優先して保存可否を判定する。
     - ``cancel_checker`` や測定のキャンセル結果では payload を返さない。
+    - ``material_source`` は保存結果の材料出所区分（文字列）または
+      ``CalibrationMaterial`` 等の ``material_source`` 属性を持つ材料インターフェース。
+      生成テストチャートは ``"synthetic"``、実画像抽出は ``"original"`` に対応し、
+      保存 payload の ``material_source`` と ``context.material_source`` の照合に
+      そのまま使われる。
     - 数値はすべて引数で受け、値域を検証する（既定値なし）。
     """
     if not callable(measure):
         raise ValueError("measure must be callable")  # noqa: TRY004
     if not isinstance(context, CalibrationContext):
         raise ValueError("context must be a CalibrationContext")  # noqa: TRY004
+    if not isinstance(material_source, str):
+        material_source = getattr(material_source, "material_source", None)
     if material_source not in CALIBRATION_MATERIAL_SOURCES:
         raise ValueError("material_source is not a known category")
     if composition not in CALIBRATION_COMPOSITIONS:

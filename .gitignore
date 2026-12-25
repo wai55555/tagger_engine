@@ -23,3 +23,5 @@
 !/tools/
 !/tools/ci_baselines.json
 !/tools/ci_gate.py
+!/tools/generate_calibration_charts.py
+!/tools/measure_calibration_chart_decode.py

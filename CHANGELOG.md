@@ -110,6 +110,149 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   天井・タイムアウト・余裕幅・回収上限・ポーリング間隔・予算は固定既定値のない
   必須の検証済み引数です。材料の取得・実画像抽出・実測値・UI は追加していません。
 
+- Calibration material test charts (Layer B): added
+  `MATERIAL_MANIFEST_SCHEMA_VERSION`, `CHART_ALGORITHM_VERSION`,
+  `CALIBRATION_MATERIAL_PROVENANCES`, `CalibrationChartSpec`,
+  `CalibrationMaterial`, `CalibrationMaterialFetch`,
+  `material_source_for_provenance`, `default_chart_specs`,
+  `render_calibration_chart`, `material_manifest_problems`,
+  `verify_material_files`, `generate_calibration_charts`,
+  `load_calibration_material` and `fetch_calibration_material`.
+  The generator deterministically creates 24 intentional calibration test charts
+  (4 resolutions above 448px model input x 3 formats x 2 compression tiers,
+  13,353,282 bytes / 12.74 MiB total, chart algorithm version 2) with a
+  versioned manifest containing SHA256, format/resolution/compression
+  composition, and visual targets (color checker, grayscale wedge, resolution
+  wedges, Siemens star, compression texture, fine grain, grid, alignment bars).
+  Format compression and chart complexity were rebalanced for decode-cost
+  equivalence: JPEG quality 74/78 progressive 4:4:4 (grain 0.30), PNG
+  compress_level 8/9 (grain 0.14), WebP lossless and quality 98 (grain 0.50),
+  keeping 8 JPEG / 8 PNG / 8 WebP and shared resolutions/variants. Decode cost
+  (PIL open+load+RGB convert, ms per megapixel) was measured against the same
+  local 88-image real set: representative per-format median ratios 0.97x
+  (JPEG, 2 real files), 1.13x (PNG, 82) and 1.01x (WebP, 4), aggregate median
+  1.13x / mean 1.08x / total 1.08x; over five runs the per-format median ratios
+  were JPEG 0.97x (0.94x-0.98x), PNG 1.14x (1.13x-1.16x), WebP 0.99x
+  (0.95x-1.01x) and overall 1.14x (1.13x-1.16x), all within 0.8x-1.25x. The
+  intended workload is the mixed-format chart set averaged over its format
+  composition, documented in README.
+  Retrieval enforces https-only manifest URLs (no query/fragment) and rejects
+  redirects to non-https URLs in the default opener (https-to-https redirects
+  are allowed) and its https-only blocker also rejects file:/data: URLs; the
+  opener is built per request with an env-only ProxyHandler
+  (environment variables read at request time, no system proxies, no cache),
+  `Proxy-authorization` is stripped on NO_PROXY bypass and on every redirect
+  (never sent to an origin server), safe ASCII file names, declared file count/file/total byte
+  limits (64 files, 64 MiB per file, 256 MiB total), streaming abort on limit
+  overflow, default timeouts (30 s per request, 300 s overall deadline) with
+  the overall deadline enforced during redirects/headers/body reading
+  (remaining time lowered into the response socket timeout per chunk, `read1`
+  where available, slow-drip bodies aborted at the deadline; the connect stage
+  is not bounded by the overall deadline: DNS getaddrinfo has no timeout and
+  TCP/CONNECT/TLS use only an inactivity timeout that a slow-drip peer can
+  reset, so the calling thread can block indefinitely and the wall-clock
+  deadline is not re-enforced inside those blocking calls; a past-deadline
+  success is never returned), actual image decode verification
+  (transcoded/truncated bodies rejected; 8192x8192 temporarily needs about
+  201 MB of RGB pixels plus working memory, about 268 MB for RGBA/CMYK, plus
+  retained compressed bytes up to the declared limits), per-version cache without
+  refetching the same version, and failed results with no material so
+  calibration is undetermined and table automatic values are used; retrieval
+  time is returned separately as elapsed_s. Generated-test-chart material is
+  pinned to the default 24-file specs (or caller-supplied expected_specs),
+  including rejecting self-consistent 24-file manifests with a changed
+  compression label, file name, variant or format, and manifest names colliding
+  with chart names are rejected; generated output is re-verified before return
+  (the manifest is replaced atomically; image files are written in place one by
+  one, so the set is not atomic across a crash during regeneration).
+  Material provenance maps generated_test_charts to synthetic and
+  extracted_real to original and can be passed to the sweep so saved results
+  keep the material source category. Per-format grain is wired explicitly into
+  generation (PNG and WebP lossless decoded pixels equal
+  `render_calibration_chart(..., grain=<format grain>)`), and each compression
+  label maps to an explicit save-parameter table (JPEG progressive + 4:4:4
+  sampling, WebP VP8L lossless and VP8 lossy, PNG levels 8/9) with unknown
+  labels raising an error; grain is bounded to 0..1 (ValueError for out-of-range
+  or non-finite values, TypeError for non-numbers) and only the most recent
+  rendered image is retained. `verify_material_files` also checks generated
+  chart encoding markers from the bytes (JPEG segment-scan SOF2 + 4:4:4
+  sampling, WebP first-chunk FourCC VP8L/VP8) even when
+  `verify_image_headers=False`, and `material_manifest_problems`
+  pins the generated composition. The CLI default material version
+  is `a<chart algorithm version>` (`a2`), so a new algorithm version does not
+  reuse an old cache directory; changing the material version is documented.
+  Decode-cost equivalence is explicitly scoped to the same fixed 88-image real
+  set (JPEG 2 / WebP 4 / PNG 82), charts/real ratio, ms/Mpx, the measured
+  environment, resolution-mix explanation for the per-file ratio, and the
+  overall-row definition; it is tuning, not independent validation. The decode
+  measurement tool rejects missing/empty/unreadable inputs on both chart and
+  real sides and reports per-format median/mean ms/Mpx ratios (charts / real),
+  resolution distributions and the measured environment including cpu and
+  logical_cpus.
+  No Release publishing, tagging, upload, network at import, real-image
+  extraction or Layer A changes are included.
+- 較正材料テストチャート（層B）: `MATERIAL_MANIFEST_SCHEMA_VERSION`、
+  `CHART_ALGORITHM_VERSION`、`CALIBRATION_MATERIAL_PROVENANCES`、
+  `CalibrationChartSpec`、`CalibrationMaterial`、`CalibrationMaterialFetch`、
+  `material_source_for_provenance`、`default_chart_specs`、
+  `render_calibration_chart`、`material_manifest_problems`、
+  `verify_material_files`、`generate_calibration_charts`、
+  `load_calibration_material`、`fetch_calibration_material` を追加。生成器は
+  意図を持った較正専用テストチャート 24 ファイル（448px 級入力より大きい
+  4 解像度 × 3 形式 × 2 圧縮、合計 13,353,282 バイト / 12.74 MiB、チャート
+  アルゴリズム版 2）を決定論的に生成し、版・SHA256・形式/解像度/圧縮構成を
+  含むマニフェストを出します（カラーチェッカー、グレースケール段階、解像度
+  ウェッジ、ジーメンススター、圧縮テクスチャ、微細グレイン、グリッド、位置合わせ
+  バー）。形式別のデコードコスト同等化のため圧縮とチャート複雑さを再配分し、
+  JPEG は quality 74/78 プログレッシブ 4:4:4（グレイン 0.30）、PNG は
+  compress_level 8/9（0.14）、WebP は lossless と quality 98（0.50）、形式
+  構成は 8 JPEG / 8 PNG / 8 WebP のまま解像度・variant を共通にしました。
+  同じローカル実画像 88 枚とのデコードコスト（PIL open+load+RGB convert、
+  ms/Mpx）実測は代表計測の形式別中央値比が JPEG 0.97x（実画像2枚）・PNG 1.13x
+  （82枚）・WebP 1.01x（4枚）、全体が中央値 1.13x・平均 1.08x・総時間/総画素
+  1.08x。5 回計測の中央値比は JPEG 0.97x（0.94x〜0.98x）・PNG 1.14x
+  （1.13x〜1.16x）・WebP 0.99x（0.95x〜1.01x）・全体 1.14x（1.13x〜1.16x）で、
+  すべて 0.8x〜1.25x 内です。想定ワークロードは形式構成の平均で効く前提である
+  旨を README に明記しました。取得は manifest_url を https のみ（query/fragment
+  なし）とし、既定 opener は https 以外へのリダイレクトも拒否（https→https は
+  許可）、https 限定ブロッカーで file:/data: URL も拒否、ファイル名を安全な ASCII 名に限定し、宣言ファイル数・1ファイル・合計の
+  上限（64 件・64 MiB・256 MiB）と読み込み中の上限打ち切り、既定 timeout（30
+  秒／全体 300 秒）を追加。全体期限はリダイレクト・ヘッダ・本文の読み込み中に
+  強制し、チャンクごとに残り時間を応答ソケットの timeout へ反映、可能なら
+  `read1` を使い、低速 drip でも期限超過で打ち切ります。接続段階は全体期限で有界
+  ではありません（DNS getaddrinfo は timeout なし、TCP/CONNECT/TLS は無通信 timeout
+  のみで低速 drip によりリセットされ無期限にブロックし得る。ブロッキング呼び出し
+  内部で wall-clock 期限は再強制しませんが、戻った直後の再確認で期限超過後の成功は
+  返しません）。opener はリクエストごとに構築し、環境変数プロキシだけを呼び出し時に
+  読む（システムプロキシ・キャッシュなし）。Proxy-authorization は NO_PROXY bypass と
+  リダイレクトで除去します。実際の画像デコード確認（transcoded/切り詰め画像の拒否、8192x8192
+  は RGB 画素で約 201MB＋作業領域、RGBA/CMYK は約 268MB、取得中は宣言上限までの
+  圧縮バイトも保持）も実施。版ごとにキャッシュして同じ版は再取得
+  せず、失敗・破損・オフラインは material=None の失敗で較正を判定不能として表引き
+  自動値へ戻し、取得時間を elapsed_s で別途返します。生成テストチャートは既定 24
+  ファイル仕様（または呼び出し側の expected_specs）へ固定し、24 件のままでも圧縮
+  ラベル・ファイル名・variant・形式が違う自己整合マニフェストを拒否し、チャート名と
+  衝突する manifest_name も拒否、返却前に再検証します（マニフェストは原子的に置換、
+  画像は 1 枚ずつ in-place のため再生成中のクラッシュで集合は非原子的）。材料出所は
+  generated_test_charts → synthetic、extracted_real → original に対応し、掃引へ
+  渡すと保存結果の material_source に残ります。形式別 grain は生成へ明示配線し
+  （PNG と WebP lossless の復号画素が形式別 grain 指定の
+  `render_calibration_chart` と一致）、圧縮ラベルは明示保存対応表（JPEG は
+  progressive・4:4:4、WebP は VP8L/VP8、PNG は level 8/9）で符号化し未知ラベルは
+  例外にします。grain は 0..1 に制限し（範囲外・非有限は ValueError、非数値は
+  TypeError）、保持描画画像は直前の 1 枚だけにします。`verify_material_files` は
+  `verify_image_headers=False` でも生成チャートの符号化マーカー（JPEG はセグメント
+  走査で SOF2・4:4:4 サンプリング、WebP は先頭チャンク FourCC の VP8L/VP8）を
+  バイト列から検査し、`material_manifest_problems` が生成構成を固定します。
+  CLI の既定材料版を `a<チャートアルゴリズム版>`（現在 `a2`）にして新アルゴリズムで
+  旧キャッシュ版を再利用しないようにし、材料版を上げる運用も文書化しました。
+  デコードコスト同等の結論は同じ固定実画像 88 枚（JPEG 2 / WebP 4 / PNG 82）・
+  charts/real 比・ms/Mpx・実測環境・解像度構成差の説明・overall の定義まで範囲を
+  明記し、独立検証ではないことを記載しました。計測ツールはチャート側・実画像側とも
+  不存在・空・読取不能をエラー終了とし、形式別の中央値/平均 ms/Mpx 比（charts /
+  real）・解像度分布・cpu と logical_cpus を含む実測環境を出力します。Release 公開・
+  タグ・アップロード・import 時ネットワーク・実画像抽出・層A変更は含みません。
+
 ### Fixed
 
 - Calibration core hardening: `safe_fallback` saved/applied values must match the

@@ -1259,13 +1259,47 @@ CHANGELOG entry.
   undetermined selection (not adopted) and no payload. Timeouts,
   grace/recovery bounds, poll interval, budget, step and ceiling values are
   validated arguments without fixed numeric defaults.
+- Calibration material (test charts) (`tagger_engine.calibration_material`,
+  re-exported at the package root): `MATERIAL_MANIFEST_SCHEMA_VERSION`,
+  `CHART_ALGORITHM_VERSION`, `CALIBRATION_MATERIAL_PROVENANCES`,
+  `CalibrationChartSpec`, `CalibrationMaterial`, `CalibrationMaterialFetch`,
+  `material_source_for_provenance`, `default_chart_specs`,
+  `render_calibration_chart`, `material_manifest_problems`,
+  `verify_material_files`, `generate_calibration_charts`,
+  `load_calibration_material`, `fetch_calibration_material`.
+  `generate_calibration_charts` deterministically writes the test-chart set and
+  a manifest with version, file list, SHA256, sizes, formats, resolutions and
+  compression settings (no timestamps). `material_manifest_problems` and
+  `verify_material_files` validate the manifest, SHA256, regular files, format
+  and dimensions; for generated_test_charts verification also checks encoding
+  markers directly from the bytes (JPEG frame header segment must be progressive
+  SOF2 with 4:4:4 sampling; WebP first chunk FourCC must be VP8L for lossless
+  and VP8 for lossy) even when `verify_image_headers=False`, and the manifest
+  composition is pinned as documented below. `fetch_calibration_material` downloads from a Release asset
+  manifest URL only when explicitly called, verifies every downloaded file,
+  caches under the version directory and never refetches the same version;
+  corruption, hash/size mismatch, offline or fetch failure returns status
+  failed with no material so calibration is not saved and the caller uses the
+  table automatic values. Retrieval/verification time is returned separately in
+  elapsed_s (not part of the calibration budget). Material provenance maps
+  generated_test_charts to synthetic and extracted_real to original, and
+  `CalibrationMaterial.material_source` can be passed directly to
+  `run_calibration_sweep` so saved results retain the material source category;
+  real-image extraction itself is not implemented. See
+  [Calibration material (test charts)](#calibration-material-test-charts) for
+  the composition table, deterministic design and the measured decode-cost
+  result (per-format median ratios JPEG 0.97x / PNG 1.13-1.14x / WebP
+  0.99-1.01x, all within 0.8x-1.25x; equivalent per format and overall, within
+  the scope of the fixed 88-image real set, charts/real ratio, ms/Mpx and the
+  measured environment described there).
 ### Not guaranteed
 
 - Any name not listed above. In particular `tagger_engine.text_io` as a whole,
   every underscore-prefixed name, and any submodule import other than the layer
   B names listed for `tagger_engine.providers`,
-  `tagger_engine.calibration` and `tagger_engine.calibration_sweep` (other
-  submodules are internal and may be renamed at any time).
+  `tagger_engine.calibration`, `tagger_engine.calibration_sweep` and
+  `tagger_engine.calibration_material` (other submodules are internal and may be
+  renamed at any time).
 - These names are not part of either layer and are **no longer in `__all__`**:
   `DEFAULT_CHARACTER_THRESHOLD`, `DEFAULT_TAG_OUTPUT_CAP`,
   `flatten_alpha_to_rgb`, `make_cpu_session_options`,
@@ -1274,7 +1308,7 @@ CHANGELOG entry.
   re-exporting them at the package root); import them from the submodule that
   defines them (`tagger_engine.core`, `tagger_engine.registry`) if needed.
   They stay unguaranteed there — the submodule itself may change. `__all__`
-  now holds 84 names: the layer A and layer B surface only.
+  now holds 98 names: the layer A and layer B surface only.
 
 ### Behaviour contract
 
@@ -2078,6 +2112,240 @@ taggers without the pipeline interface) and single-image inference
 goes through the batched submission path; they keep their previous memory
 behaviour. The gated path is the batched pipeline (`run_tagging` /
 `collect_tag_results`) with a two-stage tagger.
+
+## Calibration material (test charts)
+
+The calibration material is a curated test-chart set, not a collection of
+meaningless noise images. It is generated deterministically by the repository
+script `tools/generate_calibration_charts.py` using
+`tagger_engine.calibration_material.generate_calibration_charts`. Release
+publication, tagging and asset upload are separate operations and are not done
+by this module.
+
+### Composition table
+
+The default set has **24 files, 13,353,282 bytes (12.74 MiB)** total. The size
+is small enough for a Release download and for one cached copy per version, and
+24 images keep each sweep condition's material pass short relative to the
+roughly two-minute calibration budget (the material is fetched once per version
+and is not re-downloaded for every condition or run).
+
+| Resolution | Band | Formats | Compression settings | Files |
+|---:|---|---|---|---:|
+| 640x480 | 4:3 small, above 448px model input | JPEG, PNG, WebP | JPEG quality 74/78 progressive 4:4:4; PNG compress_level 8/9; WebP lossless and quality 98 | 6 |
+| 1024x768 | 4:3 medium, above 448px model input | JPEG, PNG, WebP | same | 6 |
+| 1280x720 | 16:9 HD, above 448px model input | JPEG, PNG, WebP | same | 6 |
+| 1600x1200 | 4:3 large, above 448px model input | JPEG, PNG, WebP | same | 6 |
+
+Each resolution contributes 3 formats x 2 compression tiers (8 files per format
+overall). The format corpus mix stays 8 JPEG / 8 PNG / 8 WebP and the resolutions
+and variants are shared across formats, but the pre-encoding pixels are NOT the
+same per format: the fine calibration-grain amplitude is format-specific (JPEG
+0.30, PNG 0.14, WebP 0.50) as the deterministic complexity control. Calling
+`render_calibration_chart` directly with its default `grain=1.0` does not match
+any format value in the material set; `grain` must be in 0..1 (out-of-range or
+non-finite values raise ValueError, non-numbers raise TypeError), and `grain`
+scales only the fine
+full-frame noise (drawing step 5) that is added across the whole frame,
+including over the structural targets; the targets themselves (color checker,
+grayscale wedge, gradient, resolution wedges, Siemens star, compression texture,
+alignment bars) are not resized, moved or removed, only overlaid with noise. Compression is tuned per format to match real
+format-wise decode cost: JPEG uses progressive 4:4:4 at quality 74 and 78, PNG is
+lossless at compress_level 8 and 9, WebP is lossless (quality 80, method 4) and
+lossy quality 98. The manifest records the exact per-file SHA256, byte size,
+format, width, height, compression label and variant, plus the aggregated
+composition summary. Each format/compression encoding is explicit (JPEG
+progressive + 4:4:4 sampling, WebP VP8L lossless and VP8 lossy) and the
+generator keeps only the most recent rendered image in memory (same-resolution,
+variant and format compression tiers reuse it); a large custom spec (up to
+8192x8192) needs several GB for one render buffer.
+
+### Test chart design and determinism
+
+Each chart contains intentional calibration targets: a 6x4 color checker with
+a fixed palette, a 16-step grayscale wedge, a color gradient strip, resolution
+wedges at periods 2 through 24 pixels, a Siemens star (spokes and orientation
+vary by deterministic variant), a compression-stress texture patch, fine
+calibration grain, a calibration grid and corner alignment bars. The drawing
+uses only Pillow primitives and NumPy with fixed seeds and no timestamps,
+fonts, EXIF or environment-dependent metadata. `CHART_ALGORITHM_VERSION` is 2
+(the format-wise complexity and compression reallocation); the manifest version
+is caller supplied. Running the generator twice with the same version and specs
+produces identical image bytes and an identical manifest (in the measured
+environment Python 3.12, Pillow 13.0.0, NumPy 2.5.5, x86_64 Linux; different
+Pillow/libwebp encoder versions can change encoded bytes, in which case the
+manifest generated in that release environment is the source of truth).
+
+### Decode cost measurement (format-wise equivalent within the measured scope)
+
+Decode cost was measured with `tools/measure_calibration_chart_decode.py` on the
+full 24-chart set and the same local real-image set of 88 images as before
+(82 PNG, 4 WebP, 2 JPEG; 22,987,437 bytes / 21.92 MiB). The operation per file
+is PIL open + load + RGB convert (matching the engine's decode/preprocess RGB
+path), after warming up 3 files, taking the median of 5 repeats per file in one
+process. The real set was passed with repeated `--real-dir` arguments; real
+images are not bundled or fetched by this repository. Units below are
+**milliseconds per megapixel** (ms/Mpx). The ratio direction is charts / real;
+a value inside 0.8x-1.25x is treated as equivalent.
+
+Measurement environment (also emitted by the tool's `environment` object as
+`python`/`platform`/`machine`/`cpu`/`logical_cpus`/`pillow`/`numpy`): Python
+3.12.3, Pillow 13.0.0, NumPy 2.5.5, Linux-6.18.40.1-microsoft-standard-WSL2
+x86_64 (glibc 2.39), 13th Gen Intel Core i5-13600KF (20 logical CPUs).
+
+Real-image resolution distribution: 1100x606 x70, 1100x688 x7, 520x420 x2, and
+one each of 1002x1029, 1289x1077, 1342x1080, 1915x1080, 1930x1074, 915x1001,
+924x1029, 977x1007, 977x1109. Chart resolution distribution: 640x480 x6,
+1024x768 x6, 1280x720 x6, 1600x1200 x6.
+
+Representative measurement run (charts 24 vs real 88):
+
+| Metric | Test charts (24) | Real images (88) | Ratio (charts / real) |
+|---|---:|---:|---:|
+| Mean decode time per file | 11.75 ms | 8.10 ms | 1.45x |
+| Median decode time per file | 10.36 ms | 7.19 ms | 1.44x |
+| Mean decode ms per megapixel | 11.95 | 11.04 | 1.08x |
+| Median decode ms per megapixel | 12.13 | 10.74 | 1.13x |
+| Overall ms per megapixel (total time / total pixels) | 11.94 | 11.08 | 1.08x |
+
+Per-format comparison (median ms/Mpx; the real set has only 2 JPEG and 4 WebP):
+
+| Format | Charts (n) | Charts ms/Mpx | Real (n) | Real ms/Mpx | Ratio median ms/Mpx |
+|---|---:|---:|---:|---:|---:|
+| JPEG | 8 | 7.81 | 2 | 8.06 | 0.97x |
+| PNG | 8 | 12.13 | 82 | 10.74 | 1.13x |
+| WebP | 8 | 15.74 | 4 | 15.62 | 1.01x |
+
+Across five repeated measurement runs, the median of per-run median ms/Mpx
+ratios was JPEG 0.97x (range 0.94x-0.98x), PNG 1.14x (1.13x-1.16x), WebP 0.99x
+(0.95x-1.01x), and overall 1.14x (1.13x-1.16x). All per-format ratios and the
+aggregate ratios are within the 0.8x-1.25x range in every run; the per-format
+mean-ms/Mpx ratios were JPEG 0.94x-1.01x, PNG 1.12x-1.16x and WebP 1.05x-1.08x.
+
+The test charts are therefore treated as decode-cost equivalent at both the
+per-format and aggregate level, **within the scope of this measurement**: the
+same fixed 88-image real set (JPEG 2 / WebP 4 / PNG 82), ratio direction
+charts / real, per-image decode time in **ms per megapixel** (PIL open + load +
+RGB convert), measured in the environment above. Because the chart set was
+tuned against this same real set, these ratios are not independent validation;
+re-measure against another real corpus for a different workload. The per-file
+mean/median time ratios (~1.45x) are higher than the per-megapixel ratios
+because the real set is dominated by 1100x606 images while the charts include
+larger resolutions (the 1600x1200 charts are 1.92 MP), i.e. a resolution-mix
+difference, not a per-pixel cost difference. The "overall" row is total time
+divided by total pixels (not the median of per-file ratios); the five-run
+overall 1.14x figure is the median of per-run median ms/Mpx ratios, and the
+five-run values are also reported separately from the representative run.
+**Intended workload**: the calibration sweep decodes the mixed-format chart set
+as a workload, so the effective cost is the average over the format composition
+(8 JPEG / 8 PNG / 8 WebP, shared resolutions and variants), not a single isolated
+format. A caller that feeds only one format should compare that format's ratio
+and re-measure in its own environment. Decode time depends on hardware and
+library versions; re-run `tools/measure_calibration_chart_decode.py` in the
+target environment when changing the decoder stack.
+
+### Retrieval, verification and cache
+
+`fetch_calibration_material` takes a Release manifest URL, a version and a cache
+directory, and an optional fetcher callable for explicit injection/testing. It
+downloads the manifest and files only on an explicit call (the default urllib
+fetcher is imported lazily); each file is checked for byte size, SHA256, regular
+file, format and dimensions and is actually decoded (`image.load()`) so a
+truncated or transcoded body with a matching hash/header is rejected. A failed download,
+offline condition, bad hash or corrupt cached material returns status failed
+with material None and elapsed_s (the retrieval time reported separately for UI
+display, not included in the calibration budget); the caller must treat
+calibration as undetermined, not save a result, and use the table automatic
+values.
+
+Trust boundary and limits: `manifest_url` must be `https` with no query or
+fragment, and the default fetcher's opener also rejects redirects to any
+non-https URL (https-to-https redirects such as GitHub Release asset redirects
+are allowed). The opener is built for each request (it does not call
+`urllib.request.install_opener()`, and there is no process-wide opener cache);
+its https-only blocker also rejects `file:` and `data:` URLs before the standard
+FileHandler/DataHandler can run (multi-layer defense);
+proxy settings are read from the environment variables at request time
+(`HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`, case-insensitive as in
+`urllib.request.getproxies_environment()`), and OS-level system proxies
+(Windows registry / macOS sysconf) and application-installed openers are not
+used. Because the opener is rebuilt per request (manifest and every file),
+changing proxy environment variables takes effect from the next request (for
+example the next file in the same fetch), not only the next fetch call.
+`Proxy-authorization` credentials are stripped on NO_PROXY bypass and on every
+redirect request so proxy credentials never reach an origin server.
+Chart file names are safe ASCII names from the
+manifest joined to the manifest's base URL; manifest files may declare at most
+64 entries, 64 MiB per file and 256 MiB in total (`MAX_MATERIAL_FILES`,
+`MAX_MATERIAL_FILE_BYTES`, `MAX_MATERIAL_TOTAL_BYTES`). Declared overruns fail
+before any file download; the default fetcher also aborts while reading when a
+response exceeds the manifest/file size limit, using a per-request timeout of
+30 s (`DEFAULT_MATERIAL_FETCH_TIMEOUT_S` when `timeout_s` is omitted) and an
+overall fetch deadline of 300 s (`DEFAULT_MATERIAL_MAX_FETCH_S` when
+`max_fetch_s` is omitted). The overall deadline applies to **redirects, headers and body, including
+chunk-size and trailer lines**: the default opener wraps the connection socket
+so every read (header line, chunk-size line, trailer line, body chunk)
+recomputes the remaining time and sets the socket timeout to the smaller of the
+per-request timeout and the remaining time, reads with `read1` when available,
+and aborts with a deadline failure once the deadline has passed even for a slow
+drip response. Sending request bytes also recomputes the remaining time before
+each send. The connect stage is **not bounded** by the overall deadline. DNS resolution
+(`getaddrinfo`) has no timeout at all and can block indefinitely in the OS
+resolver. TCP connect per resolved address, proxy CONNECT and TLS handshake
+set the socket timeout to the remaining time before each address connect and
+before the handshake, but that is an inactivity timeout only: a slow-drip
+peer can reset it and block indefinitely, and the wall-clock deadline is not
+re-enforced inside those blocking OS/TLS calls. The deadline is checked again
+as soon as connect/handshake returns, so a past-deadline success is never
+returned, but the calling thread can block past `max_fetch_s`. Redirect response
+bodies are not read (the response file object is closed without reading); the
+only bytes retained are those already received in the same recv as the headers
+(at most 64 KiB), so a huge or slow redirect body is bounded and cannot exceed
+the deadline, while https-to-https redirects keep working. Location headers are
+normalized (spaces to `%20`, percent-encoding including non-ASCII values) and
+the `uri` fallback header is accepted; a redirect without a Location/uri header
+closes the response without reading and returns the normal HTTP error. A custom `fetcher` is not passed a
+timeout and must manage its own deadlines; the limit and deadline checks still
+apply after it returns. The manifest itself is not signed; integrity relies on
+the HTTPS Release asset delivery plus SHA256 verification. Verification decodes
+each image body with `image.load()`, so a large image such as 8192x8192
+temporarily needs about 201 MB of RGB pixels plus working memory (about 268 MB
+for RGBA or CMYK; files are decoded one at a time). Peak memory during a fetch
+also includes the compressed bytes retained in memory (manifest up to 1 MiB,
+each file up to 64 MiB, total declared up to 256 MiB). The cache is keyed by version
+and a valid cached version is never re-downloaded; a changed version fetches a
+new cache directory. Cache corruption fails permanently for that version until
+the cache directory `cache_dir/<version>/` is removed and the fetch is retried.
+Concurrent fetches that race on the final cache rename re-validate and return
+the existing valid cache. Version and result files follow the same safety rules
+as the rest of the calibration API (safe version names, no path traversal,
+safe manifest names, manifest size checked before reading, no symlinked result
+files for cache validation).
+
+For `generated_test_charts`, the manifest composition is fixed: by default it
+must match the 24-file default chart specs (names, formats, dimensions,
+compression and variant), and callers that generate custom specs must pass
+`expected_specs` to `load_calibration_material` / `fetch_calibration_material`
+to pin their composition; a mismatch fails. `extracted_real` is not pinned by
+default but can be pinned by passing `expected_specs` explicitly. `chart_algorithm_version` is a required manifest
+schema field for both provenances and must equal 2 (`CHART_ALGORITHM_VERSION`);
+for
+`extracted_real` it identifies the metadata/verification contract rather than
+the image generator. The CLI default material version is `a<chart algorithm
+version>` (currently `a2`), so regenerating with a new algorithm version does
+not reuse an old cache directory; a caller reusing a fixed version across
+algorithm changes must bump the material version (or delete the cached
+version directory) or fetching will fail on the mismatched manifest.
+`extracted_real` has no generator algorithm, so its version bump follows the
+metadata/verification contract, not the chart algorithm version. The generator writes into the target directory without
+deleting existing files (`generate_calibration_charts` is an explicit offline
+authoring tool; the manifest is replaced atomically and generated output is
+re-verified before returning). The image files themselves are written in place
+one by one, so the set is not atomic across a crash during regeneration: old
+and new images can be mixed until a full rerun (to swap a whole set atomically,
+generate into a new directory first). Generating at 8192x8192 needs several GB
+for the working arrays (the default specs max out at 1600x1200), so it is for
+large-memory environments.
 
 ## License
 
