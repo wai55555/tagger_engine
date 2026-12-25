@@ -1274,8 +1274,8 @@ CHANGELOG entry.
   and dimensions; for generated_test_charts verification also checks encoding
   markers directly from the bytes (JPEG frame header segment must be progressive
   SOF2 with 4:4:4 sampling; WebP first chunk FourCC must be VP8L for lossless
-  and VP8 for lossy), and the manifest composition is pinned as documented
-  below. `fetch_calibration_material` downloads from a Release asset
+  and VP8 for lossy) even when `verify_image_headers=False`, and the manifest
+  composition is pinned as documented below. `fetch_calibration_material` downloads from a Release asset
   manifest URL only when explicitly called, verifies every downloaded file,
   caches under the version directory and never refetches the same version;
   corruption, hash/size mismatch, offline or fetch failure returns status
@@ -2176,7 +2176,7 @@ environment Python 3.12, Pillow 13.0.0, NumPy 2.5.5, x86_64 Linux; different
 Pillow/libwebp encoder versions can change encoded bytes, in which case the
 manifest generated in that release environment is the source of truth).
 
-### Decode cost measurement (format-wise equivalent)
+### Decode cost measurement (format-wise equivalent within the measured scope)
 
 Decode cost was measured with `tools/measure_calibration_chart_decode.py` on the
 full 24-chart set and the same local real-image set of 88 images as before
@@ -2251,7 +2251,7 @@ directory, and an optional fetcher callable for explicit injection/testing. It
 downloads the manifest and files only on an explicit call (the default urllib
 fetcher is imported lazily); each file is checked for byte size, SHA256, regular
 file, format and dimensions and is actually decoded (`image.load()`) so a
-truncated body with a matching hash/header is rejected. A failed download,
+truncated or transcoded body with a matching hash/header is rejected. A failed download,
 offline condition, bad hash or corrupt cached material returns status failed
 with material None and elapsed_s (the retrieval time reported separately for UI
 display, not included in the calibration budget); the caller must treat
@@ -2261,15 +2261,15 @@ values.
 Trust boundary and limits: `manifest_url` must be `https` with no query or
 fragment, and the default fetcher's opener also rejects redirects to any
 non-https URL (https-to-https redirects such as GitHub Release asset redirects
-are allowed). The opener is built per call (it does not call
+are allowed). The opener is built for each request (it does not call
 `urllib.request.install_opener()`, and there is no process-wide opener cache);
 its https-only blocker also rejects `file:` and `data:` URLs before the standard
 FileHandler/DataHandler can run (multi-layer defense);
-proxy settings are read from the environment variables at call time
+proxy settings are read from the environment variables at request time
 (`HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`, case-insensitive as in
 `urllib.request.getproxies_environment()`), and OS-level system proxies
 (Windows registry / macOS sysconf) and application-installed openers are not
-used. The opener is rebuilt for each request (manifest and every file), so
+used. Because the opener is rebuilt per request (manifest and every file),
 changing proxy environment variables takes effect from the next request (for
 example the next file in the same fetch), not only the next fetch call.
 `Proxy-authorization` credentials are stripped on NO_PROXY bypass and on every

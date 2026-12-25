@@ -139,9 +139,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   Retrieval enforces https-only manifest URLs (no query/fragment) and rejects
   redirects to non-https URLs in the default opener (https-to-https redirects
   are allowed) and its https-only blocker also rejects file:/data: URLs; the
-  opener is built per call with an env-only ProxyHandler
-  (environment variables read at call time, no system proxies, no cache),
-  safe ASCII file names, declared file count/file/total byte
+  opener is built per request with an env-only ProxyHandler
+  (environment variables read at request time, no system proxies, no cache),
+  `Proxy-authorization` is stripped on NO_PROXY bypass and on every redirect
+  (never sent to an origin server), safe ASCII file names, declared file count/file/total byte
   limits (64 files, 64 MiB per file, 256 MiB total), streaming abort on limit
   overflow, default timeouts (30 s per request, 300 s overall deadline) with
   the overall deadline enforced during redirects/headers/body reading
@@ -175,7 +176,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   or non-finite values, TypeError for non-numbers) and only the most recent
   rendered image is retained. `verify_material_files` also checks generated
   chart encoding markers from the bytes (JPEG segment-scan SOF2 + 4:4:4
-  sampling, WebP first-chunk FourCC VP8L/VP8), and `material_manifest_problems`
+  sampling, WebP first-chunk FourCC VP8L/VP8) even when
+  `verify_image_headers=False`, and `material_manifest_problems`
   pins the generated composition. The CLI default material version
   is `a<chart algorithm version>` (`a2`), so a new algorithm version does not
   reuse an old cache directory; changing the material version is documented.
@@ -239,9 +241,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   progressive・4:4:4、WebP は VP8L/VP8、PNG は level 8/9）で符号化し未知ラベルは
   例外にします。grain は 0..1 に制限し（範囲外・非有限は ValueError、非数値は
   TypeError）、保持描画画像は直前の 1 枚だけにします。`verify_material_files` は
-  生成チャートの符号化マーカー（JPEG はセグメント走査で SOF2・4:4:4 サンプリング、
-  WebP は先頭チャンク FourCC の VP8L/VP8）もバイト列から検査し、
-  `material_manifest_problems` が生成構成を固定します。
+  `verify_image_headers=False` でも生成チャートの符号化マーカー（JPEG はセグメント
+  走査で SOF2・4:4:4 サンプリング、WebP は先頭チャンク FourCC の VP8L/VP8）を
+  バイト列から検査し、`material_manifest_problems` が生成構成を固定します。
   CLI の既定材料版を `a<チャートアルゴリズム版>`（現在 `a2`）にして新アルゴリズムで
   旧キャッシュ版を再利用しないようにし、材料版を上げる運用も文書化しました。
   デコードコスト同等の結論は同じ固定実画像 88 枚（JPEG 2 / WebP 4 / PNG 82）・

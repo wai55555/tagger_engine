@@ -1769,8 +1769,7 @@ def test_opener_registers_https_redirect_and_deadline_connection(monkeypatch):
     assert https_handler.https_open(request) == "response"
     assert seen["deadline_kwarg"] == 1234.5
     # context はハンドラの _context から渡される。
-    if hasattr(https_handler, "_context"):
-        assert seen["context"] is https_handler._context  # type: ignore[attr-defined]
+    assert seen["context"] is https_handler._context  # type: ignore[attr-defined]
     assert seen["connection_class"].__name__ == "_DeadlineHTTPSConnection"
     assert seen["connection_class"].__module__ == material_module.__name__
     # http/ftp/file/data は同じ opener でもブロックされる（https 限定の多層防御）。
@@ -1796,12 +1795,17 @@ def test_opener_registers_https_redirect_and_deadline_connection(monkeypatch):
     assert material_module._make_opener() is not material_module._make_opener()
     # プロキシ環境変数がある場合は opener に環境変数プロキシハンドラが入り、
     # file:/data: も opener 経由で拒否される。
-    for name in ("HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"):
+    for name in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy",
+                 "NO_PROXY", "no_proxy", "ALL_PROXY", "all_proxy"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("HTTPS_PROXY", "http://user:pass@proxy.invalid:8080")
     opener_with_proxy = material_module._make_opener()
-    assert any(isinstance(h, urllib.request.ProxyHandler)
-               for h in opener_with_proxy.handlers)
+    proxy_handlers = [
+        h for h in opener_with_proxy.handlers
+        if isinstance(h, urllib.request.ProxyHandler)]
+    assert len(proxy_handlers) == 1
+    assert proxy_handlers[0].proxies.get("https") == (  # type: ignore[attr-defined]
+        "http://user:pass@proxy.invalid:8080")
     for blocked_url in ("file:///etc/hostname", "data:text/plain,hi"):
         with pytest.raises(urllib.error.URLError, match="only https"):
             opener_with_proxy.open(urllib.request.Request(blocked_url), timeout=2)
@@ -2431,9 +2435,9 @@ def test_proxy_handler_uses_environment_only_and_respects_no_proxy(monkeypatch):
     monkeypatch.setenv("HTTPS_PROXY", "http://env-proxy.invalid:8080")
     monkeypatch.setenv("NO_PROXY", "example.invalid")
     handler = material_module._make_proxy_handler()
-    assert handler.proxies.get("https") == "http://env-proxy.invalid:8080"
-    assert handler.proxies.get("no") == "example.invalid"
     assert isinstance(handler, urllib.request.ProxyHandler)
+    assert handler.proxies == {  # type: ignore[attr-defined]
+        "https": "http://env-proxy.invalid:8080", "no": "example.invalid"}
     # 呼び出し時点の環境変数が使われる（opener はキャッシュされない）。
     request = urllib.request.Request("https://example.invalid/x")
     # NO_PROXY に一致するホストはプロキシを使わない。
@@ -2444,13 +2448,12 @@ def test_proxy_handler_uses_environment_only_and_respects_no_proxy(monkeypatch):
     handler2 = material_module._make_proxy_handler()
     assert handler2.proxies.get("https") == "http://env-proxy2.invalid:9090"
 
-    # 環境変数を消すとプロキシは空になる。
-    monkeypatch.delenv("HTTPS_PROXY", raising=False)
-    monkeypatch.delenv("NO_PROXY", raising=False)
-    monkeypatch.delenv("https_proxy", raising=False)
-    monkeypatch.delenv("no_proxy", raising=False)
+    # 環境変数を消すとプロキシは空になる（大小・HTTP/ALL 系まで揃えて消す）。
+    for name in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy",
+                 "NO_PROXY", "no_proxy", "ALL_PROXY", "all_proxy"):
+        monkeypatch.delenv(name, raising=False)
     handler3 = material_module._make_proxy_handler()
-    assert "https" not in handler3.proxies
+    assert handler3.proxies == {}
 
 
 def test_proxy_auth_stripped_on_no_proxy_bypass_and_redirect(monkeypatch):
@@ -2511,6 +2514,75 @@ def test_proxy_auth_stripped_on_no_proxy_bypass_and_redirect(monkeypatch):
     assert isinstance(new_request, urllib.request.Request)
     assert not new_request.has_header("Proxy-authorization")
     assert new_request.get_header("X-keep") == "1"
+
+
+def test_redirect_chain_does_not_reattach_proxy_auth_and_proxy_reapplies(
+    monkeypatch,
+):
+    import base64
+    import urllib.request
+
+    for name in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy",
+                 "NO_PROXY", "no_proxy", "ALL_PROXY", "all_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HTTPS_PROXY", "http://user:pass@proxy.invalid:8080")
+    monkeypatch.setenv("NO_PROXY", "origin.example")
+
+    class Fp:
+        def __init__(self):
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    class Parent:
+        def __init__(self):
+            self.calls = []
+
+        def open(self, req, timeout=None):
+            self.calls.append(req)
+            return req
+
+    opener = material_module._make_opener()
+    redirect_handler = next(
+        h for h in opener.handlers
+        if isinstance(h, urllib.request.HTTPRedirectHandler))
+    proxy_handler = next(
+        h for h in opener.handlers
+        if isinstance(h, urllib.request.ProxyHandler))
+    parent = Parent()
+    redirect_handler.parent = parent  # type: ignore[attr-defined]
+    proxy_handler.parent = parent  # type: ignore[attr-defined]
+
+    # 1) プロキシ対象リクエストに認証ヘッダが付き、proxy へ set_proxy される。
+    req1 = urllib.request.Request("https://proxy-target.example/a")
+    proxy_handler.proxy_open(req1, "http://user:pass@proxy.invalid:8080", "https")
+    assert req1.has_header("Proxy-authorization")
+    assert req1.host == "proxy.invalid:8080"
+    # 2) リダイレクトで認証ヘッダは除去される。
+    req2 = redirect_handler.http_error_302(
+        req1, Fp(), 302, "Found",  # type: ignore[arg-type]
+        {"location": "https://proxy-target.example/b"})  # type: ignore[arg-type]
+    assert req2 is not None and not req2.has_header("Proxy-authorization")
+    # 3) リダイレクト先が NO_PROXY 一致ホストなら proxy へ書き換えられず、
+    #    認証ヘッダも再付与されない。
+    req3 = redirect_handler.http_error_302(
+        req1, Fp(), 302, "Found",  # type: ignore[arg-type]
+        {"location": "https://origin.example/c"})  # type: ignore[arg-type]
+    assert req3 is not None and not req3.has_header("Proxy-authorization")
+    assert proxy_handler.proxy_open(
+        req3, "http://user:pass@proxy.invalid:8080", "https") is None
+    assert not req3.has_header("Proxy-authorization")
+    assert req3.host == "origin.example"
+    # 4) リダイレクト先が再びプロキシ対象なら proxy_open が認証ヘッダを付ける。
+    req4 = urllib.request.Request("https://proxy-target.example/d")
+    req4.add_header(
+        "Proxy-authorization",
+        "Basic " + base64.b64encode(b"user:pass").decode("ascii"))
+    assert proxy_handler.proxy_open(
+        req4, "http://user:pass@proxy.invalid:8080", "https") is None
+    assert req4.has_header("Proxy-authorization")
+    assert req4.host == "proxy.invalid:8080"
 
 
 def test_deadline_connect_uses_remaining_time_per_address(monkeypatch):
@@ -2661,16 +2733,38 @@ def test_verify_material_files_accepts_generated_default(default_charts):
         default_charts.manifest, default_charts.base_dir) == []
 
 
+def _jpeg_sof(marker: int, *, sampling: int = 0x11,
+              nf: int = 3, fill: bytes = b"") -> bytes:
+    """JPEG SOI + APP0 + SOF セグメントを正しい長さ・nf で組み立てる。"""
+    app0_payload = b"JFIF\x00\x00"
+    app0 = b"\xff\xe0" + (2 + len(app0_payload)).to_bytes(2, "big") + app0_payload
+    comps = bytearray()
+    for idx in range(nf):
+        comps += bytes([idx + 1, sampling, 0])
+    payload = bytes([8, 0, 16, 0, 16, nf]) + bytes(comps)
+    sof = b"\xff" + fill + bytes([marker]) + (2 + len(payload)).to_bytes(2, "big") + payload
+    return b"\xff\xd8" + app0 + sof
+
+
 def test_encoding_marker_check_rejects_partial_matches_and_wrong_lossy():
     # 部分一致（圧縮データ中の VP8L 等）では通らず、先頭チャンク／実セグメントで
     # 判定することを固定する。否定分岐（lossless なのに VP8、lossy なのに VP8L、
     # baseline SOF0、4:2:0 サンプリング）も固定する。
-    ok_jpeg = b"\xff\xd8" + b"\xff\xe0" + (2 + 6).to_bytes(2, "big") + b"JFIF\x00\x00" + b"\xff\xc2" + (2 + 9).to_bytes(2, "big") + bytes([8, 0, 16, 0, 16, 3, 1, 0x11, 0, 2, 0x11, 1, 3, 0x11, 1])
-    assert material_module._encoding_marker_problems("JPEG", "jpeg_quality=74_progressive_444", ok_jpeg) == []
-    baseline = ok_jpeg.replace(b"\xff\xc2", b"\xff\xc0")
-    assert material_module._encoding_marker_problems("JPEG", "jpeg_quality=74_progressive_444", baseline)
-    subsampled = ok_jpeg[:ok_jpeg.index(b"\x11")] + b"\x22" + ok_jpeg[ok_jpeg.index(b"\x11")+1:]
-    assert material_module._encoding_marker_problems("JPEG", "jpeg_quality=74_progressive_444", subsampled)
+    ok_jpeg = _jpeg_sof(0xC2)
+    assert material_module._encoding_marker_problems(
+        "JPEG", "jpeg_quality=74_progressive_444", ok_jpeg) == []
+    baseline = _jpeg_sof(0xC0)
+    assert material_module._encoding_marker_problems(
+        "JPEG", "jpeg_quality=74_progressive_444", baseline)
+    subsampled = _jpeg_sof(0xC2, sampling=0x22)
+    assert material_module._encoding_marker_problems(
+        "JPEG", "jpeg_quality=74_progressive_444", subsampled)
+    wrong_nf = _jpeg_sof(0xC2, nf=2)
+    assert material_module._encoding_marker_problems(
+        "JPEG", "jpeg_quality=74_progressive_444", wrong_nf)
+    filled = _jpeg_sof(0xC2, fill=b"\xff")
+    assert material_module._encoding_marker_problems(
+        "JPEG", "jpeg_quality=74_progressive_444", filled) == []
     # RIFF ヘッダが VP8L に見えても先頭チャンク FourCC が VP8 なら lossless では拒否。
     lossy = b"RIFF\x00\x00\x00\x00WEBPVP8 " + b"x" * 40
     assert material_module._encoding_marker_problems("WEBP", "webp_lossless", lossy)
@@ -2679,7 +2773,6 @@ def test_encoding_marker_check_rejects_partial_matches_and_wrong_lossy():
     assert material_module._encoding_marker_problems("WEBP", "webp_lossless", lossless) == []
     assert material_module._encoding_marker_problems("WEBP", "webp_quality=98", lossless)
     assert material_module._encoding_marker_problems("WEBP", "webp_lossless", b"not-a-webp" + b"VP8L")
-
 
 def test_verify_material_files_rejects_wrong_encoding_markers(tmp_path):
     # 生成物の符号化マーカー（progressive/4:4:4、VP8L/VP8）検証を固定する。

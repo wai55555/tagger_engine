@@ -735,6 +735,11 @@ def _jpeg_frame_segment(prefix: bytes) -> tuple[int, int] | None:
     while pos + 3 < length:
         if prefix[pos] != 0xFF:
             return None
+        # マーカー前には任意個の 0xFF fill byte が許される（FF FF C2 等）。
+        while pos + 1 < length and prefix[pos + 1] == 0xFF:
+            pos += 1
+        if pos + 1 >= length or pos + 3 >= length:
+            return None
         marker = prefix[pos + 1]
         if marker == 0xD9:  # EOI
             return None
@@ -819,6 +824,11 @@ def verify_material_files(
     画像は実際に ``image.load()`` でデコードするため、大寸法画像では RGB 画素
     分のメモリを一時的に要する（1 辺 8192 で RGB 約 201MB、RGBA/CMYK 約 268MB、
     1 ファイルずつ順次）。
+
+    ``generated_test_charts`` では、``verify_image_headers`` の値に関係なく、
+    バイト列から符号化マーカー（JPEG はセグメント走査で progressive SOF2 と
+    4:4:4 サンプリング、WebP は先頭チャンク FourCC の VP8L/VP8）を検査する
+    （ヘッダ検証を省略しても符号化の取り違えは検出する）。
     """
     problems = material_manifest_problems(manifest, expected_specs=expected_specs)
     if problems:
@@ -1647,8 +1657,8 @@ def _open_url(
 ) -> Any:
     """https 限定の opener で URL を開く（リダイレクトも https のみ許可）。
 
-    opener は呼び出しごとに構築する（環境変数プロキシの変更を反映し、
-    プロセス全体のキャッシュを持たない）。``deadline`` をリクエストへ載せ、
+    opener はリクエストごとに構築する（環境変数プロキシの変更を次のリクエストから
+    反映し、プロセス全体のキャッシュを持たない）。``deadline`` をリクエストへ載せ、
     open・リダイレクト・ヘッダ段階でも残り時間を timeout へ反映する。
     返却されたレスポンスの ``fp`` は ``_DeadlineReader`` で、本文・chunk-size・
     trailer の読み込み中も期限を強制する。
@@ -1715,8 +1725,9 @@ def _default_fetcher(
     urlopen の timeout はソケットの無通信タイムアウトで、少しずつ届く低速応答
     ではリセットされるため、接続後のソケットを期限付きリーダで包み、ヘッダ行・
     chunk-size 行・trailer 行・本文のどの読み込みでも残り時間をソケット timeout
-    へ反映する。接続前の DNS/TCP/CONNECT/TLS は残り時間でソケット timeout を
-    絞るが、ブロッキング呼び出しの内部で wall-clock 期限は再強制しない。
+    へ反映する。接続段階は全体期限で有界ではない（DNS は timeout なし、
+    TCP/CONNECT/TLS は無通信 timeout のみで低速 drip では無期限にブロック
+    し得る。戻った直後の期限再確認で期限超過後の成功は返さない）。
     リダイレクト応答本文は読まずに閉じる（同時 recv 分の最大 64KiB は保持）。
     上限超過・期限超過は ``ValueError`` で打ち切る。
     """
@@ -1809,9 +1820,7 @@ def fetch_calibration_material(
       合計（``MAX_MATERIAL_TOTAL_BYTES``）に上限を置き、宣言超過は取得前に失敗、
       既定 fetcher は本文の読み込み中に上限超過を打ち切り、リダイレクト・ヘッダ・
       chunk-size/trailer 行・本文の読み込み中に期限超過を打ち切る（ヘッダ・
-      リダイレクト応答のバイトは本文上限に数えない。接続段階の DNS/TCP/CONNECT/
-      TLS は段階ごとのソケット timeout で絞るが、ブロッキング呼び出しの内部で
-      wall-clock 期限は再強制しない）。``timeout_s`` 省略時は
+      リダイレクト応答のバイトは本文上限に数えない）。``timeout_s`` 省略時は
       ``DEFAULT_MATERIAL_FETCH_TIMEOUT_S``、全体期限は ``max_fetch_s`` 省略時
       ``DEFAULT_MATERIAL_MAX_FETCH_S`` を使う。接続段階は全体期限で有界ではない
       （DNS は timeout なし、TCP/CONNECT/TLS は無通信 timeout のみで低速 drip では

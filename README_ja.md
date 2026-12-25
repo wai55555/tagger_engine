@@ -1014,7 +1014,10 @@ float/float16/double/整数/bool を許容、活性化は `sigmoid` と `none` �
   `generate_calibration_charts` はテストチャート群と版・ファイル一覧・SHA256・
   サイズ・形式・解像度・圧縮構成のマニフェストを決定論的に生成します（時刻なし）。
   `material_manifest_problems` と `verify_material_files` はマニフェスト・
-  SHA256・通常ファイル・形式・寸法を検証します。`fetch_calibration_material` は
+  SHA256・通常ファイル・形式・寸法を検証します。`generated_test_charts` では
+  `verify_image_headers` の値に関係なく、バイト列から符号化マーカー（JPEG は
+  セグメント走査で progressive SOF2・4:4:4 サンプリング、WebP は先頭チャンク
+  FourCC の VP8L/VP8）も検査します。`fetch_calibration_material` は
   明示呼び出し時だけ Release 資産 URL を取得し、全ファイルを検証して版ごとに
   キャッシュし、同じ版は再取得しません。取得失敗・オフライン・破損・ハッシュ／
   サイズ不一致では material=None の失敗を返し、較正は判定不能として保存せず
@@ -1564,8 +1567,8 @@ decode 時に `DecompressionBombError`、1〜2倍は警告のみ、2倍超は例
   おり、これが決定論的な複雑さの調整パラメータです。`render_calibration_chart` を
   既定 `grain=1.0` で直接呼んだ画素は材料セットのどの形式値とも一致しません。
   `grain` は 0..1 の数値（範囲外・非有限は ValueError、非数値は TypeError）で、
-  工程 5 の微細ノイズ（0..1、範囲外・非有限は ValueError、非数値は
-  TypeError）をスケールし、このノイズは構造ターゲットを含む全面へ加算されます。
+  工程 5 の微細ノイズをスケールし、このノイズは構造ターゲットを含む全面へ
+  加算されます。
   構造ターゲット（カラー チェッカー、グレー段階、グラデーション、解像度ウェッジ、
   ジーメンススター、圧縮テクスチャ、位置合わせバー）自体の形状・大きさ・配置は
   変えませんが、ノイズはターゲットの画素にも重なります。形式別のデコードコストを実画像へ
@@ -1586,7 +1589,7 @@ decode 時に `DecompressionBombError`、1〜2倍は警告のみ、2倍超は例
   なります（実測環境: Python 3.12.3 / Pillow 13.0.0 / NumPy 2.5.5 / x86_64 Linux。
   Pillow/libwebp の版が変わると符号化バイト列は変わり得るため、その環境で生成した
   マニフェストのハッシュを正とします）。
-- **デコードコスト実測（形式別・全体とも同等）**:
+- **デコードコスト実測（形式別・全体とも同等。計測範囲は固定 88 枚・charts/real 比・ms/Mpx・実測環境）**:
   `tools/measure_calibration_chart_decode.py` で 24 チャートと前回と同じ実画像
   88 枚（PNG 82・WebP 4・JPEG 2、22,987,437 バイト / 21.92 MiB。リポジトリ非同梱）
   を PIL open+load+RGB convert、3枚ウォームアップ、各ファイル5回の中央値、単一
@@ -1639,8 +1642,8 @@ decode 時に `DecompressionBombError`、1〜2倍は警告のみ、2倍超は例
   ハードウェアやライブラリ版を変えた場合は対象環境で再計測してください。
 - **取得・検証・キャッシュ**: `fetch_calibration_material` は Release マニフェスト
   URL から明示呼び出し時だけ取得し、各ファイルのサイズ・SHA256・通常ファイル・
-  形式・寸法を検証し、実際にデコード（`image.load()`）して切り詰め画像も拒否
-  します。失敗・オフライン・破損・不一致は material=None の失敗と elapsed_s
+  形式・寸法を検証し、実際にデコード（`image.load()`）して切り詰め画像・
+  transcoded 画像も拒否します。失敗・オフライン・破損・不一致は material=None の失敗と elapsed_s
   （取得・検証の所要。較正本体の予算外で UI 表示用）を返し、較正は判定不能として
   保存せず表引き自動値で処理します。
 
@@ -1648,9 +1651,9 @@ decode 時に `DecompressionBombError`、1〜2倍は警告のみ、2倍超は例
   既定 fetcher の opener は https 以外へのリダイレクトも拒否します（GitHub
   Release の https→https リダイレクトは許可）。https 限定ブロッカーは標準の
   FileHandler/DataHandler より先に `file:`・`data:` URL も拒否します（多層防御）。
-  opener は呼び出しごとに構築し
+  opener はリクエストごとに構築し
   （`urllib.request.install_opener()` を使用せず、プロセス全体の opener キャッシュ
-  も持ちません）、プロキシは呼び出し時点の環境変数（`HTTP_PROXY`/`HTTPS_PROXY`/
+  も持ちません）、プロキシはリクエスト時点の環境変数（`HTTP_PROXY`/`HTTPS_PROXY`/
   `NO_PROXY`、`urllib.request.getproxies_environment()` と同様に大小文字無視）だけを
   使います。OS のシステムプロキシ（Windows レジストリ／macOS sysconf）やアプリ側で
   install した opener は使いません。opener はリクエストごと（マニフェストと
