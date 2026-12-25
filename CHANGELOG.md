@@ -6,6 +6,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-26
+
 ### Added
 
 - Calibration core (Layer B, re-exported at the package root from
@@ -252,6 +254,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   不存在・空・読取不能をエラー終了とし、形式別の中央値/平均 ms/Mpx 比（charts /
   real）・解像度分布・cpu と logical_cpus を含む実測環境を出力します。Release 公開・
   タグ・アップロード・import 時ネットワーク・実画像抽出・層A変更は含みません。
+
+### Breaking
+
+- No breaking changes. This release only adds new Layer B modules and
+  re-exports (calibration core, child-process sweep supervision, deterministic
+  calibration test-chart material), plus tests, tools and documentation; there
+  are no changes to existing public APIs, preprocessing semantics,
+  `PREPROCESS_VERSION`, the ONNX Runtime pins or the Python lower bound.
+- 破壊的変更なし。本リリースは層Bの新規モジュールと再輸出（較正コア、
+  子プロセス掃引監督、決定論的な較正テストチャート材料）およびテスト・
+  ツール・文書の追加のみで、既存公開API・前処理意味論・`PREPROCESS_VERSION`・
+  ONNX Runtime 固定版・Python 下限の変更はありません。
 
 ### Fixed
 
@@ -1301,4 +1315,5 @@ Qt-free package.
 [0.4.0]: https://github.com/wai55555/tagger_engine/compare/v0.3.0...v0.4.0
 [0.4.1]: https://github.com/wai55555/tagger_engine/compare/v0.4.0...v0.4.1
 [0.4.2]: https://github.com/wai55555/tagger_engine/compare/v0.4.1...v0.4.2
-[Unreleased]: https://github.com/wai55555/tagger_engine/compare/v0.4.2...HEAD
+[0.4.3]: https://github.com/wai55555/tagger_engine/compare/v0.4.2...v0.4.3
+[Unreleased]: https://github.com/wai55555/tagger_engine/compare/v0.4.3...HEAD
