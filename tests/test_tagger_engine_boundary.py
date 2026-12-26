@@ -48,7 +48,7 @@ def test_engine_imports_without_pyside6(tmp_path):
         cwd=tmp_path,
     )
     assert proc.returncode == 0, proc.stderr
-    assert "0.4.3" in proc.stdout
+    assert "0.5.0" in proc.stdout
 
 
 def test_engine_import_does_not_load_onnxruntime(tmp_path):
@@ -379,12 +379,12 @@ def test_public_threshold_helper_prefers_enum_keys_like_inference():
 
 
 def test_version_and_effective_values_are_retrievable():
-    assert tagger_engine.__version__ == "0.4.3"
-    assert tagger_engine.engine_version() == "0.4.3"
+    assert tagger_engine.__version__ == "0.5.0"
+    assert tagger_engine.engine_version() == "0.5.0"
     assert tagger_engine.preprocess_version()
     assert isinstance(tagger_engine.ort_version(), str)
     identity = tagger_engine.tagger_identity(_FakeTagger())
-    assert identity["engine_version"] == "0.4.3"
+    assert identity["engine_version"] == "0.5.0"
     assert identity["effective_provider"] == "CPUExecutionProvider"
     assert identity["tag_count"] == 1
     assert identity["input_size"] == 8
