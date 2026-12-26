@@ -248,6 +248,30 @@ def test_generate_rejects_invalid_specs_and_version(tmp_path):
             CalibrationChartSpec(**kwargs)
 
 
+def test_generate_rejects_unknown_design_variant_before_writing(tmp_path):
+    # variant は絵柄 index 0..17。未知 index は全 spec の事前検証で弾き、
+    # 部分的な画像・ディレクトリを残さない（書き込み前に拒否）。
+    output = tmp_path / "partial"
+    specs = [
+        CalibrationChartSpec(width=64, height=48, format="PNG",
+                             compression="png_compress_level=8", variant=0),
+        CalibrationChartSpec(width=64, height=48, format="PNG",
+                             compression="png_compress_level=8", variant=99),
+    ]
+    with pytest.raises(ValueError):
+        generate_calibration_charts(output, version="v1", specs=specs)
+    assert not output.exists()
+    assert list(tmp_path.iterdir()) == []
+    for bad in (18, 99):
+        with pytest.raises(ValueError):
+            generate_calibration_charts(
+                tmp_path / f"bad-{bad}", version="v1",
+                specs=[CalibrationChartSpec(
+                    width=32, height=32, format="PNG",
+                    compression="png_compress_level=8", variant=bad)])
+        assert not (tmp_path / f"bad-{bad}").exists()
+
+
 def test_render_calibration_chart_is_deterministic_structured_test_chart():
     import importlib
 
@@ -1409,6 +1433,36 @@ def test_generated_default_composition_rejects_wrong_label_name_or_variant(
             width=640, height=480, format="JPEG",
             compression="jpeg_quality=74_progressive_444", variant=0),
     ))  # 件数不一致で拒否
+
+
+def test_generated_expected_specs_reject_unknown_design_variant(default_charts):
+    # generated_test_charts では expected_specs の variant も絵柄 index に
+    # 限定する（再生成できない材料を受け入れない）。extracted_real の variant は
+    # 呼び出し側の出所識別子なので上限を課さない。
+    base = copy.deepcopy(default_charts.manifest)
+    assert material_manifest_problems(base) == []
+    bad_spec = CalibrationChartSpec(
+        width=640, height=480, format="PNG",
+        compression="png_compress_level=8", variant=99)
+    problems = material_manifest_problems(base, expected_specs=[bad_spec])
+    assert any("not a known chart design" in p for p in problems)
+
+    extracted = copy.deepcopy(base)
+    extracted["material_provenance"] = "extracted_real"
+    extracted["material_source"] = "original"
+    entry = extracted["files"][0]
+    entry["variant"] = 99
+    extracted["composition"] = material_module._composition_for_files(
+        extracted["files"])
+    allowed_spec = CalibrationChartSpec(
+        width=entry["width"], height=entry["height"], format=entry["format"],
+        compression=entry["compression"], variant=99)
+    # 1 件だけの extracted_real 構成として固定すれば variant=99 を許可する。
+    one_file = copy.deepcopy(extracted)
+    one_file["files"] = [entry]
+    one_file["composition"] = material_module._composition_for_files(
+        one_file["files"])
+    assert material_manifest_problems(one_file, expected_specs=[allowed_spec]) == []
 
 
 def test_measure_tool_ratio_values_and_direction_are_pinned(tmp_path):

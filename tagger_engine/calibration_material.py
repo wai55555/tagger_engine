@@ -5,14 +5,17 @@
 出力する。Release 資産 URL からの取得は明示呼び出し時だけ行い、import 時には
 ネットワーク・ファイル書き込み・設定読み込みを行わない。
 
-- 生成画像は較正専用のテストチャート（カラーチェッカー、グレースケール段階、
-  解像度ウェッジ、ジーメンススター、圧縮ストレス用テクスチャ、細かい較正グレイン、
-  位置合わせバー）で、無意味なノイズ画像群ではない。形式は JPEG / PNG / WebP、
-  解像度は 640x480 / 1024x768 / 1280x720 / 1600x1200（すべて 448px 級モデル
-  入力より大きい原画像帯を含む）、圧縮は形式ごとに 2 段階（JPEG は quality
-  74/78 のプログレッシブ 4:4:4、PNG は compress_level 8/9、WebP は lossless と
-  quality 98）。形式別のデコードコストを実画像へ寄せるため、形式ごとにチャートの
-  微細グレイン振幅を変える（JPEG 0.30 / PNG 0.14 / WebP 0.50）。
+- 生成画像は較正専用のテストチャートで、無意味なノイズ画像群ではない。18 種の
+  異なる絵柄（カラーチェッカー、グレーウェッジ、図形、カラーバー、滑らかな
+  グラデーション、シャープなエッジ、文字列風、線画、チェッカー、ジーメンス
+  スター、網点、解像度楔、細ノイズ、色ノイズ、圧縮テクスチャ、写真風、写真風の
+  質感、総合較正ボード）を 1 ファイル 1 絵柄で形式・解像度・圧縮条件へ 1 対 1 に
+  割り当てる。形式は 6 JPEG / 6 PNG / 6 WebP、解像度は 640x480 / 1024x768 /
+  1280x720 / 1600x1200（すべて 448px 級モデル入力より大きい原画像帯）、圧縮は
+  形式ごとに 2 段階（JPEG は quality 74/78 のプログレッシブ 4:4:4、PNG は
+  compress_level 8/9、WebP は lossless と quality 98）を各 3 枚ずつ。微細グレイン
+  振幅は形式ではなく絵柄ごとに持ち（``_CHART_DESIGN_GRAIN``、0.10〜0.24）、
+  絵柄の内容と合わせて形式別デコードコストを実画像へ寄せる。
 - 取得・検証は結果ファイルではなくマニフェストと各画像の SHA256 を検証し、
   失敗・オフライン・破損時は material=None の失敗を返して較正を判定不能にする
   （呼び出し側は表引き自動値で処理する）。キャッシュは版ごとに分け、同じ版では
@@ -47,7 +50,7 @@
   保持する圧縮バイト（マニフェスト最大 1MiB、宣言ファイル最大 64MiB、合計最大
   256MiB）もピークメモリに含まれる（マニフェストの寸法上限は 1 辺 8192、検証は
   1 ファイルずつ順次デコード）。
-- ``generated_test_charts`` は構成を固定する（既定 4解像度×3形式×2圧縮=24 または
+- ``generated_test_charts`` は構成を固定する（既定 18 絵柄×1 ファイル=18 または
   呼び出し側が ``expected_specs`` で明示）。``extracted_real`` は構成を固定しない。
   ``chart_algorithm_version`` は両方の出所でスキーマ必須項目として同じ値を要求する。
 - 材料の出所区分は ``generated_test_charts`` → ``synthetic``、
@@ -138,8 +141,9 @@ _CHART_DESIGNS: tuple[str, ...] = (
 )
 #: 絵柄ごとの微細グレイン振幅（チャート固有の複雑さ）。形式ではなく絵柄に
 #: 属し、``render_calibration_chart`` の ``grain`` 係数で一様にスケールされる。
-#: 高詳細な絵柄（ノイズ・テクスチャ・星・網点）は小さめ、面主体の絵柄は
-#: 中程度にして、絵柄の違いそのものがデコード負荷の差になるようにする。
+#: チェッカー・ジーメンススター・網点・解像度楔は構造自体が高周波なので 0.10、
+#: 面主体の絵柄は 0.20、写真風は 0.24 にして、絵柄の違いそのものがデコード
+#: 負荷の差になるようにする。
 _CHART_DESIGN_GRAIN: tuple[float, ...] = (
     0.20,  # color-checker
     0.20,  # gray-wedge
@@ -845,6 +849,11 @@ def render_calibration_chart(
     coarse = rng2.integers(-4, 5, size=(height, width, 3), dtype=np.int16)
     channel_shift = rng2.integers(-3, 4, size=(height, width, 1), dtype=np.int16)
     amplitude = float(_CHART_DESIGN_GRAIN[variant]) * float(grain)
+    # 注意: 加算後に uint8 へ切り捨てるため、整数値ベースの絵柄では正の微小
+    # デルタが 0、負が -1 に量子化され、振幅差（0.10/0.12/0.20 など）が画素差と
+    # してはほぼ現れない。これは生成バイト列とデコード実測を基準にした現行材料の
+    # 既知の制限であり、丸めへ変更すると全ファイルの SHA256・サイズ・実測が
+    # 変わる（変更する場合は材料の再生成と再計測を一括で行う）。
     arr = arr + amplitude * (coarse * 0.6 + channel_shift)
 
     # 6) 共通の較正枠（暗い縁・目盛り・四隅の位置合わせバー）
@@ -1132,6 +1141,13 @@ def _generated_composition_problems(
     specs = default_chart_specs() if expected_specs is None else tuple(expected_specs)
     if not specs or any(not isinstance(spec, CalibrationChartSpec) for spec in specs):
         return ["expected_specs must contain CalibrationChartSpec items"]
+    if manifest.get("material_provenance") == "generated_test_charts":
+        # 生成チャートは既知の絵柄 index だけを許可する。extracted_real の
+        # variant は呼び出し側の出所識別子なので上限を課さない。
+        for index, spec in enumerate(specs):
+            if not (0 <= spec.variant < len(_CHART_DESIGNS)):
+                return [
+                    f"expected_specs[{index}].variant is not a known chart design"]
     plan = _generated_plan(specs)
     files = manifest.get("files")
     if not isinstance(files, Sequence) or isinstance(files, (str, bytes)):
@@ -1345,9 +1361,10 @@ def generate_calibration_charts(
     拒否し、マニフェストは一時ファイルから置換、返却前にマニフェストと全画像を
     再検証する。画像ファイル群は個別に in-place 書き込みするため集合としての
     原子性はなく、再生成中のクラッシュで旧材料が混在し得る（集合の入れ替えは
-    新しいディレクトリへ生成してから行う）。形式別グレインのため同一解像度でも
-    形式ごとに別描画になるが、保持する描画画像は直前の 1 枚だけ（同じ解像度・
-    variant ごとに 1 回だけ再利用）。1 枚の描画作業配列は最大
+    新しいディレクトリへ生成してから行う）。絵柄ごとに 1 回だけ描画し、保持する
+    描画画像は直前の 1 枚だけ（同じ解像度・variant ごとに 1 回だけ再利用）。
+    variant は絵柄 index 0..17 に限り、書き込み前に全 spec を検証する（未知の
+    variant では 1 ファイルも書かずに ValueError）。1 枚の描画作業配列は最大
     8192x8192 で数 GB を要するため、大きなカスタム仕様は大容量環境専用。
     """
     version_value = _validate_version(version)
@@ -1363,6 +1380,8 @@ def generate_calibration_charts(
     for spec in spec_list:
         if not isinstance(spec, CalibrationChartSpec):
             raise TypeError("specs must contain CalibrationChartSpec items")
+        if not _is_int(spec.variant) or not (0 <= spec.variant < len(_CHART_DESIGNS)):
+            raise ValueError("variant must be a known chart design index")
     chart_names = [
         _manifest_file_name(spec, index)
         for index, spec in enumerate(spec_list, start=1)

@@ -1288,8 +1288,8 @@ CHANGELOG entry.
   real-image extraction itself is not implemented. See
   [Calibration material (test charts)](#calibration-material-test-charts) for
   the composition table, deterministic design and the measured decode-cost
-  result (per-format median ratios JPEG 0.97x / PNG 1.13-1.14x / WebP
-  0.99-1.01x, all within 0.8x-1.25x; equivalent per format and overall, within
+  result (per-format median ratios JPEG 0.97x / PNG 0.91x / WebP 0.92x, all
+  within 0.8x-1.25x; equivalent per format within
   the scope of the fixed 88-image real set, charts/real ratio, ms/Mpx and the
   measured environment described there).
 ### Not guaranteed
@@ -2148,7 +2148,7 @@ progressive 4:4:4, PNG compress_level 8/9, WebP lossless and quality 98).
 | 12 | resolution-wedges (11) | 16 spatial-frequency bands from period 2 to 96 pixels | PNG | 640x480 | compress_level 9 |
 | 13 | noise-fine (12) | full-frame grayscale noise with reference patches | WebP | 1600x1200 | lossless |
 | 14 | noise-color (13) | full-frame RGB noise with a smooth band | WebP | 1280x720 | quality 98 |
-| 15 | photo-texture (14) | soft color field with fine fabric-like texture and hard objects | WebP | 1024x768 | quality 98 |
+| 15 | photo-texture (16) | soft color field with fine fabric-like texture and hard objects | WebP | 1024x768 | quality 98 |
 | 16 | color-bars (3) | saturated color bars and neutral blocks (flat areas, few colors) | WebP | 640x480 | quality 98 |
 | 17 | flat-shapes (2) | large flat circles, rectangles and a triangle (few colors) | WebP | 1024x768 | lossless |
 | 18 | photo-like (15) | soft multi-scale color field with a glow (photo-like smoothness) | WebP | 1600x1200 | lossless |

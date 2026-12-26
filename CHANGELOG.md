@@ -23,8 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   version 2 are rejected. Re-measured decode cost against the same local
   88-image real set stays within 0.8x-1.25x per format over five runs (median
   ms/Mpx ratios JPEG 0.97x [0.96x-1.03x], PNG 0.91x [0.89x-0.96x], WebP 0.92x
-  [0.89x-0.99x]). The public API and fetch/verify/cache behavior are unchanged;
-  README (EN/JA) documents the design table, procedure and measurement.
+  [0.89x-0.99x]). The fetch/verify/cache code paths are unchanged; README
+  (EN/JA) documents the design table, procedure and measurement.
 - 較正用テストチャートを再設計しました。既定セットは 18 ファイル
   （9,903,831 バイト / 9.44 MiB）で、18 種の異なる絵柄（カラーチェッカー、
   グレーウェッジ、図形、カラーバー、滑らかなグラデーション、シャープな
@@ -38,8 +38,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   ファイル名に絵柄名を含み、アルゴリズム版 2 の生成マニフェストは拒否します。
   同じ実画像 88 枚でのデコードコスト再計測は形式別 0.8x〜1.25x 内（5 回の
   中央値比: JPEG 0.97x（0.96x〜1.03x）、PNG 0.91x（0.89x〜0.96x）、
-  WebP 0.92x（0.89x〜0.99x））。公開 API と取得・検証・キャッシュの挙動は
-  不変で、README 英日に絵柄表・手順・実測を記載しました。
+  WebP 0.92x（0.89x〜0.99x））。取得・検証・キャッシュのコード経路は不変で、
+  README 英日に絵柄表・手順・実測を記載しました。
+
+### Breaking
+
+- `render_calibration_chart` argument semantics changed: `variant` is now the
+  chart design index 0..17 (previously an arbitrary non-negative variant seed;
+  values of 18 or more now raise ValueError), and `grain` is now a 0..1 factor
+  on the design-specific amplitude (0.10..0.24), not the absolute fine-grain
+  amplitude. Calls using a variant of 18 or more now raise, and calls that pass
+  a `grain` value tuned for the old absolute amplitude silently get a different
+  noise amplitude and (for a different index) a different design.
+- `CalibrationChartSpec.variant` now means the design index (0..17) rather than
+  the old resolution-band variant. Generated test-chart manifests with
+  `chart_algorithm_version` 2 are rejected and must be regenerated with
+  algorithm version 3 and a new material version.
+- `render_calibration_chart` の引数の意味が変わりました。`variant` は絵柄
+  index 0..17（従来は任意の非負 variant seed。18 以上は ValueError）、
+  `grain` は絵柄固有振幅（0.10〜0.24）に掛かる 0..1 の係数で、従来の絶対
+  グレイン振幅ではありません。18 以上の variant は例外になり、旧絶対振幅に
+  合わせた `grain` を渡すとノイズ振幅が黙って変わり、index が違えば別絵柄に
+  なります。
+- `CalibrationChartSpec.variant` も解像度帯の variant ではなく絵柄 index
+  （0..17）を意味します。`chart_algorithm_version` 2 の生成テストチャート
+  マニフェストは拒否され、アルゴリズム版 3 と新しい材料版で再生成が必要です。
 
 ## [0.4.3] - 2026-12-26
 

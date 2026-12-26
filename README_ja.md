@@ -1581,7 +1581,7 @@ decode 時に `DecompressionBombError`、1〜2倍は警告のみ、2倍超は例
   | 12 | resolution-wedges (11) | 周期 2〜96px の 16 帯の空間周波数 | PNG | 640x480 | compress_level 9 |
   | 13 | noise-fine (12) | 全面グレースケールノイズと参照パッチ | WebP | 1600x1200 | lossless |
   | 14 | noise-color (13) | 全面 RGB ノイズと滑らかな帯 | WebP | 1280x720 | quality 98 |
-  | 15 | photo-texture (14) | 柔らかい色面に布状の細テクスチャと硬い物体 | WebP | 1024x768 | quality 98 |
+  | 15 | photo-texture (16) | 柔らかい色面に布状の細テクスチャと硬い物体 | WebP | 1024x768 | quality 98 |
   | 16 | color-bars (3) | 彩度の高いカラーバーと無彩色ブロック（面・少色） | WebP | 640x480 | quality 98 |
   | 17 | flat-shapes (2) | 大きな円・矩形・三角形（面・少色） | WebP | 1024x768 | lossless |
   | 18 | photo-like (15) | 柔らかい多スケール色面と光のにじみ（写真風の滑らかさ） | WebP | 1600x1200 | lossless |
