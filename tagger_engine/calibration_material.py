@@ -5,14 +5,17 @@
 出力する。Release 資産 URL からの取得は明示呼び出し時だけ行い、import 時には
 ネットワーク・ファイル書き込み・設定読み込みを行わない。
 
-- 生成画像は較正専用のテストチャート（カラーチェッカー、グレースケール段階、
-  解像度ウェッジ、ジーメンススター、圧縮ストレス用テクスチャ、細かい較正グレイン、
-  位置合わせバー）で、無意味なノイズ画像群ではない。形式は JPEG / PNG / WebP、
-  解像度は 640x480 / 1024x768 / 1280x720 / 1600x1200（すべて 448px 級モデル
-  入力より大きい原画像帯を含む）、圧縮は形式ごとに 2 段階（JPEG は quality
-  74/78 のプログレッシブ 4:4:4、PNG は compress_level 8/9、WebP は lossless と
-  quality 98）。形式別のデコードコストを実画像へ寄せるため、形式ごとにチャートの
-  微細グレイン振幅を変える（JPEG 0.30 / PNG 0.14 / WebP 0.50）。
+- 生成画像は較正専用のテストチャートで、無意味なノイズ画像群ではない。18 種の
+  異なる絵柄（カラーチェッカー、グレーウェッジ、図形、カラーバー、滑らかな
+  グラデーション、シャープなエッジ、文字列風、線画、チェッカー、ジーメンス
+  スター、網点、解像度楔、細ノイズ、色ノイズ、圧縮テクスチャ、写真風、写真風の
+  質感、総合較正ボード）を 1 ファイル 1 絵柄で形式・解像度・圧縮条件へ 1 対 1 に
+  割り当てる。形式は 6 JPEG / 6 PNG / 6 WebP、解像度は 640x480 / 1024x768 /
+  1280x720 / 1600x1200（すべて 448px 級モデル入力より大きい原画像帯）、圧縮は
+  形式ごとに 2 段階（JPEG は quality 74/78 のプログレッシブ 4:4:4、PNG は
+  compress_level 8/9、WebP は lossless と quality 98）を各 3 枚ずつ。微細グレイン
+  振幅は形式ではなく絵柄ごとに持ち（``_CHART_DESIGN_GRAIN``、0.10〜0.24）、
+  絵柄の内容と合わせて形式別デコードコストを実画像へ寄せる。
 - 取得・検証は結果ファイルではなくマニフェストと各画像の SHA256 を検証し、
   失敗・オフライン・破損時は material=None の失敗を返して較正を判定不能にする
   （呼び出し側は表引き自動値で処理する）。キャッシュは版ごとに分け、同じ版では
@@ -47,7 +50,7 @@
   保持する圧縮バイト（マニフェスト最大 1MiB、宣言ファイル最大 64MiB、合計最大
   256MiB）もピークメモリに含まれる（マニフェストの寸法上限は 1 辺 8192、検証は
   1 ファイルずつ順次デコード）。
-- ``generated_test_charts`` は構成を固定する（既定 4解像度×3形式×2圧縮=24 または
+- ``generated_test_charts`` は構成を固定する（既定 18 絵柄×1 ファイル=18 または
   呼び出し側が ``expected_specs`` で明示）。``extracted_real`` は構成を固定しない。
   ``chart_algorithm_version`` は両方の出所でスキーマ必須項目として同じ値を要求する。
 - 材料の出所区分は ``generated_test_charts`` → ``synthetic``、
@@ -78,7 +81,7 @@ from .calibration import CALIBRATION_MATERIAL_SOURCES
 MATERIAL_MANIFEST_SCHEMA_VERSION = 1
 
 #: テストチャート生成アルゴリズムの版（決定論性の識別子）。
-CHART_ALGORITHM_VERSION = 2
+CHART_ALGORITHM_VERSION = 3
 
 #: 材料の出所区分（生成テストチャート／実画像抽出）。
 CALIBRATION_MATERIAL_PROVENANCES = ("generated_test_charts", "extracted_real")
@@ -113,10 +116,54 @@ _ALLOWED_COMPRESSION = {
     "PNG": ("png_compress_level=8", "png_compress_level=9"),
     "WEBP": ("webp_lossless", "webp_quality=98"),
 }
-#: 形式別デコードコストを実画像へ寄せるための形式別チャート複雑さ（微細グレイン
-#: 振幅）。JPEG は 4:4:4 プログレッシブ、PNG は低グレイン、WebP は高グレインで
-#: 符号化し、形式別の 1 画素あたりデコード時間を同等範囲へ調整する。
-_CHART_GRAIN_BY_FORMAT = {"JPEG": 0.30, "PNG": 0.14, "WEBP": 0.50}
+#: チャートの絵柄（デザイン）一覧。添字が ``CalibrationChartSpec.variant``。
+#: デコード負荷の観点で意味の異なる 18 種（色/階調/面/グラデーション/エッジ/
+#: 文字列/線画/格子/星/網点/解像度楔/ノイズ/圧縮テクスチャ/写真風/総合ボード）。
+_CHART_DESIGNS: tuple[str, ...] = (
+    "color-checker",
+    "gray-wedge",
+    "flat-shapes",
+    "color-bars",
+    "gradient-smooth",
+    "sharp-edges",
+    "text-lines",
+    "line-art",
+    "checkerboard",
+    "siemens-star",
+    "halftone-dots",
+    "resolution-wedges",
+    "noise-fine",
+    "noise-color",
+    "compression-texture",
+    "photo-like",
+    "photo-texture",
+    "calibration-board",
+)
+#: 絵柄ごとの微細グレイン振幅（チャート固有の複雑さ）。形式ではなく絵柄に
+#: 属し、``render_calibration_chart`` の ``grain`` 係数で一様にスケールされる。
+#: チェッカー・ジーメンススター・網点・解像度楔は構造自体が高周波なので 0.10、
+#: 面主体の絵柄は 0.20、写真風は 0.24 にして、絵柄の違いそのものがデコード
+#: 負荷の差になるようにする。
+_CHART_DESIGN_GRAIN: tuple[float, ...] = (
+    0.20,  # color-checker
+    0.20,  # gray-wedge
+    0.20,  # flat-shapes
+    0.20,  # color-bars
+    0.20,  # gradient-smooth
+    0.20,  # sharp-edges
+    0.12,  # text-lines
+    0.12,  # line-art
+    0.10,  # checkerboard
+    0.10,  # siemens-star
+    0.10,  # halftone-dots
+    0.10,  # resolution-wedges
+    0.20,  # noise-fine
+    0.20,  # noise-color
+    0.20,  # compression-texture
+    0.24,  # photo-like
+    0.20,  # photo-texture
+    0.20,  # calibration-board
+)
 #: 微細グレイン振幅の上限（既定 1.0 が最大。構造チャートの可視性を保つ範囲）。
 _MAX_CHART_GRAIN = 1.0
 #: 圧縮ラベル → Pillow 保存引数の明示対応表（未知ラベルは例外にする）。
@@ -258,25 +305,40 @@ class CalibrationChartSpec:
 
 
 def default_chart_specs() -> tuple[CalibrationChartSpec, ...]:
-    """既定のテストチャート構成表（4解像度 × 3形式 × 2圧縮 = 24ファイル）。
+    """既定のテストチャート構成表（絵柄ごとに 1 ファイル、計 18 ファイル）。
 
-    解像度: 640x480, 1024x768, 1280x720, 1600x1200（448px級入力より大きい帯を含む）。
-    圧縮: JPEG は quality 74/78 のプログレッシブ 4:4:4、PNG は lossless
-    compress_level 8/9、WebP は lossless と quality 98。形式ごとにチャートの
-    微細グレイン振幅を変え（JPEG 0.30 / PNG 0.14 / WebP 0.50）、形式別の
-    デコードコストを実画像の形式別実測へ近づける。解像度・variant は形式間で
-    共通で、実画像と同じく形式構成の平均で効く想定。
+    18 種の絵柄へ形式・解像度・圧縮条件を 1 対 1 で割り当てる（同じ絵柄を
+    条件違いで複数枚に増やさない）。形式は 6 JPEG / 6 PNG / 6 WebP、圧縮は
+    各形式で 2 ラベルを 3 枚ずつ、解像度は 640x480 / 1024x768 / 1280x720 /
+    1600x1200 を 4〜5 枚ずつ。割り当ては形式別のデコードコストが実画像の
+    形式別実測と 0.8〜1.25 倍に収まるよう、絵柄ごとの複雑さ（詳細量）に
+    合わせて決めている（README の構成表を参照）。
     """
-    resolutions = ((640, 480), (1024, 768), (1280, 720), (1600, 1200))
-    specs: list[CalibrationChartSpec] = []
-    for variant, (width, height) in enumerate(resolutions):
-        for fmt in ("JPEG", "PNG", "WEBP"):
-            for compression in _ALLOWED_COMPRESSION[fmt]:
-                specs.append(CalibrationChartSpec(
-                    width=width, height=height, format=fmt,
-                    compression=compression, variant=variant))
-    return tuple(specs)
-
+    assignment = (
+        # (design index, width, height, format, compression)
+        (9, 1600, 1200, "JPEG", "jpeg_quality=78_progressive_444"),
+        (4, 1280, 720, "JPEG", "jpeg_quality=74_progressive_444"),
+        (14, 1600, 1200, "JPEG", "jpeg_quality=74_progressive_444"),
+        (17, 1024, 768, "JPEG", "jpeg_quality=78_progressive_444"),
+        (5, 1024, 768, "JPEG", "jpeg_quality=74_progressive_444"),
+        (7, 640, 480, "JPEG", "jpeg_quality=78_progressive_444"),
+        (0, 1024, 768, "PNG", "png_compress_level=8"),
+        (1, 640, 480, "PNG", "png_compress_level=9"),
+        (10, 1600, 1200, "PNG", "png_compress_level=8"),
+        (6, 1280, 720, "PNG", "png_compress_level=9"),
+        (8, 1280, 720, "PNG", "png_compress_level=8"),
+        (11, 640, 480, "PNG", "png_compress_level=9"),
+        (12, 1600, 1200, "WEBP", "webp_lossless"),
+        (13, 1280, 720, "WEBP", "webp_quality=98"),
+        (16, 1024, 768, "WEBP", "webp_quality=98"),
+        (3, 640, 480, "WEBP", "webp_quality=98"),
+        (2, 1024, 768, "WEBP", "webp_lossless"),
+        (15, 1600, 1200, "WEBP", "webp_lossless"),
+    )
+    return tuple(
+        CalibrationChartSpec(width=width, height=height, format=fmt,
+                             compression=compression, variant=design)
+        for design, width, height, fmt, compression in assignment)
 
 def _chart_palette() -> tuple[tuple[int, int, int], ...]:
     return (
@@ -296,17 +358,18 @@ def render_calibration_chart(
     variant: int = 0,
     grain: float = 1.0,
 ) -> Any:
-    """テストチャート画像を決定論的に描画して Pillow Image を返す。
+    """テストチャート画像を絵柄 ``variant`` で決定論的に描画して Pillow Image を返す。
 
-    色チェッカー、グレースケール段階、カラーグラデーション、解像度ウェッジ、
-    ジーメンススター、圧縮ストレステクスチャ、細かい較正グレイン、位置合わせバーを
-    含む、較正専用と分かる構成のチャート。``grain`` は微細グレイン（工程 5 の
-    全面ノイズ）の振幅係数（0..1、範囲外・非有限は ValueError、非数値は
-    TypeError）で、既定生成では形式別（JPEG 0.30 / PNG 0.14 / WebP 0.50）に
-    調整して形式別のデコードコストを実画像へ寄せる。関数の既定 ``grain=1.0`` は
-    最大振幅で、既定材料セットのどの形式値とも一致しない。``grain`` は構造
-    ターゲットの形状・大きさを変えずに全面へ加算する微細ノイズだけをスケールする
-    （構造ターゲットの画素にもノイズは重なる）。
+    ``variant`` は ``_CHART_DESIGNS`` の添字（0..17）で、18 種の絵柄
+    （カラーチェッカー、グレーウェッジ、図形、カラーバー、滑らかな
+    グラデーション、シャープなエッジ、文字列風、線画、チェッカー、ジーメンス
+    スター、網点、解像度楔、細ノイズ、色ノイズ、圧縮テクスチャ、写真風の
+    柔らかい絵、写真風の質感、総合較正ボード）のいずれかを選ぶ。全絵柄に
+    共通の較正用枠（暗い縁・目盛り・四隅の位置合わせバー）を付ける。
+    ``grain`` は絵柄固有の微細ノイズ振幅（``_CHART_DESIGN_GRAIN``）に掛かる
+    係数（0..1、範囲外・非有限は ValueError、非数値は TypeError）。既定
+    1.0 が設計どおりの振幅。``grain`` は構造ターゲットの形状・位置を変えず、
+    全面へ加算する微細ノイズだけをスケールする。
     乱数は固定 seed の決定論的生成器だけを使う。Pillow/NumPy は呼び出し時に
     遅延 import する。
     """
@@ -314,8 +377,8 @@ def render_calibration_chart(
         raise ValueError("width must be an integer in 16..8192")
     if not _is_int(height) or not (16 <= height <= 8192):
         raise ValueError("height must be an integer in 16..8192")
-    if not _is_int(variant) or variant < 0:
-        raise ValueError("variant must be a non-negative integer")
+    if not _is_int(variant) or variant < 0 or variant >= len(_CHART_DESIGNS):
+        raise ValueError("variant must be a known chart design index")
     if (not isinstance(grain, (int, float)) or isinstance(grain, bool)):
         raise TypeError("grain must be a finite number in 0..1")
     if isinstance(grain, float) and not math.isfinite(grain):
@@ -327,112 +390,485 @@ def render_calibration_chart(
     np = importlib.import_module("numpy")
     Image = importlib.import_module("PIL.Image")
 
+    design = _CHART_DESIGNS[variant]
     yy, xx = np.mgrid[0:height, 0:width]
     arr = np.empty((height, width, 3), dtype=np.float64)
     arr[:] = (238, 238, 232)
-    margin = max(4, int(min(width, height) * 0.015))
-    arr[:margin, :, :] = 24
-    arr[-margin:, :, :] = 24
-    arr[:, :margin, :] = 24
-    arr[:, -margin:, :] = 24
-    inner = np.zeros((height, width), dtype=bool)
-    inner[margin:height - margin, margin:width - margin] = True
-    grid_period = max(16, int(min(width, height) / 16))
-    grid = ((xx % grid_period) < 1) | ((yy % grid_period) < 1)
-    arr[grid & inner] = (206, 208, 202)
-
     left = int(width * 0.04)
     right = int(width * 0.96)
     top = int(height * 0.05)
     bottom = int(height * 0.95)
 
-    # 1) 色チェッカー（6x4 patches, deterministic palette order by variant）
-    palette = _chart_palette()
-    cols, rows = 6, 4
-    x0, y0 = left, top
-    x1, y1 = int(width * 0.48), int(height * 0.40)
-    cw = max(1, (x1 - x0) // cols)
-    ch = max(1, (y1 - y0) // rows)
-    for idx in range(cols * rows):
-        color = palette[(idx + variant) % len(palette)]
-        r, col = divmod(idx, cols)
-        ya, yb = y0 + r * ch, y0 + (r + 1) * ch - 1
-        xa, xb = x0 + col * cw, x0 + (col + 1) * cw - 1
-        arr[ya:yb, xa:xb] = color
-        arr[ya:ya + 2, xa:xb] = (20, 20, 20)
-        arr[yb - 2:yb, xa:xb] = (20, 20, 20)
-        arr[ya:yb, xa:xa + 2] = (20, 20, 20)
-        arr[ya:yb, xb - 2:xb] = (20, 20, 20)
+    if design == "color-checker":
+        cols, rows = 6, 4
+        palette = _chart_palette()
+        cw = max(1, (right - left) // cols)
+        ch = max(1, int((bottom - top) * 0.72) // rows)
+        for idx in range(cols * rows):
+            color = palette[(idx + variant) % len(palette)]
+            r, col = divmod(idx, cols)
+            ya, yb = top + r * ch, top + (r + 1) * ch
+            xa, xb = left + col * cw, left + (col + 1) * cw
+            arr[ya:yb, xa:xb] = color
+            arr[ya:ya + 2, xa:xb] = (20, 20, 20)
+            arr[yb - 2:yb, xa:xb] = (20, 20, 20)
+            arr[ya:yb, xa:xa + 2] = (20, 20, 20)
+            arr[ya:yb, xb - 2:xb] = (20, 20, 20)
+        g0 = top + rows * ch + 4
+        steps = 21
+        for step in range(steps):
+            value = round(255 * step / (steps - 1))
+            xa = left + (right - left) * step // steps
+            xb = left + (right - left) * (step + 1) // steps
+            arr[g0:bottom, xa:xb] = (value, value, value)
 
-    # 2) グレースケール段階とカラーグラデーション
-    steps = 16
-    x0, x1 = left, int(width * 0.48)
-    y0, y1 = int(height * 0.62), int(height * 0.90)
-    for step in range(steps):
-        value = round(255 * step / (steps - 1))
-        xa = x0 + (x1 - x0) * step // steps
-        xb = x0 + (x1 - x0) * (step + 1) // steps
-        arr[y0:y1, xa:xb] = (value, value, value)
-    gy0, gy1 = int(height * 0.43), int(height * 0.57)
-    xs = np.linspace(0.0, 1.0, max(1, x1 - x0))
-    arr[gy0:gy1, x0:x1, 0] = (255 * xs)[None, :]
-    arr[gy0:gy1, x0:x1, 1] = (255 * (1 - xs))[None, :]
-    arr[gy0:gy1, x0:x1, 2] = (128 + 127 * np.sin(np.pi * xs))[None, :]
+    elif design == "gray-wedge":
+        steps = 21
+        g1 = top + int((bottom - top) * 0.62)
+        for step in range(steps):
+            value = round(255 * step / (steps - 1))
+            xa = left + (right - left) * step // steps
+            xb = left + (right - left) * (step + 1) // steps
+            arr[top:g1, xa:xb] = (value, value, value)
+        gy0, gy1 = g1 + 6, g1 + 6 + int((bottom - g1) * 0.45)
+        xs = np.linspace(0.0, 1.0, max(1, right - left))
+        vals = (255 * xs)[None, :]
+        arr[gy0:gy1, left:right, 0] = vals
+        arr[gy0:gy1, left:right, 1] = vals
+        arr[gy0:gy1, left:right, 2] = vals
+        py0, patches = gy1 + 6, (26, 77, 153, 230)
+        pw = max(1, (right - left) // len(patches))
+        for i, value in enumerate(patches):
+            xa = left + i * pw
+            xb = left + (i + 1) * pw
+            arr[py0:bottom, xa:xb] = (value, value, value)
 
-    # 3) 解像度ウェッジ（細かい周期の白黒パターン）とジーメンススター
-    xr0, xr1 = int(width * 0.52), right
-    yr0 = top
-    periods = [2, 3, 4, 6, 8, 12, 16, 24]
-    band_h = max(1, (int(height * 0.40) - yr0) // len(periods))
-    for bi, period in enumerate(periods):
-        ya = yr0 + bi * band_h
-        yb = ya + band_h - 1
-        pat = (((xx[ya:yb, xr0:xr1] + variant * 3) // max(1, period // 2)) % 2)
-        arr[ya:yb, xr0:xr1] = np.where(pat[..., None] == 0, 18.0, 242.0)
+    elif design == "flat-shapes":
+        arr[top:bottom, left:right] = (236, 236, 230)
+        h = bottom - top
+        w = right - left
+        cx = left + w * 0.32
+        cy = top + h * 0.36
+        rad = min(w, h) * 0.20
+        rr = np.sqrt((xx - cx) ** 2 + (yy - cy) ** 2)
+        arr[rr <= rad] = (200, 40, 40)
+        ring = (rr <= rad * 1.55) & (rr >= rad * 1.25)
+        arr[ring] = (40, 90, 180)
+        arr[top + int(h * 0.14):top + int(h * 0.48),
+            left + int(w * 0.60):left + int(w * 0.92)] = (40, 150, 90)
+        tri_x0 = left + int(w * 0.58)
+        tri_x1 = left + int(w * 0.94)
+        tri_y0 = top + int(h * 0.56)
+        tri_y1 = top + int(h * 0.92)
+        in_tri_y = (yy >= tri_y0) & (yy <= tri_y1)
+        frac = (yy - tri_y0) / max(1, tri_y1 - tri_y0)
+        tri_cx = (tri_x0 + tri_x1) / 2.0
+        half = (tri_x1 - tri_x0) / 2.0 * frac
+        arr[in_tri_y & (np.abs(xx - tri_cx) <= half)] = (230, 170, 30)
+        band = np.abs((xx - left) - (yy - top) * (w / max(1, h))) < max(4, w * 0.02)
+        band &= (xx >= left) & (xx < right) & (yy >= top) & (yy < bottom)
+        arr[band] = (120, 60, 150)
 
-    cx = width * 0.74
-    cy = height * 0.60
-    radius = min(width * 0.20, height * 0.28)
-    dx = xx - cx
-    dy = yy - cy
-    rr = np.sqrt(dx * dx + dy * dy)
-    mask = (rr <= radius) & (rr >= radius * 0.04)
-    spokes = 48 + variant * 4
-    angle = np.arctan2(dy, dx) + variant * 0.13
-    star = np.sin(angle * spokes) >= 0
-    arr[mask] = (228, 228, 220)
-    arr[mask & star] = (15, 15, 15)
-    ring = (rr <= radius) & (rr >= radius - 2)
-    arr[ring] = (190, 20, 20)
+    elif design == "color-bars":
+        bars = (
+            (235, 235, 235), (235, 235, 20), (20, 235, 235), (20, 200, 20),
+            (220, 30, 220), (220, 30, 30), (30, 30, 220), (15, 15, 15),
+        )
+        b1 = top + int((bottom - top) * 0.60)
+        bw = max(1, (right - left) // len(bars))
+        for i, color in enumerate(bars):
+            xa = left + i * bw
+            xb = right if i == len(bars) - 1 else left + (i + 1) * bw
+            arr[top:b1, xa:xb] = color
+        b2 = b1 + int((bottom - b1) * 0.5)
+        for i, color in enumerate(reversed(bars)):
+            xa = left + i * bw
+            xb = right if i == len(bars) - 1 else left + (i + 1) * bw
+            arr[b1:b2, xa:xb] = tuple(128 + (c - 128) // 2 for c in color)
+        blocks = ((20, 20, 20), (110, 110, 110), (200, 200, 200), (245, 245, 245))
+        bw2 = max(1, (right - left) // len(blocks))
+        for i, color in enumerate(blocks):
+            xa = left + i * bw2
+            xb = right if i == len(blocks) - 1 else left + (i + 1) * bw2
+            arr[b2 + 2:bottom, xa:xb] = color
 
-    # 4) 圧縮ストレス用テクスチャパッチ（決定的な粗い粒状パターン）
-    tx0, tx1 = int(width * 0.52), right
-    ty0, ty1 = int(height * 0.72), bottom
-    tw = max(1, tx1 - tx0)
-    th = max(1, ty1 - ty0)
-    rng = np.random.default_rng(1234 + variant)
-    texture = rng.integers(
-        0, 256, size=(max(1, th // 2), max(1, tw // 2)), dtype=np.uint8)
-    grain_img = Image.fromarray(texture, mode="L").resize(
-        (tw, th), Image.Resampling.NEAREST)
-    garr = np.asarray(grain_img, dtype=np.float64)
-    arr[ty0:ty1, tx0:tx1, 0] = garr
-    arr[ty0:ty1, tx0:tx1, 1] = np.clip(garr * 0.85 + 20, 0, 255)
-    arr[ty0:ty1, tx0:tx1, 2] = np.clip(255 - garr * 0.7, 0, 255)
+    elif design == "gradient-smooth":
+        xs = np.linspace(0.0, 1.0, max(1, right - left))[None, :]
+        ys = np.linspace(0.0, 1.0, max(1, bottom - top))[:, None]
+        arr[top:bottom, left:right, 0] = 255 * xs * np.ones_like(ys)
+        arr[top:bottom, left:right, 1] = 255 * ys * np.ones_like(xs)
+        arr[top:bottom, left:right, 2] = 128 + 127 * np.sin(
+            np.pi * (xs * ys * 2.0))
+        hy0 = top + int((bottom - top) * 0.42)
+        hy1 = top + int((bottom - top) * 0.58)
+        phase = xs * 3.0
+        arr[hy0:hy1, left:right, 0] = 128 + 127 * np.sin(2 * np.pi * phase)
+        arr[hy0:hy1, left:right, 1] = 128 + 127 * np.sin(
+            2 * np.pi * phase + 2.094)
+        arr[hy0:hy1, left:right, 2] = 128 + 127 * np.sin(
+            2 * np.pi * phase + 4.189)
 
-    # 5) 細かい較正グレイン（構造チャートの視認性を保つ範囲の決定論的テクスチャ）
+    elif design == "sharp-edges":
+        qx = (left + right) // 2
+        qy = (top + bottom) // 2
+        arr[top:qy, left:qx] = (245, 245, 245)
+        arr[top:qy, qx:right] = (15, 15, 15)
+        arr[qy:bottom, left:qx] = (15, 15, 15)
+        arr[qy:bottom, qx:right] = (245, 245, 245)
+        for i in range(6):
+            pad = int(min(qx - left, qy - top) * (0.06 + i * 0.07))
+            if pad <= 0:
+                continue
+            color = (200, 30, 30) if i % 2 == 0 else (15, 15, 15)
+            arr[top + pad:qy - pad, left + pad:qx - pad] = color
+        cx = (qx + right) / 2.0
+        cy = (qy + bottom) / 2.0
+        rr = np.sqrt((xx - cx) ** 2 + (yy - cy) ** 2)
+        for i, radius in enumerate((0.42, 0.32, 0.22, 0.12)):
+            mask = rr <= radius * min(right - qx, bottom - qy)
+            arr[mask] = (30, 120, 220) if i % 2 == 0 else (245, 245, 245)
+        cell = max(3, int(min(width, height) * 0.02))
+        stripes = (((xx + yy) // cell) % 2 == 0)
+        arr[stripes & (xx >= qx) & (yy < qy)] = (230, 180, 30)
+        cell2 = max(4, int(min(width, height) * 0.04))
+        chk = (((xx - left) // cell2 + (yy - qy) // cell2) % 2 == 0)
+        arr[chk & (xx < qx) & (yy >= qy)] = (240, 240, 240)
+
+    elif design == "text-lines":
+        arr[top:bottom, left:right] = (250, 250, 248)
+        rng = np.random.default_rng(4242 + variant)
+        line_h = max(4, int((bottom - top) / 36))
+        gap = max(1, line_h // 2)
+        step = line_h + gap
+        y = top + 4
+        row = 0
+        while y + line_h <= bottom - 2:
+            x = left + 4
+            if row % 9 == 0:
+                width_px = min(right - left - 8, int((right - left) * 0.45))
+                arr[y:y + line_h, x:x + width_px] = (25, 25, 25)
+            else:
+                while x < right - 8:
+                    word = int(rng.integers(18, 90))
+                    word = min(word, right - 8 - x)
+                    if word > 6:
+                        arr[y:y + line_h, x:x + word] = (35, 35, 35)
+                    x += word + max(5, word // 3)
+            y += step
+            row += 1
+
+    elif design == "line-art":
+        arr[top:bottom, left:right] = (252, 252, 250)
+        stroke = max(1, int(min(width, height) * 0.004))
+        for i in range(7):
+            pad = int(min(right - left, bottom - top) * (0.03 + i * 0.065))
+            xa, xb = left + pad, right - pad
+            ya, yb = top + pad, bottom - pad
+            if xa >= xb or ya >= yb:
+                break
+            arr[ya:ya + stroke, xa:xb] = (15, 15, 15)
+            arr[yb - stroke:yb, xa:xb] = (15, 15, 15)
+            arr[ya:yb, xa:xa + stroke] = (15, 15, 15)
+            arr[ya:yb, xb - stroke:xb] = (15, 15, 15)
+        period = max(6, int(min(width, height) * 0.035))
+        hatch = (((xx + yy) % period) < stroke)
+        mask = hatch & (xx < left + (right - left) * 0.42) & (
+            yy > top + (bottom - top) * 0.62)
+        arr[mask] = (15, 15, 15)
+        mid_y = top + (bottom - top) * 0.42
+        amp = (bottom - top) * 0.10
+        phase = (xx - left) / max(1, right - left) * 6.0 * np.pi
+        curve = np.abs(yy - (mid_y + amp * np.sin(phase))) < stroke
+        mask = curve & (xx >= left) & (xx < right) & (yy >= top) & (yy < bottom)
+        arr[mask] = (15, 15, 15)
+        cx = left + (right - left) * 0.72
+        cy = top + (bottom - top) * 0.30
+        rr = np.sqrt((xx - cx) ** 2 + (yy - cy) ** 2)
+        for radius_frac in (0.16, 0.11, 0.06):
+            radius = min(right - left, bottom - top) * radius_frac
+            arr[(np.abs(rr - radius) < stroke) & (xx < right)
+                & (yy < bottom)] = (15, 15, 15)
+
+    elif design == "checkerboard":
+        cell_sizes = (2, 4, 8, 16, 32, 64)
+        cols, rows = 3, 2
+        bw = (right - left) // cols
+        bh = (bottom - top) // rows
+        for idx, cell in enumerate(cell_sizes):
+            r, col = divmod(idx, cols)
+            xa = left + col * bw
+            xb = min(right, xa + bw)
+            ya = top + r * bh
+            yb = min(bottom, ya + bh)
+            sub_x = (xx[ya:yb, xa:xb] - xa) // cell
+            sub_y = (yy[ya:yb, xa:xb] - ya) // cell
+            chk = ((sub_x + sub_y) % 2 == 0)
+            arr[ya:yb, xa:xb] = np.where(chk[..., None], 15.0, 242.0)
+        for col in range(1, cols):
+            xa = left + col * bw
+            arr[top:bottom, xa:xa + 2] = (200, 30, 30)
+        for r in range(1, rows):
+            ya = top + r * bh
+            arr[ya:ya + 2, left:right] = (200, 30, 30)
+
+    elif design == "siemens-star":
+        arr[top:bottom, left:right] = (240, 240, 236)
+        cx = (left + right) / 2.0
+        cy = (top + bottom) / 2.0
+        rr = np.sqrt((xx - cx) ** 2 + (yy - cy) ** 2)
+        radius = min(right - left, bottom - top) * 0.46
+        spokes = 96
+        angle = np.arctan2(yy - cy, xx - cx)
+        star = np.sin(angle * spokes) >= 0
+        mask = (rr <= radius) & (rr >= radius * 0.03)
+        arr[mask] = np.where(star[mask][..., None], 15.0, 244.0)
+        ring = np.abs(rr - radius) < max(2, radius * 0.01)
+        arr[ring] = (200, 30, 30)
+        patch = int(min(right - left, bottom - top) * 0.14)
+        corners = (
+            (left + 6, top + 6, 3),
+            (right - 6 - patch, top + 6, 5),
+            (left + 6, bottom - 6 - patch, 7),
+            (right - 6 - patch, bottom - 6 - patch, 11),
+        )
+        for xa, ya, period in corners:
+            xb = xa + patch
+            yb = ya + patch
+            if xa < left or ya < top or xb > right or yb > bottom:
+                continue
+            pat = (((xx[ya:yb, xa:xb] + yy[ya:yb, xa:xb]) // period) % 2 == 0)
+            arr[ya:yb, xa:xb] = np.where(pat[..., None], 20.0, 240.0)
+
+    elif design == "halftone-dots":
+        h = bottom - top
+        w = right - left
+        cell = max(4, int(min(width, height) * 0.02))
+        xs = np.linspace(0.0, 1.0, w)[None, :]
+        ys = np.linspace(0.0, 1.0, h)[:, None]
+        coverage = 0.15 + 0.7 * (1.0 - xs) * (0.7 + 0.3 * ys)
+        gx = (xx[top:bottom, left:right] - left) // cell
+        gy = (yy[top:bottom, left:right] - top) // cell
+        cx_cell = left + (gx + 0.5) * cell
+        cy_cell = top + (gy + 0.5) * cell
+        dist = np.sqrt((xx[top:bottom, left:right] - cx_cell) ** 2
+                       + (yy[top:bottom, left:right] - cy_cell) ** 2)
+        dots = dist <= coverage * cell * 0.62
+        arr[top:bottom, left:right] = np.where(dots[..., None], 15.0, 250.0)
+        strip0 = bottom - max(6, int(h * 0.08))
+        arr[strip0:bottom, left:right, 0] = 200
+        arr[strip0:bottom, left:right, 1] = 40
+        arr[strip0:bottom, left:right, 2] = 40
+
+    elif design == "resolution-wedges":
+        arr[top:bottom, left:right] = (244, 244, 240)
+        periods = (2, 3, 4, 5, 6, 8, 10, 12, 16, 20, 24, 32, 40, 48, 64, 96)
+        band_h = max(1, (bottom - top) // len(periods))
+        for bi, period in enumerate(periods):
+            ya = top + bi * band_h
+            yb = min(bottom, ya + band_h)
+            if bi % 2 == 0:
+                pat = (((xx[ya:yb, left:right] - left) // max(1, period // 2)) % 2 == 0)
+            else:
+                pat = (((yy[ya:yb, left:right] - top) // max(1, period // 2)) % 2 == 0)
+            arr[ya:yb, left:right] = np.where(pat[..., None], 15.0, 244.0)
+            arr[ya:yb, left:left + 3] = (200, 30, 30)
+
+    elif design == "noise-fine":
+        rng = np.random.default_rng(7001 + variant)
+        noise = rng.integers(
+            0, 256, size=(bottom - top, right - left), dtype=np.uint16
+        ).astype(np.float64)
+        arr[top:bottom, left:right, 0] = noise
+        arr[top:bottom, left:right, 1] = noise
+        arr[top:bottom, left:right, 2] = noise
+        patch = max(6, int(min(width, height) * 0.10))
+        for (xa, ya), color in (
+                ((left + 4, top + 4), (230, 30, 30)),
+                ((right - 4 - patch, top + 4), (30, 120, 230)),
+                ((left + 4, bottom - 4 - patch), (240, 240, 240)),
+                ((right - 4 - patch, bottom - 4 - patch), (20, 20, 20))):
+            arr[ya:ya + patch, xa:xa + patch] = color
+
+    elif design == "noise-color":
+        rng = np.random.default_rng(8001 + variant)
+        noise = rng.integers(
+            0, 256, size=(bottom - top, right - left, 3), dtype=np.uint16
+        ).astype(np.float64)
+        arr[top:bottom, left:right] = noise
+        band_h = max(6, int((bottom - top) * 0.10))
+        xs = np.linspace(0.0, 1.0, max(1, right - left))[None, :]
+        arr[top:top + band_h, left:right, 0] = 255 * xs
+        arr[top:top + band_h, left:right, 1] = 128
+        arr[top:top + band_h, left:right, 2] = 255 * (1 - xs)
+
+    elif design == "compression-texture":
+        rng = np.random.default_rng(5101 + variant)
+        h = bottom - top
+        w = right - left
+        coarse = rng.integers(
+            0, 256, size=(max(1, h // 8), max(1, w // 8), 3), dtype=np.uint8)
+        coarse_img = Image.fromarray(coarse, mode="RGB").resize(
+            (w, h), Image.Resampling.NEAREST)
+        base = np.asarray(coarse_img, dtype=np.float64)
+        fine = rng.integers(-24, 25, size=(h, w, 3), dtype=np.int16)
+        arr[top:bottom, left:right] = np.clip(base + fine, 0, 255)
+        period = max(8, int(min(width, height) * 0.06))
+        band = ((xx + yy) // period) % 4
+        inside = (xx >= left) & (xx < right) & (yy >= top) & (yy < bottom)
+        arr[inside & (band == 0)] = (210, 40, 40)
+        arr[inside & (band == 1)] = (30, 90, 200)
+
+    elif design == "photo-like":
+        rng = np.random.default_rng(6101 + variant)
+        h = bottom - top
+        w = right - left
+        small = rng.integers(
+            0, 256, size=(max(2, h // 24), max(2, w // 24), 3), dtype=np.uint8)
+        soft = Image.fromarray(small, mode="RGB").resize(
+            (w, h), Image.Resampling.BICUBIC)
+        arr[top:bottom, left:right] = np.asarray(soft, dtype=np.float64)
+        ys = np.linspace(0.0, 1.0, h)[:, None]
+        arr[top:bottom, left:right, 0] = (
+            arr[top:bottom, left:right, 0] * 0.55
+            + (90 + 120 * (1 - ys)) * 0.45)
+        arr[top:bottom, left:right, 1] = (
+            arr[top:bottom, left:right, 1] * 0.55
+            + (120 + 60 * (1 - ys)) * 0.45)
+        arr[top:bottom, left:right, 2] = (
+            arr[top:bottom, left:right, 2] * 0.55
+            + (170 - 60 * ys) * 0.45)
+        cx = left + w * 0.74
+        cy = top + h * 0.28
+        rr = np.sqrt((xx - cx) ** 2 + (yy - cy) ** 2)
+        rad = min(w, h) * 0.12
+        glow = np.clip(1.0 - rr / rad, 0.0, 1.0)[top:bottom, left:right]
+        arr[top:bottom, left:right, 0] += glow * 120
+        arr[top:bottom, left:right, 1] += glow * 90
+        arr[top:bottom, left:right, 2] += glow * 40
+
+    elif design == "photo-texture":
+        rng = np.random.default_rng(6201 + variant)
+        h = bottom - top
+        w = right - left
+        base = rng.integers(
+            0, 256, size=(max(2, h // 16), max(2, w // 16), 3), dtype=np.uint8)
+        mid = Image.fromarray(base, mode="RGB").resize(
+            (w, h), Image.Resampling.BILINEAR)
+        arr[top:bottom, left:right] = np.asarray(mid, dtype=np.float64)
+        tex = rng.integers(
+            -40, 41, size=(max(1, h // 3), max(1, w // 3), 1), dtype=np.int16)
+        tex_img = Image.fromarray(
+            np.clip(tex + 128, 0, 255).astype(np.uint8)[..., 0], mode="L"
+        ).resize((w, h), Image.Resampling.NEAREST)
+        delta = np.asarray(tex_img, dtype=np.float64) - 128.0
+        arr[top:bottom, left:right] = np.clip(
+            arr[top:bottom, left:right] + delta[..., None] * 0.9, 0, 255)
+        box = max(8, int(min(w, h) * 0.22))
+        arr[top + 8:top + 8 + box, right - 8 - box:right - 8] = (20, 20, 20)
+        arr[bottom - 8 - box // 2:bottom - 8,
+            left + 8:left + 8 + box] = (220, 40, 40)
+
+    elif design == "calibration-board":
+        grid_period = max(16, int(min(width, height) / 16))
+        grid = ((xx % grid_period) < 1) | ((yy % grid_period) < 1)
+        inner_mask = np.zeros((height, width), dtype=bool)
+        inner_mask[top:bottom, left:right] = True
+        arr[grid & inner_mask] = (206, 208, 202)
+        palette = _chart_palette()
+        cols, rows = 6, 4
+        x0, y0 = left, top
+        x1, y1 = int(width * 0.48), int(height * 0.40)
+        cw = max(1, (x1 - x0) // cols)
+        ch = max(1, (y1 - y0) // rows)
+        for idx in range(cols * rows):
+            color = palette[(idx + variant) % len(palette)]
+            r, col = divmod(idx, cols)
+            ya, yb = y0 + r * ch, y0 + (r + 1) * ch - 1
+            xa, xb = x0 + col * cw, x0 + (col + 1) * cw - 1
+            arr[ya:yb, xa:xb] = color
+            arr[ya:ya + 2, xa:xb] = (20, 20, 20)
+            arr[yb - 2:yb, xa:xb] = (20, 20, 20)
+            arr[ya:yb, xa:xa + 2] = (20, 20, 20)
+            arr[ya:yb, xb - 2:xb] = (20, 20, 20)
+        steps = 16
+        x0, x1 = left, int(width * 0.48)
+        y0, y1 = int(height * 0.62), int(height * 0.90)
+        for step in range(steps):
+            value = round(255 * step / (steps - 1))
+            xa = x0 + (x1 - x0) * step // steps
+            xb = x0 + (x1 - x0) * (step + 1) // steps
+            arr[y0:y1, xa:xb] = (value, value, value)
+        gy0, gy1 = int(height * 0.43), int(height * 0.57)
+        xs = np.linspace(0.0, 1.0, max(1, x1 - x0))
+        arr[gy0:gy1, x0:x1, 0] = (255 * xs)[None, :]
+        arr[gy0:gy1, x0:x1, 1] = (255 * (1 - xs))[None, :]
+        arr[gy0:gy1, x0:x1, 2] = (128 + 127 * np.sin(np.pi * xs))[None, :]
+        xr0, xr1 = int(width * 0.52), right
+        yr0 = top
+        periods = [2, 3, 4, 6, 8, 12, 16, 24]
+        band_h = max(1, (int(height * 0.40) - yr0) // len(periods))
+        for bi, period in enumerate(periods):
+            ya = yr0 + bi * band_h
+            yb = ya + band_h - 1
+            pat = (((xx[ya:yb, xr0:xr1] + variant * 3)
+                    // max(1, period // 2)) % 2)
+            arr[ya:yb, xr0:xr1] = np.where(pat[..., None] == 0, 18.0, 242.0)
+        cx = width * 0.74
+        cy = height * 0.60
+        radius = min(width * 0.20, height * 0.28)
+        dx = xx - cx
+        dy = yy - cy
+        rr = np.sqrt(dx * dx + dy * dy)
+        mask = (rr <= radius) & (rr >= radius * 0.04)
+        spokes = 48 + variant * 4
+        angle = np.arctan2(dy, dx) + variant * 0.13
+        star = np.sin(angle * spokes) >= 0
+        arr[mask] = (228, 228, 220)
+        arr[mask & star] = (15, 15, 15)
+        ring = (rr <= radius) & (rr >= radius - 2)
+        arr[ring] = (190, 20, 20)
+        tx0, tx1 = int(width * 0.52), right
+        ty0, ty1 = int(height * 0.72), bottom
+        tw = max(1, tx1 - tx0)
+        th = max(1, ty1 - ty0)
+        rng = np.random.default_rng(1234 + variant)
+        texture = rng.integers(
+            0, 256, size=(max(1, th // 2), max(1, tw // 2)), dtype=np.uint8)
+        grain_img = Image.fromarray(texture, mode="L").resize(
+            (tw, th), Image.Resampling.NEAREST)
+        garr = np.asarray(grain_img, dtype=np.float64)
+        arr[ty0:ty1, tx0:tx1, 0] = garr
+        arr[ty0:ty1, tx0:tx1, 1] = np.clip(garr * 0.85 + 20, 0, 255)
+        arr[ty0:ty1, tx0:tx1, 2] = np.clip(255 - garr * 0.7, 0, 255)
+
+    else:  # pragma: no cover - design table and branches are kept in sync
+        raise ValueError(f"unknown chart design: {design}")
+
+    # 5) 絵柄ごとの微細ノイズ（``grain`` 係数で一様にスケール）
     rng2 = np.random.default_rng(9000 + variant)
     coarse = rng2.integers(-4, 5, size=(height, width, 3), dtype=np.int16)
     channel_shift = rng2.integers(-3, 4, size=(height, width, 1), dtype=np.int16)
-    grain_value = float(grain)
-    arr = arr + grain_value * (coarse * 0.6 + channel_shift)
+    amplitude = float(_CHART_DESIGN_GRAIN[variant]) * float(grain)
+    # 注意: 加算後に uint8 へ切り捨てるため、整数値ベースの絵柄では正の微小
+    # デルタが 0、負が -1 に量子化され、振幅差（0.10/0.12/0.20 など）が画素差と
+    # してはほぼ現れない。これは生成バイト列とデコード実測を基準にした現行材料の
+    # 既知の制限であり、丸めへ変更すると全ファイルの SHA256・サイズ・実測が
+    # 変わる（変更する場合は材料の再生成と再計測を一括で行う）。
+    arr = arr + amplitude * (coarse * 0.6 + channel_shift)
 
-    # 6) 位置合わせマーカーバー（四隅の向き）
+    # 6) 共通の較正枠（暗い縁・目盛り・四隅の位置合わせバー）
+    margin = max(4, int(min(width, height) * 0.015))
+    arr[:margin, :, :] = 24
+    arr[-margin:, :, :] = 24
+    arr[:, :margin, :] = 24
+    arr[:, -margin:, :] = 24
+    tick = max(3, int(min(width, height) * 0.012))
+    arr[margin:margin + tick, margin:margin + 2] = (200, 200, 200)
+    arr[margin:margin + tick, width - margin - 2:width - margin] = (200, 200, 200)
     bar = max(4, margin * 2)
     arr[margin:margin + bar, margin:margin + bar * 3] = (230, 30, 30)
     arr[margin:margin + bar, width - margin - bar * 3:width - margin] = (30, 120, 230)
     return Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), mode="RGB")
-
 
 def _save_chart(image: Any, path: Path, spec: CalibrationChartSpec) -> None:
     params = _SAVE_PARAMS.get(spec.compression)
@@ -441,10 +877,10 @@ def _save_chart(image: Any, path: Path, spec: CalibrationChartSpec) -> None:
     image.save(path, **params)
 
 
-def _chart_grain_for_format(format_name: str) -> float:
-    if format_name not in _CHART_GRAIN_BY_FORMAT:
-        raise ValueError("no chart grain is defined for the format")
-    return _CHART_GRAIN_BY_FORMAT[format_name]
+def _chart_grain_for_design(variant: int) -> float:
+    if not _is_int(variant) or variant < 0 or variant >= len(_CHART_DESIGN_GRAIN):
+        raise ValueError("no chart grain is defined for the design")
+    return _CHART_DESIGN_GRAIN[variant]
 
 
 def _composition_for_files(files: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
@@ -475,7 +911,12 @@ def _composition_for_files(files: Sequence[Mapping[str, Any]]) -> dict[str, Any]
 def _manifest_file_name(spec: CalibrationChartSpec, index: int) -> str:
     ext = {"JPEG": ".jpg", "PNG": ".png", "WEBP": ".webp"}[spec.format]
     comp_tag = spec.compression.replace("=", "").replace("_", "-")
-    return f"chart-{index:02d}-{spec.width}x{spec.height}-{spec.format.lower()}-{comp_tag}{ext}"
+    if _is_int(spec.variant) and 0 <= spec.variant < len(_CHART_DESIGNS):
+        design = _CHART_DESIGNS[spec.variant]
+    else:
+        design = f"design{spec.variant}"
+    return (f"chart-{index:02d}-{design}-{spec.width}x{spec.height}-"
+            f"{spec.format.lower()}-{comp_tag}{ext}")
 
 
 def _generated_plan(
@@ -565,7 +1006,7 @@ def material_manifest_problems(
     """材料マニフェストの構造・意味検証（ファイル実体は見ない）。空なら有効。
 
     ``generated_test_charts`` はファイル名・形式・寸法・圧縮・variant が
-    ``expected_specs``（省略時は既定構成 4解像度×3形式×2圧縮=24ファイル）と
+    ``expected_specs``（省略時は既定構成 18 絵柄×1 ファイル=18 ファイル）と
     完全一致することを要求する。``extracted_real`` は構成を固定しないが、
     明示的に ``expected_specs`` を渡した場合は同じ照合を行う。
     """
@@ -700,6 +1141,13 @@ def _generated_composition_problems(
     specs = default_chart_specs() if expected_specs is None else tuple(expected_specs)
     if not specs or any(not isinstance(spec, CalibrationChartSpec) for spec in specs):
         return ["expected_specs must contain CalibrationChartSpec items"]
+    if manifest.get("material_provenance") == "generated_test_charts":
+        # 生成チャートは既知の絵柄 index だけを許可する。extracted_real の
+        # variant は呼び出し側の出所識別子なので上限を課さない。
+        for index, spec in enumerate(specs):
+            if not (0 <= spec.variant < len(_CHART_DESIGNS)):
+                return [
+                    f"expected_specs[{index}].variant is not a known chart design"]
     plan = _generated_plan(specs)
     files = manifest.get("files")
     if not isinstance(files, Sequence) or isinstance(files, (str, bytes)):
@@ -913,9 +1361,10 @@ def generate_calibration_charts(
     拒否し、マニフェストは一時ファイルから置換、返却前にマニフェストと全画像を
     再検証する。画像ファイル群は個別に in-place 書き込みするため集合としての
     原子性はなく、再生成中のクラッシュで旧材料が混在し得る（集合の入れ替えは
-    新しいディレクトリへ生成してから行う）。形式別グレインのため同一解像度でも
-    形式ごとに別描画になるが、保持する描画画像は直前の 1 枚だけ（同じ解像度・
-    variant・形式の 2 圧縮は再利用）。1 枚の描画作業配列は最大
+    新しいディレクトリへ生成してから行う）。絵柄ごとに 1 回だけ描画し、保持する
+    描画画像は直前の 1 枚だけ（同じ解像度・variant ごとに 1 回だけ再利用）。
+    variant は絵柄 index 0..17 に限り、書き込み前に全 spec を検証する（未知の
+    variant では 1 ファイルも書かずに ValueError）。1 枚の描画作業配列は最大
     8192x8192 で数 GB を要するため、大きなカスタム仕様は大容量環境専用。
     """
     version_value = _validate_version(version)
@@ -931,6 +1380,8 @@ def generate_calibration_charts(
     for spec in spec_list:
         if not isinstance(spec, CalibrationChartSpec):
             raise TypeError("specs must contain CalibrationChartSpec items")
+        if not _is_int(spec.variant) or not (0 <= spec.variant < len(_CHART_DESIGNS)):
+            raise ValueError("variant must be a known chart design index")
     chart_names = [
         _manifest_file_name(spec, index)
         for index, spec in enumerate(spec_list, start=1)
@@ -950,13 +1401,13 @@ def generate_calibration_charts(
     entries: list[dict[str, Any]] = []
     paths: list[Path] = []
     for index, spec in enumerate(spec_list, start=1):
-        grain = _chart_grain_for_format(spec.format)
+        grain = _chart_grain_for_design(spec.variant)
         key = (spec.width, spec.height, spec.variant, round(grain, 6))
         if rendered_key == key and rendered_image is not None:
             image = rendered_image
         else:
             image = render_calibration_chart(
-                spec.width, spec.height, variant=spec.variant, grain=grain)
+                spec.width, spec.height, variant=spec.variant, grain=1.0)
             rendered_key = key
             rendered_image = image
         name = chart_names[index - 1]
