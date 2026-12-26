@@ -2124,62 +2124,80 @@ by this module.
 
 ### Composition table
 
-The default set has **24 files, 13,353,282 bytes (12.74 MiB)** total. The size
-is small enough for a Release download and for one cached copy per version, and
-24 images keep each sweep condition's material pass short relative to the
-roughly two-minute calibration budget (the material is fetched once per version
-and is not re-downloaded for every condition or run).
+The default set has **18 files, 9,903,831 bytes (9.44 MiB)** total. The 18
+chart designs each appear exactly once, paired with one format, one resolution
+and one compression setting; the set is not a few images duplicated across
+conditions. Formats: 6 JPEG / 6 PNG / 6 WebP. Resolutions: 640x480 x4,
+1024x768 x5, 1280x720 x4, 1600x1200 x5 (all above 448px-class model input).
+Each format uses its two compression labels 3 times each (JPEG quality 74/78
+progressive 4:4:4, PNG compress_level 8/9, WebP lossless and quality 98).
 
-| Resolution | Band | Formats | Compression settings | Files |
-|---:|---|---|---|---:|
-| 640x480 | 4:3 small, above 448px model input | JPEG, PNG, WebP | JPEG quality 74/78 progressive 4:4:4; PNG compress_level 8/9; WebP lossless and quality 98 | 6 |
-| 1024x768 | 4:3 medium, above 448px model input | JPEG, PNG, WebP | same | 6 |
-| 1280x720 | 16:9 HD, above 448px model input | JPEG, PNG, WebP | same | 6 |
-| 1600x1200 | 4:3 large, above 448px model input | JPEG, PNG, WebP | same | 6 |
+| # | Design (`variant`) | What it stresses | Format | Resolution | Compression |
+|---:|---|---|---|---|---|
+| 01 | siemens-star (9) | dense radial edges, aliasing at all orientations | JPEG | 1600x1200 | quality 78 progressive 4:4:4 |
+| 02 | gradient-smooth (4) | smooth color ramps and hue bands (no fine detail) | JPEG | 1280x720 | quality 74 progressive 4:4:4 |
+| 03 | compression-texture (14) | coarse RGB blocks, fine noise and hard diagonal bands | JPEG | 1600x1200 | quality 74 progressive 4:4:4 |
+| 04 | calibration-board (17) | combined checker, wedge, star, grid and texture | JPEG | 1024x768 | quality 78 progressive 4:4:4 |
+| 05 | sharp-edges (5) | hard tonal edges and concentric shapes | JPEG | 1024x768 | quality 74 progressive 4:4:4 |
+| 06 | line-art (7) | thin black strokes on white (large flat areas, few colors) | JPEG | 640x480 | quality 78 progressive 4:4:4 |
+| 07 | color-checker (0) | 6x4 color patches and a 21-step grayscale strip | PNG | 1024x768 | compress_level 8 |
+| 08 | gray-wedge (1) | 21-step gray wedge, smooth gray ramp and patches | PNG | 640x480 | compress_level 9 |
+| 09 | halftone-dots (10) | dot-coverage gradient and a solid color strip | PNG | 1600x1200 | compress_level 8 |
+| 10 | text-lines (6) | dense short dark runs in rows (text-like layout) | PNG | 1280x720 | compress_level 9 |
+| 11 | checkerboard (8) | six checker cell sizes from 2 to 64 pixels | PNG | 1280x720 | compress_level 8 |
+| 12 | resolution-wedges (11) | 16 spatial-frequency bands from period 2 to 96 pixels | PNG | 640x480 | compress_level 9 |
+| 13 | noise-fine (12) | full-frame grayscale noise with reference patches | WebP | 1600x1200 | lossless |
+| 14 | noise-color (13) | full-frame RGB noise with a smooth band | WebP | 1280x720 | quality 98 |
+| 15 | photo-texture (14) | soft color field with fine fabric-like texture and hard objects | WebP | 1024x768 | quality 98 |
+| 16 | color-bars (3) | saturated color bars and neutral blocks (flat areas, few colors) | WebP | 640x480 | quality 98 |
+| 17 | flat-shapes (2) | large flat circles, rectangles and a triangle (few colors) | WebP | 1024x768 | lossless |
+| 18 | photo-like (15) | soft multi-scale color field with a glow (photo-like smoothness) | WebP | 1600x1200 | lossless |
 
-Each resolution contributes 3 formats x 2 compression tiers (8 files per format
-overall). The format corpus mix stays 8 JPEG / 8 PNG / 8 WebP and the resolutions
-and variants are shared across formats, but the pre-encoding pixels are NOT the
-same per format: the fine calibration-grain amplitude is format-specific (JPEG
-0.30, PNG 0.14, WebP 0.50) as the deterministic complexity control. Calling
-`render_calibration_chart` directly with its default `grain=1.0` does not match
-any format value in the material set; `grain` must be in 0..1 (out-of-range or
-non-finite values raise ValueError, non-numbers raise TypeError), and `grain`
-scales only the fine
-full-frame noise (drawing step 5) that is added across the whole frame,
-including over the structural targets; the targets themselves (color checker,
-grayscale wedge, gradient, resolution wedges, Siemens star, compression texture,
-alignment bars) are not resized, moved or removed, only overlaid with noise. Compression is tuned per format to match real
-format-wise decode cost: JPEG uses progressive 4:4:4 at quality 74 and 78, PNG is
-lossless at compress_level 8 and 9, WebP is lossless (quality 80, method 4) and
-lossy quality 98. The manifest records the exact per-file SHA256, byte size,
-format, width, height, compression label and variant, plus the aggregated
-composition summary. Each format/compression encoding is explicit (JPEG
-progressive + 4:4:4 sampling, WebP VP8L lossless and VP8 lossy) and the
-generator keeps only the most recent rendered image in memory (same-resolution,
-variant and format compression tiers reuse it); a large custom spec (up to
-8192x8192) needs several GB for one render buffer.
+Every design is drawn deterministically with fixed NumPy seeds and Pillow
+primitives, then receives a design-specific fine grain amplitude
+(`_CHART_DESIGN_GRAIN`, 0.10 to 0.24 for the 18 designs; checker/wedge/star
+and resolution designs use the smaller values, noise/photo-like designs the
+larger ones) and a shared calibration frame (dark border, corner ticks and red
+and blue corner alignment bars). `render_calibration_chart(width, height,
+variant=<design index>, grain=1.0)` draws design `variant` (0..17; unknown
+indices raise ValueError); `grain` (0..1, ValueError out of range or
+non-finite, TypeError for non-numbers) scales the full-frame fine grain only
+and does not move or resize structural targets. The generator calls it with
+`grain=1.0`, so the default material is rendered with each design's own
+amplitude. Compression settings are explicit (`_SAVE_PARAMS`; JPEG progressive
++ 4:4:4, WebP VP8L lossless and VP8 lossy) and the generator keeps only the
+most recent rendered image in memory (designs differ in content, so each
+design is rendered once); a large custom spec (up to 8192x8192) needs several
+GB for one render buffer. 18 images keep each sweep condition's material pass
+short relative to the roughly two-minute calibration budget (the material is
+fetched once per version and is not re-downloaded for every condition or run).
 
 ### Test chart design and determinism
 
-Each chart contains intentional calibration targets: a 6x4 color checker with
-a fixed palette, a 16-step grayscale wedge, a color gradient strip, resolution
-wedges at periods 2 through 24 pixels, a Siemens star (spokes and orientation
-vary by deterministic variant), a compression-stress texture patch, fine
-calibration grain, a calibration grid and corner alignment bars. The drawing
-uses only Pillow primitives and NumPy with fixed seeds and no timestamps,
-fonts, EXIF or environment-dependent metadata. `CHART_ALGORITHM_VERSION` is 2
-(the format-wise complexity and compression reallocation); the manifest version
-is caller supplied. Running the generator twice with the same version and specs
-produces identical image bytes and an identical manifest (in the measured
-environment Python 3.12, Pillow 13.0.0, NumPy 2.5.5, x86_64 Linux; different
-Pillow/libwebp encoder versions can change encoded bytes, in which case the
-manifest generated in that release environment is the source of truth).
+The 18 designs cover meaningfully different decode workloads: flat
+few-color regions (flat-shapes, color-bars, line-art, text-lines), smooth
+gradients (gradient-smooth, photo-like), hard edges and high-frequency
+patterns (sharp-edges, checkerboard, resolution-wedges, halftone-dots,
+siemens-star), fine and color noise (noise-fine, noise-color), dense
+compression textures (compression-texture, photo-texture) and a combined
+calibration board (calibration-board). Each design gets one format,
+resolution and compression setting (see the table above); names in filenames
+are `chart-NN-<design>-<width>x<height>-<format>-<compression>.<ext>` and the
+manifest records the exact per-file SHA256, byte size, format, width, height,
+compression label and design index (`variant`), plus the aggregated
+composition summary. The drawing uses only Pillow primitives and NumPy with
+fixed seeds and no timestamps, fonts, EXIF or environment-dependent metadata.
+`CHART_ALGORITHM_VERSION` is 3; the manifest version is caller supplied.
+Running the generator twice with the same version and specs produces identical
+image bytes and an identical manifest (in the measured environment Python
+3.12.3, Pillow 13.0.0, NumPy 2.5.5, x86_64 Linux; different Pillow/libwebp
+encoder versions can change encoded bytes, in which case the manifest
+generated in that release environment is the source of truth).
 
 ### Decode cost measurement (format-wise equivalent within the measured scope)
 
-Decode cost was measured with `tools/measure_calibration_chart_decode.py` on the
-full 24-chart set and the same local real-image set of 88 images as before
+Decode cost was measured with `tools/measure_calibration_chart_decode.py` on
+the full 18-chart set and the same local real-image set of 88 images
 (82 PNG, 4 WebP, 2 JPEG; 22,987,437 bytes / 21.92 MiB). The operation per file
 is PIL open + load + RGB convert (matching the engine's decode/preprocess RGB
 path), after warming up 3 files, taking the median of 5 repeats per file in one
@@ -2195,50 +2213,51 @@ x86_64 (glibc 2.39), 13th Gen Intel Core i5-13600KF (20 logical CPUs).
 
 Real-image resolution distribution: 1100x606 x70, 1100x688 x7, 520x420 x2, and
 one each of 1002x1029, 1289x1077, 1342x1080, 1915x1080, 1930x1074, 915x1001,
-924x1029, 977x1007, 977x1109. Chart resolution distribution: 640x480 x6,
-1024x768 x6, 1280x720 x6, 1600x1200 x6.
+924x1029, 977x1007, 977x1109. Chart resolution distribution: 640x480 x4,
+1024x768 x5, 1280x720 x4, 1600x1200 x5.
 
-Representative measurement run (charts 24 vs real 88):
+Representative measurement run (charts 18 vs real 88):
 
-| Metric | Test charts (24) | Real images (88) | Ratio (charts / real) |
+| Metric | Test charts (18) | Real images (88) | Ratio (charts / real) |
 |---|---:|---:|---:|
-| Mean decode time per file | 11.75 ms | 8.10 ms | 1.45x |
-| Median decode time per file | 10.36 ms | 7.19 ms | 1.44x |
-| Mean decode ms per megapixel | 11.95 | 11.04 | 1.08x |
-| Median decode ms per megapixel | 12.13 | 10.74 | 1.13x |
-| Overall ms per megapixel (total time / total pixels) | 11.94 | 11.08 | 1.08x |
+| Mean decode time per file | 14.09 ms | 9.28 ms | 1.52x |
+| Median decode time per file | 9.94 ms | 8.40 ms | 1.18x |
+| Mean decode ms per megapixel | 13.12 | 12.65 | 1.04x |
+| Median decode ms per megapixel | 10.72 | 12.47 | 0.86x |
+| Overall ms per megapixel (total time / total pixels) | 13.75 | 12.69 | 1.08x |
 
 Per-format comparison (median ms/Mpx; the real set has only 2 JPEG and 4 WebP):
 
 | Format | Charts (n) | Charts ms/Mpx | Real (n) | Real ms/Mpx | Ratio median ms/Mpx |
 |---|---:|---:|---:|---:|---:|
-| JPEG | 8 | 7.81 | 2 | 8.06 | 0.97x |
-| PNG | 8 | 12.13 | 82 | 10.74 | 1.13x |
-| WebP | 8 | 15.74 | 4 | 15.62 | 1.01x |
+| JPEG | 6 | 8.53 | 2 | 8.62 | 0.99x |
+| PNG | 6 | 11.28 | 82 | 12.38 | 0.91x |
+| WebP | 6 | 17.39 | 4 | 18.90 | 0.92x |
 
-Across five repeated measurement runs, the median of per-run median ms/Mpx
-ratios was JPEG 0.97x (range 0.94x-0.98x), PNG 1.14x (1.13x-1.16x), WebP 0.99x
-(0.95x-1.01x), and overall 1.14x (1.13x-1.16x). All per-format ratios and the
-aggregate ratios are within the 0.8x-1.25x range in every run; the per-format
-mean-ms/Mpx ratios were JPEG 0.94x-1.01x, PNG 1.12x-1.16x and WebP 1.05x-1.08x.
+Across five repeated measurement runs, the per-run median ms/Mpx ratios were
+JPEG 0.96x-1.03x (median 0.97x), PNG 0.89x-0.96x (median 0.91x), WebP
+0.89x-0.99x (median 0.92x), and overall 0.85x-0.90x (median 0.87x); the
+per-format mean-ms/Mpx ratios were JPEG 0.94x-1.01x, PNG 0.87x-0.93x and WebP
+1.08x-1.11x. All per-format ratios (median and mean) and the aggregate ratios
+were within the 0.8x-1.25x range in every run.
 
-The test charts are therefore treated as decode-cost equivalent at both the
-per-format and aggregate level, **within the scope of this measurement**: the
-same fixed 88-image real set (JPEG 2 / WebP 4 / PNG 82), ratio direction
-charts / real, per-image decode time in **ms per megapixel** (PIL open + load +
-RGB convert), measured in the environment above. Because the chart set was
-tuned against this same real set, these ratios are not independent validation;
-re-measure against another real corpus for a different workload. The per-file
-mean/median time ratios (~1.45x) are higher than the per-megapixel ratios
-because the real set is dominated by 1100x606 images while the charts include
-larger resolutions (the 1600x1200 charts are 1.92 MP), i.e. a resolution-mix
+The test charts are therefore treated as decode-cost equivalent at the
+per-format level, **within the scope of this measurement**: the same fixed
+88-image real set (JPEG 2 / WebP 4 / PNG 82), ratio direction charts / real,
+per-image decode time in **ms per megapixel** (PIL open + load + RGB convert),
+measured in the environment above. Because the chart set was tuned against
+this same real set, these ratios are not independent validation; re-measure
+against another real corpus for a different workload. The per-file mean/median
+time ratios (~1.5x / ~1.2x) are higher than the per-megapixel ratios because
+the real set is dominated by 1100x606 images while the charts include larger
+resolutions (the 1600x1200 charts are 1.92 MP), i.e. a resolution-mix
 difference, not a per-pixel cost difference. The "overall" row is total time
 divided by total pixels (not the median of per-file ratios); the five-run
-overall 1.14x figure is the median of per-run median ms/Mpx ratios, and the
-five-run values are also reported separately from the representative run.
+overall figure is the median of per-run median ms/Mpx ratios, and the
+five-run values are reported separately from the representative run.
 **Intended workload**: the calibration sweep decodes the mixed-format chart set
 as a workload, so the effective cost is the average over the format composition
-(8 JPEG / 8 PNG / 8 WebP, shared resolutions and variants), not a single isolated
+(6 JPEG / 6 PNG / 6 WebP across 18 distinct designs), not a single isolated
 format. A caller that feeds only one format should compare that format's ratio
 and re-measure in its own environment. Decode time depends on hardware and
 library versions; re-run `tools/measure_calibration_chart_decode.py` in the
@@ -2323,16 +2342,16 @@ safe manifest names, manifest size checked before reading, no symlinked result
 files for cache validation).
 
 For `generated_test_charts`, the manifest composition is fixed: by default it
-must match the 24-file default chart specs (names, formats, dimensions,
-compression and variant), and callers that generate custom specs must pass
+must match the 18-file default chart specs (names, formats, dimensions,
+compression and design index), and callers that generate custom specs must pass
 `expected_specs` to `load_calibration_material` / `fetch_calibration_material`
 to pin their composition; a mismatch fails. `extracted_real` is not pinned by
 default but can be pinned by passing `expected_specs` explicitly. `chart_algorithm_version` is a required manifest
-schema field for both provenances and must equal 2 (`CHART_ALGORITHM_VERSION`);
+schema field for both provenances and must equal 3 (`CHART_ALGORITHM_VERSION`);
 for
 `extracted_real` it identifies the metadata/verification contract rather than
 the image generator. The CLI default material version is `a<chart algorithm
-version>` (currently `a2`), so regenerating with a new algorithm version does
+version>` (currently `a3`), so regenerating with a new algorithm version does
 not reuse an old cache directory; a caller reusing a fixed version across
 algorithm changes must bump the material version (or delete the cached
 version directory) or fetching will fail on the mismatched manifest.
