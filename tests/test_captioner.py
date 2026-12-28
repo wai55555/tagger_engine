@@ -3168,6 +3168,72 @@ def test_captioner_diagnostics_metaclass_and_get_string_are_bounded(tmp_path, mo
     assert all(len(message) < 700 for message in messages)
 
 
+def test_captioner_get_string_raising_or_non_string_is_bounded_everywhere(
+        tmp_path, monkeypatch):
+    from tagger_engine import captioner as captioner_module
+
+    class _BrokenStr:
+        def __str__(self):
+            raise RuntimeError("unprintable getter result")
+
+    class _RaisingGetter:
+        def __call__(self, section, key, **kwargs):
+            raise RuntimeError("getter boom")
+
+    class _BrokenGetter:
+        def __call__(self, section, key, **kwargs):
+            return _BrokenStr()
+
+    root = tmp_path / "models"
+    _write_captioner_fixture(root, "fixture-getter-boom", layers=1)
+    monkeypatch.setattr(captioner_module, "_load_tokenizer_class", lambda: None)
+    monkeypatch.setattr(captioner_module, "_tokenizer_import_failure", lambda: None)
+    monkeypatch.setattr(captioner_module, "_ort_loaded", lambda: False)
+
+    for getter in (_RaisingGetter(), _BrokenGetter()):
+        res = build_captioner("fixture-getter-boom", root, get_string=getter)
+        assert res.kind == "error"
+        reason = res.reason or ""
+        assert "getter boom" not in reason and "RuntimeError" not in reason
+        assert "\n" not in reason and "\r" not in reason
+        assert len(reason) < 700
+
+    # Direct helper property: any getter outcome stays bounded / single-line.
+    getters: list[Any] = [
+        _RaisingGetter(), _BrokenGetter(),
+        lambda s, k, **kw: "x\ny" + "z" * 10_000,
+        lambda s, k, **kw: 12345,
+    ]
+    for getter in getters:
+        text = captioner_module._bounded_localized(
+            getter, "CaptionCore", "Key", limit=100)
+        assert "\n" not in text and "\r" not in text
+        assert len(text) <= 100
+
+    # log_dbg and _preprocess_image paths with a real tokenizer/session.
+    messages: list[str] = []
+    monkeypatch.setattr(
+        captioner_module, "log_dbg",
+        lambda message, *args, **kwargs: messages.append(str(message)))
+    monkeypatch.setattr(
+        captioner_module, "_load_tokenizer_class", lambda: _load_real_tok_class())
+    res = build_captioner("fixture-getter-boom", root, get_string=_RaisingGetter())
+    assert res.kind == "ok", res.reason
+    assert messages
+    assert all("\n" not in m and "\r" not in m and len(m) < 700
+               for m in messages)
+    cap = res.captioner
+    assert cap is not None
+    monkeypatch.setattr(captioner_module, "ImageOps", None)
+    try:
+        cap._preprocess_image(object())
+    except ImportError as exc:
+        assert "Required_Libraries_NotFound" in str(exc)
+        assert "\n" not in str(exc) and len(str(exc)) < 700
+    else:  # pragma: no cover - ImageOps=None must raise
+        raise AssertionError("expected ImportError")
+
+
 def _load_real_tok_class():
     import tokenizers
 

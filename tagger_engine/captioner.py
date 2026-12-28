@@ -202,10 +202,16 @@ def _inode_key(file_st: Any) -> tuple[int, int] | None:
 
 
 def _bounded_localized(
-    get_string: Callable[..., str], section: str, key: str, **kwargs: Any,
+    get_string: Callable[..., str], section: str, key: str, *,
+    limit: int = _MAX_DISPLAY_NAME_LENGTH, **kwargs: Any,
 ) -> str:
-    return _truncate_name(_safe_str(get_string(section, key, **kwargs)),
-                          _MAX_DISPLAY_NAME_LENGTH)
+    """get_string の例外・非文字列・巨大／改行文字を診断側で有界化する。"""
+    text: Any = None
+    with contextlib.suppress(Exception):
+        text = get_string(section, key, **kwargs)
+    if text is None:
+        text = _default_get_string(section, key, **kwargs)
+    return _truncate_name(_safe_str(text), limit)
 
 
 def _summarize_names(names: list[str], limit: int = 5) -> str:
@@ -964,19 +970,19 @@ class Florence2Captioner:
         so = make_cpu_session_options(_normalize_onnx_threads(intra_op_num_threads))
         if so is not None:
             log_dbg(f"Florence2Captioner: intra_op_num_threads capped at {so.intra_op_num_threads} ([Behavior] onnx_threads)")
-        log_dbg(_truncate_name(self.get_string(
-            "CaptionCore", "Info_Loading_Sessions",
-            model_dir=_truncate_name(config.model_dir, _MAX_PATH_DISPLAY_LENGTH)),
-            _MAX_EXCEPTION_MESSAGE_LENGTH))
+        log_dbg(_bounded_localized(
+            self.get_string, "CaptionCore", "Info_Loading_Sessions",
+            limit=_MAX_EXCEPTION_MESSAGE_LENGTH,
+            model_dir=_truncate_name(config.model_dir, _MAX_PATH_DISPLAY_LENGTH)))
         (self.vision_encoder, self.embed_tokens,
          self.encoder_model, self.decoder_model_merged) = self._load_sessions(
             paths, so, ort_mod)
         self._decoder_output_names = [o.name for o in self.decoder_model_merged.get_outputs()]
         self._validate_session_inputs()
         self._validate_decoder_contract()
-        log_dbg(_truncate_name(
-            self.get_string("CaptionCore", "Info_Sessions_Loaded"),
-            _MAX_EXCEPTION_MESSAGE_LENGTH))
+        log_dbg(_bounded_localized(
+            self.get_string, "CaptionCore", "Info_Sessions_Loaded",
+            limit=_MAX_EXCEPTION_MESSAGE_LENGTH))
 
     @staticmethod
     def _arg_contract_problems(
@@ -1296,7 +1302,8 @@ class Florence2Captioner:
         image_ops: Any = ImageOps
         numpy: Any = np
         if image_ops is None or numpy is None:
-            raise ImportError(self.get_string("CaptionCore", "Required_Libraries_NotFound"))
+            raise ImportError(_bounded_localized(
+                self.get_string, "CaptionCore", "Required_Libraries_NotFound"))
         # VLM 経路と同じく EXIF Orientation を適用し、透過画像はタガーと同じ
         # 既定背景（白）で合成する。
         image = image_ops.exif_transpose(image)
