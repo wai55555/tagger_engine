@@ -2366,6 +2366,26 @@ generate into a new directory first). Generating at 8192x8192 needs several GB
 for the working arrays (the default specs max out at 1600x1200), so it is for
 large-memory environments.
 
+### Known limitations
+
+- **12 GiB VRAM and sweep ceilings**: on a 12,282 MiB RTX 4070, `haruka_tagger_large`
+  batch16 reaches a steady ~11.85 GiB (8.5 GiB on the first pass, +4 GiB on the
+  second pass as the ORT CUDA arena grows), and batch32 spills into WDDM shared
+  memory on 5 of 9 dynamic-batch models (VRAM 11,558–11,875 MiB; throughput
+  collapses to 0.36–0.44 img/s versus 13.7–19.2 img/s at batch8/16). With 12 GiB
+  VRAM, keep the calibration sweep ceiling at **batch ≤8**, measure each
+  condition in its own child process for at least two passes, and prune a failed
+  condition plus all conditions above it when the VRAM peak exceeds 0.95× device
+  memory or throughput drops below 0.5× the reference. Process-internal
+  `nvidia-smi` polling can be starved while a CUDA kernel holds the context, so
+  external monitoring or the throughput check is required.
+- **Additional abnormal inputs**: eleven models handled EXIF-rotated JPEG,
+  16-bit PNG, animated WebP and animated GIF (first frame) without errors or
+  hangs. JPEG XL and `oppaioracle_x1_1` remain unverified for these inputs.
+- **CPU support**: `oppaioracle_v1_1` cannot build a CPU ONNX Runtime 1.23
+  session (`MemcpyToHost` is not implemented); CUDA only, as noted in the
+  model × provider table above.
+
 ## License
 
 MIT. See [LICENSE](LICENSE). This project was extracted from ImageTaggerGUI;

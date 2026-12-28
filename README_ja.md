@@ -1741,6 +1741,24 @@ decode 時に `DecompressionBombError`、1〜2倍は警告のみ、2倍超は例
   （集合ごと入れ替えるなら新しいディレクトリへ生成してください）。8192x8192 級の
   生成は作業配列に数 GB を要するため大容量環境専用です。
 
+### 既知の制限
+
+- **12 GiB VRAM と掃引天井**: 12,282 MiB の RTX 4070 では `haruka_tagger_large` の
+  batch16 が定常約 11.85 GiB（初回パス約 8.5 GiB、2 パス目以降に ORT CUDA
+  アリーナが約 4 GiB 伸長）、batch32 は動的 batch 9 模型中 5 モデルで WDDM
+  共有メモリへスピルします（VRAM 11,558〜11,875 MiB、batch8/16 の 13.7〜19.2
+  img/s に対し 0.36〜0.44 img/s へ崩壊）。12 GiB では較正掃引の天井を
+  **batch ≤8** に抑え、1 条件 1 子プロセス・最低 2 パスで測り、VRAM peak が
+  総量の 0.95 倍超または参照スループットの 0.5 倍未満になった失敗条件とその
+  以上を剪定してください。CUDA カーネル占有中はプロセス内 nvidia-smi が
+  応答停止し得るため、外部監視またはスループット判定を併用します。
+- **異常入力の追加確認**: 11 モデルで EXIF 回転 JPEG・16bit PNG・アニメーション
+  WebP／GIF（先頭フレーム扱い）はエラー・ハングなしで成功しました。JPEG XL と
+  `oppaioracle_x1_1` は未確認です。
+- **CPU 対応**: `oppaioracle_v1_1` は ONNX Runtime 1.23 CPU が `MemcpyToHost`
+  を実装しておらず CPU セッションを構築できません（CUDA のみ。上記の
+  モデル×provider 表を参照）。
+
 ## ライセンス
 
 MIT。[LICENSE](LICENSE) を参照。このプロジェクトは ImageTaggerGUI から抽出されました。
