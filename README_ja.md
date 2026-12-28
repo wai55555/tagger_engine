@@ -1756,6 +1756,12 @@ decode 時に `DecompressionBombError`、1〜2倍は警告のみ、2倍超は例
   JPEG・16bit PNG・アニメーション WebP／GIF（先頭フレーム扱い）はエラー・
   ハングなしで成功しました。JPEG XL は未確認です（Pillow 13.0.0 に JXL
   コーデックなし）。
+- **モデル直接ファイルの検査時競合**: captioner の tokenizer は非ブロッキング
+  open＋`fstat` 通常ファイル確認＋`from_buffer` で守られているが、ONNX Runtime
+  のセッション生成はパス文字列を受け取るため、検査後・生成前の FIFO／symlink
+  差し替えを完全には排除できない。fd から直列化バイト列を読んで渡す方式は
+  数百 MB 級モデルでピークメモリが約 2 倍になり外部データ ONNX も扱えない
+  ため、パス指定を維持している。
 - **CPU 対応**: `oppaioracle_v1_1` は ONNX Runtime 1.23 CPU が `MemcpyToHost`
   を実装しておらず CPU セッションを構築できません（CUDA のみ。上記の
   モデル×provider 表を参照）。

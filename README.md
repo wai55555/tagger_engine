@@ -2383,6 +2383,13 @@ large-memory environments.
   `oppaioracle_x1_1`) handled EXIF-rotated JPEG, 16-bit PNG, animated WebP and
   animated GIF (first frame) without errors or hangs. JPEG XL remains
   unverified (Pillow 13.0.0 has no JXL codec).
+- **Direct model-file check-time race**: the captioner tokenizer is opened via
+  a non-blocking fd with `fstat` regular-file verification and `from_buffer`,
+  but ONNX Runtime session creation still takes a path string, so replacing a
+  previously checked model path with a FIFO/symlink between check and session
+  creation cannot be fully excluded. Loading serialized model bytes from the fd
+  would roughly double peak memory for multi-hundred-MB models and break
+  external-data ONNX layouts, so the path-based session is kept.
 - **CPU support**: `oppaioracle_v1_1` cannot build a CPU ONNX Runtime 1.23
   session (`MemcpyToHost` is not implemented); CUDA only, as noted in the
   model × provider table above.
