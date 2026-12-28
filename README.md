@@ -2379,9 +2379,10 @@ large-memory environments.
   memory or throughput drops below 0.5× the reference. Process-internal
   `nvidia-smi` polling can be starved while a CUDA kernel holds the context, so
   external monitoring or the throughput check is required.
-- **Additional abnormal inputs**: eleven models handled EXIF-rotated JPEG,
-  16-bit PNG, animated WebP and animated GIF (first frame) without errors or
-  hangs. JPEG XL and `oppaioracle_x1_1` remain unverified for these inputs.
+- **Additional abnormal inputs**: all twelve models (including
+  `oppaioracle_x1_1`) handled EXIF-rotated JPEG, 16-bit PNG, animated WebP and
+  animated GIF (first frame) without errors or hangs. JPEG XL remains
+  unverified (Pillow 13.0.0 has no JXL codec).
 - **CPU support**: `oppaioracle_v1_1` cannot build a CPU ONNX Runtime 1.23
   session (`MemcpyToHost` is not implemented); CUDA only, as noted in the
   model × provider table above.

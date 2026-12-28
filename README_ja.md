@@ -1752,9 +1752,10 @@ decode 時に `DecompressionBombError`、1〜2倍は警告のみ、2倍超は例
   総量の 0.95 倍超または参照スループットの 0.5 倍未満になった失敗条件とその
   以上を剪定してください。CUDA カーネル占有中はプロセス内 nvidia-smi が
   応答停止し得るため、外部監視またはスループット判定を併用します。
-- **異常入力の追加確認**: 11 モデルで EXIF 回転 JPEG・16bit PNG・アニメーション
-  WebP／GIF（先頭フレーム扱い）はエラー・ハングなしで成功しました。JPEG XL と
-  `oppaioracle_x1_1` は未確認です。
+- **異常入力の追加確認**: 全 12 モデル（`oppaioracle_x1_1` を含む）で EXIF 回転
+  JPEG・16bit PNG・アニメーション WebP／GIF（先頭フレーム扱い）はエラー・
+  ハングなしで成功しました。JPEG XL は未確認です（Pillow 13.0.0 に JXL
+  コーデックなし）。
 - **CPU 対応**: `oppaioracle_v1_1` は ONNX Runtime 1.23 CPU が `MemcpyToHost`
   を実装しておらず CPU セッションを構築できません（CUDA のみ。上記の
   モデル×provider 表を参照）。
