@@ -6,6 +6,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-28
+
+### Added
+
+- English and Japanese README "Known limitations" sections: 12 GiB VRAM sweep
+  ceiling guidance (batch16 steady ~11.85 GiB; batch32 spills on 5 of 9
+  dynamic-batch models at 11,558–11,875 MiB; recommended ceiling batch<=8,
+  two-pass isolated-child measurement, pruning by VRAM>0.95x device memory or
+  throughput<0.5x reference), additional abnormal-input checks (11 models x
+  EXIF-rotated JPEG, 16-bit PNG, animated WebP/GIF first frame all succeeded;
+  JPEG XL and `oppaioracle_x1_1` unverified), and the existing CPU-only note
+  for `oppaioracle_v1_1` (`MemcpyToHost` not implemented on CPU ONNX Runtime
+  1.23).
+- 英日 README「既知の制限」節: 12 GiB VRAM での掃引天井指針（batch16 定常約
+  11.85 GiB、batch32 は動的 9 模型中 5 モデルで 11,558〜11,875 MiB へスピル、
+  天井 batch<=8・2 パス/1 子プロセス・VRAM>0.95 倍またはスループット<0.5 倍
+  参照での剪定推奨）、異常入力追加確認（11 モデル×EXIF 回転 JPEG・16bit PNG・
+  アニメーション WebP/GIF 全成功、JPEG XL と `oppaioracle_x1_1` は未確認）、
+  および `oppaioracle_v1_1` の CPU 不可（ONNX Runtime 1.23 CPU が
+  `MemcpyToHost` 未実装）の相互参照。
+
+### Fixed
+
+- Captioner localized diagnostics: `_bounded_localized` now suppresses
+  exceptions from a custom `get_string` callable, falls back to the default key
+  string, and converts non-string or broken-`__str__` results through
+  `_safe_str` before truncating. Remaining raw `get_string` call sites
+  (session-loading log messages and `_preprocess_image` missing-dependency
+  `ImportError`) were routed through the bounded helper, with a property test
+  covering raising getters, non-string and huge multiline returns.
+- Captioner のローカライズ診断: `_bounded_localized` がカスタム `get_string` の
+  例外を抑止し既定キーへフォールバック、非文字列・壊れた `__str__` 結果を
+  `_safe_str` 経由で有界化。残る生呼び出し（セッション読込ログと
+  `_preprocess_image` の依存不足 `ImportError`）も同経路へ統一し、例外 getter・
+  非文字列・巨大改行を対象とする性質テストを追加。
+
+### Breaking
+
+- No breaking changes.
+- 破壊的変更なし。
+
 ## [0.5.0] - 2026-12-26
 
 ### Changed
@@ -1377,4 +1418,5 @@ Qt-free package.
 [0.4.2]: https://github.com/wai55555/tagger_engine/compare/v0.4.1...v0.4.2
 [0.4.3]: https://github.com/wai55555/tagger_engine/compare/v0.4.2...v0.4.3
 [0.5.0]: https://github.com/wai55555/tagger_engine/compare/v0.4.3...v0.5.0
-[Unreleased]: https://github.com/wai55555/tagger_engine/compare/v0.5.0...HEAD
+[0.5.1]: https://github.com/wai55555/tagger_engine/compare/v0.5.0...v0.5.1
+[Unreleased]: https://github.com/wai55555/tagger_engine/compare/v0.5.1...HEAD
