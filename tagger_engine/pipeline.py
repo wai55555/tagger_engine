@@ -202,7 +202,7 @@ def _entry_signature_problems(tagger) -> list[str]:
 
 
 def _pipeline_entry_problem(tagger) -> str | None:
-    """パイプライン入口の移行判定（S2 の二段入口を含む）。
+    """パイプライン入口の移行判定（二段入口を含む）。
 
     ``prepare_one`` が呼べるのに他の要件・シグネチャが欠ける場合は「直列へ
     静かに落とす」のではなく明示的に失敗させる（外部タガーが無言で直列化される
@@ -274,7 +274,7 @@ def measure_stats(clock, budget, queue_depth_max: int,
                   leaked_bytes: int | None = None, *,
                   workers: int | None = None,
                   stage_stats: dict[str, Any] | None = None) -> dict:
-    """S0 の計測 stats（コーディネータ時間・深度・バジェット）を 1 つにまとめる。
+    """計測 stats（コーディネータ時間・深度・バジェット）を 1 つにまとめる。
 
     ``leaked_bytes`` は「後始末の安全解放の前」に測った漏れ（完了済みなのに
     解放されていない取得分＋解放呼び出し自体が無く残量と追跡分が食い違う分）。
@@ -367,11 +367,11 @@ class _TaggingPipeline:
         self._accounted_finalized: set[int] = set()
         self.inference_disabled_reason = unsupported_reason
         self.inference_disabled: bool = bool(unsupported_reason)
-        # S0: コーディネータの排他的時間会計。
+        # コーディネータの排他的時間会計。
         self.clock = _measure.CoordinatorClock()
         self.queue_depth_max = 0
         self._budget_wait_since: float | None = None
-        # S2 暫定: 画素バジェット（二段入口を持つタガーだけが対象）。
+        # 画素バジェット（二段入口を持つタガーだけが対象）。
         self.budget = (MemoryBudget(resolve_budget_bytes(tagger))
                        if (budget_capable(tagger) and not unsupported_reason) else None)
         self.probes: dict[int, Any] = {}

@@ -2,11 +2,9 @@
 
 [English](README.md) | [日本語](README_ja.md)
 
-ONNX tagger and Florence-2 captioner engine extracted from
-[ImageTaggerGUI](https://github.com/wai55555/ImageTaggerGUI): model registry,
-inference-config validation, preprocessing, batched inference pipeline, ONNX
-Runtime provider resolution, tag postprocessing, and single-image caption
-generation.
+ONNX tagger and Florence-2 captioner engine: model registry, inference-config
+validation, preprocessing, batched inference pipeline, ONNX Runtime provider
+resolution, tag postprocessing, and single-image caption generation.
 
 - Qt-free: importing the engine never imports PySide6.
 - No import-time side effects: no file writes, no config reads, no probes.
@@ -1290,8 +1288,8 @@ CHANGELOG entry.
   the composition table, deterministic design and the measured decode-cost
   result (per-format median ratios JPEG 0.97x / PNG 0.91x / WebP 0.92x, all
   within 0.8x-1.25x; equivalent per format within
-  the scope of the fixed 88-image real set, charts/real ratio, ms/Mpx and the
-  measured environment described there).
+  the scope of a fixed local real-image reference set, charts/real ratio,
+  ms/Mpx and the measured environment described there).
 ### Not guaranteed
 
 - Any name not listed above. In particular `tagger_engine.text_io` as a whole,
@@ -1575,8 +1573,8 @@ CHANGELOG entry.
 
 Verification is per model × execution provider. "measured" means a recorded
 run in the environment below; "not verified" means no result is claimed. The
-per-model rows use one image (`frame_f0025.png`, 520×420, from the existing
-verification images): per provider, two calls were run on that image in this
+per-model rows use one 520×420 RGB verification image: per provider, two calls
+were run on that image in this
 order — a raw score call (`infer_prepared_scores`) followed by a post-processed
 call (`infer_prepared`). The second call runs warmed (after initialization and
 kernel setup), so its time is not directly comparable with the raw call's time
@@ -1690,429 +1688,6 @@ Both cover the fixture configurations only, not every real model configuration,
 and are not a substitute for real-model verification, which is done outside CI
 with the actual assets.
 
-## Engine bench (S0 measurement infrastructure)
-
-`python -m tagger_engine.bench` (module `tagger_engine/bench.py`) measures the engine through the public API only
-(`build_tagger` + `collect_tag_results`) and writes a JSON payload. The
-measurement *definitions* live in `tagger_engine/measure.py` (not part of the
-guaranteed surface) so that later slices compare like with like. The English
-`README.md` is authoritative for this section too (README_ja.md is a condensed
-Japanese summary). The bench module, CLI options, and output JSON schema are
-**not part of the guaranteed public API** (neither Layer A nor Layer B) and may
-change without notice; payloads carry a schema version and older schema payloads
-are rejected and must be regenerated.
-
-```bash
-python -m tagger_engine.bench run \
-    --models-root models --model-id MODEL_ID --images inputs --limit 3 \
-    --provider cpu --batch 2 --workers 1 --warmup 1 --iterations 2 \
-    --thresholds general=0.35 --max-tags general=10 \
-    --output bench.json --write-legacy legacy.json
-python -m tagger_engine.bench run ... --stream --output stream.json
-python -m tagger_engine.bench compare --legacy legacy.json --current bench.json
-python -m tagger_engine.bench plan --conditions conditions.json --budget-min 30
-```
-
-`run --stream` is the streaming entry: the same condition is measured through
-`iter_tag_results` instead of `collect_tag_results`, the files are keyed and
-compared in the same shape, and each iteration also records `first_item_s`
-(time to the first yielded item), `stream_yielded` and `stream_dropped`. The
-mode is recorded as `condition.mode` (`batch` / `stream`); a payload recorded in
-one mode is never resumed into the other (the condition fingerprint is
-unchanged, so the mode check is explicit). A streaming run is a different
-measurement from a batch run and the two are not compared against each other.
-
-Fixed definitions:
-
-- **Agreement**: the bench writes no txt, so a file agrees only when its tag
-  **set** (order-insensitive), its `status` and its rounded scores are all
-  identical; a score difference, a missing `scores` block on either side, or a
-  status difference (`written` vs `error`, ...) counts as a mismatch, not as a
-  match. Zero comparable files mean *unmeasured*, not 1.0. The GUI owns
-  legacy result generation (`generated_by` in the payload); the engine bench
-  reads it (`--legacy`) and compares it in the same run, failing the run when
-  the comparison does not hold. `concurrent` / `score` modes stay on the GUI
-  side, and DirectML conditions are excluded from `concurrent` comparisons.
-- **Coordinator time** is exclusive: `coordinator_<state>_s` for eligibility /
-  inference / postprocess / write / wait / ask / other / teardown, plus
-  `coordinator_total_s` for the whole call. `head_blocked_s` and `budget_wait_s`
-  are subsets of the wait time, measured over the wait window itself (never
-  before it, never including inference or writes), and they are never added to
-  the total. The **measurement interval** is from the first item submission to
-  the last result being fixed (streaming closes after the last delivered item is
-  consumed by the caller, or in the generator's close/break/islice cleanup when
-  all items have already been delivered; consumer processing time between
-  yields is included in the interval as `other`, symmetrically for the last item
-  as well); its wall clock (`measurement.wall_s`) is the denominator. Session
-  creation,
-  warm-up and startup are recorded separately (`session_create_s`,
-  `warmup_s`, `startup_s`) and stay outside the interval. Delivery,
-  finalisation, logging and progress callbacks are outside the `inference`
-  state; the exclusive `inference` state is aligned with the core's
-  stack + session.run time (activation + selection are reclassified into
-  `postprocess`; other call overhead is moved to `other`). If a reclassification
-  would move more time than the source state actually has, that scope is marked
-  unmeasured (`reclassify_overflow`) instead of silently truncating; the
-  whole-run and interval scopes track overflow separately, so a large
-  whole-run history cannot contaminate a clean interval (or vice versa).
-  The whole-run accounting is always published separately in
-  `full_accounting` (also aliased as `coordinator_full`) with its own
-  `unmeasured` flag and no stage-threshold block (thresholds apply to the
-  measurement interval only); `measurement.unmeasured` depends only on the
-  interval accounting. `coordinator_<state>_s` and
-  `coordinator_unmeasured_reason` are always written from the current run
-  (including unmeasured runs and `no_submission`), so reused stats dicts never
-  retain stale values from a previous run. A run with no submitted item has no
-  interval and both `measurement` and the coordinator flag report
-  `no_submission`. Streaming stop sweeps mark the interval `stream_stopped`
-  only when a cancelled item is actually produced: a stop after all remaining
-  results are already ready as success is a normal completion, and a stop or
-  error delivery before any submission reports `no_submission` rather than a
-  sweep reason. If a stopped streaming run is closed after receiving ready
-  successes but before the sweep has generated a cancelled item, teardown still
-  uses `stream_stopped` when cancelled items could have been generated (or when
-  the stop checker is already true at teardown, including before sweep setup),
-  not `teardown_before_last_result`, while a fully delivered all-ready run
-  remains normal completion. Errorize sweeps mark
-  `stream_errorized`; normal completion remains judged. The 5 % `other`
-  boundary, its unmeasured reason and `other_ratio_check_applies` are evaluated
-  from the same rounded `wall_s` and stored `other_ratio` (6 decimals) that the
-  payload contains. If `other` exceeds 5 % of the interval or the
-  interval states do not close to the interval wall (within
-  `max(1 % of wall, 100 µs)` rounding allowance), the measurement is marked
-  unmeasured with a reason and the stage thresholds are not judged
-  (`threshold_checks.judged = false`). The 50 ms minimum applies **only** to
-  the `other` ratio check (exactly 50 ms is judged, shorter runs are exempt);
-  the residual closure check always applies regardless of wall length. The
-  uninstrumented `raw_scores` fallback path (a tagger with
-  `infer_prepared_scores` + `_postprocess_scores` but no
-  `infer_prepared_with_scores`) is recorded as unmeasured with reason
-  `raw_scores_fallback_uninstrumented`. Even when a run is unmeasured, observed
-  fields such as `head_blocked_s`, `budget_wait_s`, `coordinator_postprocess_s`
-  and `queue_depth_max` are retained. Reusing a stats dict resets a common
-  per-run key set at every entry point (pipeline, serial fallback,
-  `collect_tag_results` before input `list()` validation, unsupported-model
-  path, streaming including unstarted close and input-type errors, and the
-  pipeline teardown): `preprocess_wall_s`,
-  `effective_batch`, `effective_workers`, `final_cap`, `failed_items`,
-  `fixed_batch_dim`, `measurement`, `halved`, `onnx_threads_setting` /
-  `onnx_threads_session`, coordinator/measurement keys, `stream` / `stream_*`
-  keys, `pixel_budget*` keys, and all stage/detail accumulators (`decode_*`,
-  `resize_*`, `normalize_*`, `stack_*`, `session_run_*`, `activate_*`,
-  `select_*`, `load_s`, `preprocess_worker_s`, `preprocess_s`,
-  `preprocess_total_s`, `inference_s`, `postprocess_s`,
-  `write_s`, `eligibility_s`, `infer_calls`, `infer_failed_calls`,
-  `inference_errors`, `batch_hist`, `shape_hist`, `infer_failed_by_stage`).
-  Serial fallbacks write their current values (`effective_batch=1`,
-  `effective_workers=1`, `final_cap=1`, current `failed_items` also via
-  `finally` when a callback/exception interrupts the loop), and entry errors
-  retain reset defaults (0 / absent).
-  Non-string stats keys are preserved safely. `preprocess_wall_s` is the span
-  from first submission to last collection, or to teardown when a submitted run
-  never collected, and is 0 only when no item was submitted.
-  `pixel_budget_oversize_active` is always present as a boolean when a
-  budget-capable run has a budget (false when not oversize) and is removed when
-  the current run has no budget; `coordinator_postprocess_s` is the whole-run
-  postprocess state total (the interval value is
-  `measurement.state_s.postprocess`).
-- **Stage judgement (double numerator)**: each interval measurement records
-  both `exclusive_ratio` (each exclusive state's seconds / interval wall) and
-  `second_indicator` = `(preprocess_total_s / workers) / interval wall`, where
-  `preprocess_total_s = decode_s + preprocess_worker_s` (decode is part of
-  preprocessing) and `preprocess_worker_s` is the summed resize + normalize
-  worker time. `stage_breakdown` records the `_s` values for `decode_s` /
-  `resize_s` / `normalize_s`, `stack_s` / `session_run_s`, and `activate_s` /
-  `select_s`, plus `preprocess_worker_s`, `preprocess_total_s`, `inference_s`,
-  `postprocess_s` and their `ratio_to_wall` map; the `_n` / `_avg_s` / `_max_s`
-  timers remain in `stats` / `stats_per_iteration`, not inside
-  `stage_breakdown` (the per-stage `_n` counts are stored in
-  `stage_breakdown.counts`; schema v4 requires the exact counts key set,
-  validates decode/resize/normalize count equality and bounds only those
-  image-unit stages by fixture count, and checks count identities:
-  `stack_n` equals `failed_attempts.infer_calls` and the total
-  `batch_distribution` (ok + failed) calls, `session_run_n` equals `stack_n`
-  minus stack failures, `activate_n` equals attempted calls before activate
-  (subtracting stack/session_run/validate failures), and `select_n` equals
-  `activate_n` minus activate failures. Inference/postprocess stage counts are
-  attempt-based, so split-retry runs may legitimately exceed the fixture image
-  count. `failed_attempts.by_stage` keys are limited to
-  `stack`/`session_run`/`validate`/`activate`/`select`, values must be
-  non-negative integers, and `sum(by_stage) == infer_failed_calls ==
-  batch_distribution failed total` (bad types are reported without raising).
-  `batch_distribution` keys must be canonical positive decimal integer strings
-  (no `0`, leading zero, sign or text) not exceeding effective batch, buckets
-  must be exactly `ok`/`failed`, `batch_distribution` must equal `batch_hist`,
-  and, because keys are positive, the weighted batch-size sum is automatically
-  at least the batch call count; its upper bound is `decode_n` without
-  failures (with failures bounded by
-  `decode_n + infer_failed_calls * effective_batch`). The fixture object and its
-  `count` are mandatory; every iteration's `files` count must equal
-  `fixture.count` and both form the preprocess-counts upper bound (so deleting
-  or inflating `fixture.count` cannot bypass the bound). Older schema payloads
-  (including schema v3 without counts) are rejected and must be **regenerated**;
-  offline backfilling of counts is not supported or documented as a migration
-  path.
-  Threshold checks compare inference >= 70 %, preprocess +
-  postprocess <= 15 % (second indicator + postprocess exclusive ratio), and
-  preprocess alone <= 25 % / <= 20 % (S1 after) against the second indicator.
-  Measurements also carry the condition and fixture fingerprints, environment
-  summary, `batch_distribution` (same shape as `batch_hist`), `queue_depth_max`,
-  `head_blocked_s`, and `failed_attempts` (calls, failed calls, item failures
-  and failed-stage attribution). The representative iteration rule is recorded
-  as `representative_definition`: 1 iteration uses that run; 2 use the larger
-  wall; 3 or more use the iteration closest to the median wall value (for an
-  even iteration count the median is the average of the two middle wall values,
-  and ties choose the earliest index). Ratio values are computed from the same
-  6-decimal rounded state and wall values used by the schema, so a ~0.2 ms
-  interval cannot fail validation from independent rounding. Result payloads
-  are schema validated before execution on `run --resume` targets, on CLI
-  `run` output, and on the `compare --current` input: missing/invalid keys
-  (including requested/applied conditions, `condition_clamped`,
-  `applied_condition_model`, `run.contract.condition` with matching provider,
-  `fixture.count`, `files` counts, `interval_closed`,
-  `other_ratio_check_applies` as a non-null boolean, and accepted unmeasured
-  reasons only with their preconditions: `interval_incomplete` requires an
-  open interval, `no_submission` requires an open zero-wall interval,
-  `other_ratio` requires the other rule to apply with ratio > 5 % (checked on
-  both stored and rounded recomputed ratio, consistency tolerance 2e-6),
-  `residual` requires an interval sum mismatch beyond tolerance,
-  `missing_stage_stats` requires zero stage counts, zero stage times and zero
-  `infer_calls` / `infer_failed_calls` / `inference_errors` / `failed_items`,
-  and `raw_scores_fallback_uninstrumented` requires zero inference/postprocess
-  stage counts and times), non-finite
-  numbers, inconsistent ratios or stage/residual accounting, canonical
-  representative definition/index, top/representative measurement mismatch,
-  iteration wall vs measurement wall, threshold mismatches, missing contract
-  fingerprints, or an interval state sum differing from `wall_s` by more than
-  `max(1 %, 100 µs)` exit non-zero (direct Python `compare()` /
-  `resume_check()` keep their primitive contract checks).
-  Top `effective.batch` / `effective.workers` are generated from the selected
-  representative iteration (so iterations with different effective values do
-  not conflict); `measurement.workers` must match the effective workers
-  recorded in the corresponding iteration (`iteration.effective_workers`, and
-  top `effective.workers` for the representative); effective workers must satisfy
-  `1 <= effective <= min(applied_condition.workers, 16)` (unsupported models
-  use 1). Effective batch must equal a non-null model fixed dimension (which
-  overrides applied/64 limits and is shared by all iterations) or, for dynamic
-  models, satisfy `1 <= effective.batch <= min(applied_condition.batch, 64)`
-  and match the representative iteration's `effective_batch`.
-  `effective.provider` must
-  match the mandatory `run.effective_provider` and
-  `environment.effective_provider`; the `effective.cell` key and
-  `run.contract.cell` are mandatory and must match. Generated payloads record
-  `provider_state` (`known` / `mixed` / `unknown`) at top level, in `run`, and
-  in `run.contract`; validation derives it from provider/cell when the
-  top-level key is absent, requires and matches `run.provider_state` when the
-  top-level key is present, and requires/matches `run.contract.provider_state`
-  when the top-level key is present or the contract includes
-  `node_assignment` (duplicates must agree; deleting both
-  `node_assignment` and `contract.provider_state` from a generated payload is
-  rejected). `node_assignment`, when present, must have a `providers` string
-  list and its `classes` / `effective_class` / `has_cpu_fallback` /
-  `gpu_classes` / `unknown_classes` / `mixed` fields must match a fresh
-  `node_assignment(providers)` recomputation; `unknown_classes` entries must
-  be unknown provider strings (non-strings and known classes are rejected).
-  Deleting only `node_assignment` is accepted when `contract.provider_state`
-  remains (documented limitation: the assignment evidence check applies when
-  the field is present). `known` requires a known effective provider and a
-  non-null cell matching its class; `mixed` requires a known effective
-  provider, a null cell, non-empty string `run.contract.provider_issues`, and
-  (when `node_assignment` is present) mixed/unknown-class/effective-class-
-  mismatch evidence; `unknown` requires an unknown effective provider, a null
-  cell, and non-empty string issues. Known payloads cannot carry
-  `node_assignment.mixed=true`, non-empty `unknown_classes`, or a
-  `mixed execution` issue. Provider issue entries must be non-empty strings.
-  Mixed/unknown-provider payloads are schema-valid even when
-  `measurement.unmeasured=false` (the run-success gate still rejects provider
-  issues separately). When both the condition provider and effective provider
-  name known classes, they must match, except that an exact recorded
-  `expected <condition-class> but effective is <effective-class>` issue (a
-  provider failure rejected by the success gate) is accepted for a known
-  provider mismatch as well; `auto` and unknown classes are skipped.
-  A condition mismatch without that recorded issue is rejected.
-  `condition_model` and `applied_condition_model` must agree with the
-  requested/applied batch/workers and the contract provider. A run marked
-  unmeasured must have a non-empty reason from the generated reason set, and
-  `interval_closed=false` requires `unmeasured=true`. Stage identities are
-  checked with rounding-derived and counts-bounded tolerances: inference and
-  postprocess equality and state-vs-stage use rounding tolerance, while
-  `preprocess_worker_s` vs `resize_s + normalize_s` allows 0.1 ms per validated
-  resize count plus 0.05 ms, and is still checked when a run is unmeasured
-  (except the explicitly uninstrumented raw_scores fallback). Iteration
-  `wall_s` is the measurement-interval wall (used for representative selection
-  and throughput), while the whole collect call wall is recorded as
-  `raw_wall_s`; `raw_wall_s` must be at least the interval wall (within 1 µs
-  rounding), at least the full-run `coordinator_total_s` from
-  `stats_per_iteration` when available, and at most that full-run wall +
-  `max(2 s, 50 %)` (falling back to interval wall + `max(2 s, 50 %)` when full
-  stats are absent). When `stats_per_iteration` is present, its length must
-  match `iterations`; if the key is omitted, validation falls back to the
-  interval-only anchors (per-iteration coordinator checks are skipped and
-  `raw_wall_s` uses the interval-wall upper bound). Each
-  `stats_per_iteration` entry must be an object with finite non-negative
-  `coordinator_total_s` >= interval wall that matches the sum of the
-  `coordinator_<state>_s` keys plus the recorded
-  `full_accounting.residual_s` (within unified tolerance). `full_accounting`
-  must be internally consistent in wall/state/residual, and its
-  `state_s.<state>` values are cross-checked state-by-state against
-  `coordinator_<state>_s`. A large legitimate teardown residual is accepted
-  while inflating `coordinator_total_s` alone is still rejected. The stored
-  `residual_s` must match `max(0, wall_s - state sum)` within the 6-decimal
-  rounding upper bound (`5.5e-6`), preventing boundary tampering such as
-  lowering `residual_s` by `1e-5` to push a 5.01 % `other` ratio to 4.99 %.
-  `fixed_batch_dim` is recorded at top level, `run.fixed_batch_dim`, every
-  iteration, and each `stats_per_iteration` entry; when the model has a fixed
-  dimension (`fixed_batch_dim` is non-null), those anchors are mandatory and
-  must match (for dynamic models the keys may be omitted, and are checked if
-  present). Using the full-run wall
-  as the upper-bound anchor allows legitimate slow teardown/GC/shutdown while
-  still rejecting arbitrary values. Sweep conditions are
-  clamped to the fixture: `batch <= image count` and
-  `workers <= floor(image count / batch)`; requested and applied batch/workers
-  are both recorded (`condition_clamped`), and `plan` deduplicates collapsed
-  conditions and reports them as duplicates. Invalid batch / workers /
-  fixture-count values are rejected with an error.
-  For stats-less collection shims (external/fake `collect_tag_results`
-  implementations that omit coordinator or measurement stats), `bench.py`
-  records explicit fallback anchors: a missing `coordinator_total_s` is filled
-  with the rounded iteration wall and all wall time attributed to
-  `coordinator_other_s` (other states 0), and any supplied
-  `full_accounting` / `coordinator_full` is dropped so the synthetic
-  allocation cannot conflict with the original full accounting. If a
-  `measurement` block already exists, its own `unmeasured` flag and stage data
-  are preserved unchanged (coordinator fallback alone does not mark a measured
-  interval unmeasured). A missing `measurement` is synthesized with
-  `state_s.other = wall_s`, zero residual and zero stage stats/errors, marked
-  `unmeasured=true` with reason `missing_stage_stats`; only this
-  missing-measurement fallback is marked unmeasured. Real pipeline stats are
-  used unchanged.
-- **Histograms**: `batch_hist` = `{"ok": {"4": n}, "failed": {...}}` and
-  `shape_hist` = `{"real": {"Bx3xHxW": n}, "padded": {...}}` (padded rows are
-  counted separately from real rows). `infer_calls` counts attempts including
-  failures (`infer_failed_calls` is the failed subset).
-- **Stage timings** are recorded once, inside `infer_prepared`
-  (`stack_*`, `session_run_*`, `activate_*`, `select_*` with `_s` / `_n` /
-  `_avg_s` / `_max_s`). `inference_s` = stack + session.run and
-  `postprocess_s` = activate + select; the coordinator does not add them again
-  (no double counting). Each stage is timed with `try/finally`, so the time a
-  stage spent before failing is kept too (a slow `session.run` that raises still
-  shows up in `session_run_s`). Preprocessing records `decode_*`, `resize_*`
-  and `normalize_*` in the worker (`decode` = open/EXIF/load, `resize` = RGB /
-  alpha conversion, resize and canvas paste, `normalize` = channel order,
-  scaling, mean/std, layout and batch stack). Failed inference attempts are
-  attributed to the failing stage in `infer_failed_by_stage` and summarised in
-  `failed_attempts`.
-- **Environment metadata** records OS / Python / NumPy / Pillow / ORT / logical
-  CPUs / affinity / RAM / GPU identification, plus `physical_cpu` with the
-  method that produced it. Physical cores are never derived from half the
-  logical CPUs: when the OS API is unavailable the value is `null` and the
-  source says `unavailable`. Session creation and warm-up are separate,
-  out-of-interval keys and are **measured** by the bench (`session_create_s`
-  around tagger construction, `warmup_s` around the warm-up loop,
-  `startup_s` before construction);
-  `environment.providers` holds the session's provider list, and the payload
-  records the model-config **content** fingerprint plus the fingerprint of the
-  tag CSV that `build_tagger` actually uses (the file named by
-  `model_config.json`'s `tags_csv.file_name`, falling back to the
-  `selected_tags*.csv` search), so a custom-named tag CSV or a relocated config
-  cannot be resumed over. The fixture fingerprint is taken relative to the
-  scanned fixture root, so swapping same-named files between subdirectories is
-  detected too.
-- **Fixture metadata** records format counts, pixel median / p90 / max, alpha
-  and EXIF-rotation counts; augmented fixtures are split out and the run is
-  marked unmeasured when the augmentation ratio exceeds 25 %.
-- **Resume**: the payload carries a resume key (engine version, commit, model
-  fingerprint, fixture fingerprint, condition schema, environment summary,
-  order, grouping) and a condition fingerprint (batch / workers / provider /
-  threads / warmup / iterations / thresholds / caps / fingerprints / effective
-  provider / budget / provider options). A mismatch refuses to resume; the
-  environment comparison uses a relative tolerance only for the timing keys.
-  Split groupings and the condition order are part of the key, so a split that
-  mixes condition groups cannot be resumed.
-- **Version ownership** covers NumPy, Pillow and ONNX Runtime: the versions must
-  match the legacy run exactly, and a mismatch marks the comparison *unmeasured*
-  (the gate is never lowered). Each of the three pins must be present on **both**
-  sides: a key missing from either payload (or both) makes that version
-  unverifiable, which also makes the comparison unmeasured — a missing
-  `environment` block or a partial one is not treated as a match. The bench
-  writes the versions into the legacy JSON it emits for this reason, and a legacy
-  payload whose `provider` is null or unknown is rejected as unmeasured.
-- **Provider runs use separate process environments**: the caller selects the
-  extra / venv / runtime components *before* starting the process, so one
-  process never switches providers at run time. Conditions of different
-  providers therefore run in separate processes with their own legacy result
-  (`grouping` keeps them apart, so a split cannot mix them), and the legacy
-  baseline is re-taken per provider environment.
-- **Provider identity is three-valued** (`cuda` / `directml` / `cpu`); a value
-  that cannot be interpreted is *unknown* and gets no cell (it is never counted
-  as CPU). `session.get_providers()` is the EP list, not a node assignment, and
-  the CUDA / DirectML candidate chains legitimately read `[GPU, CPU]`, so a CPU
-  entry alone is **not** mixing. A run is treated as mixed (no cell) only when
-  the effective provider is CPU while a GPU class is also listed, when two
-  different GPU classes are listed, or when the tagger's `effective_provider`
-  disagrees with the session's first provider, or when the session lists an
-  execution provider the engine does not know (it is recorded in the issues and
-  keeps the measurement out of every cell). `--provider auto` is not a provider
-  request, so it is not reported as a mismatch. DirectML results are
-  stored under their own cell — never written back into the CUDA/GPU cell.
-  Freezing a cell keeps the existing rule: unstable self-agreement (< 0.95) or a
-  legacy ratio below the threshold means *unmeasured*, not a lowered gate.
-- **Time budget**: the estimate counts the fixed cost (child startup, session
-  creation, legacy pass, score comparison) **once per run** and adds a marginal
-  cost per condition (iterations included, warm-up per condition). The reduction
-  order is fixed: iterations first (each condition drops to 1), then optional
-  conditions are dropped. Dropped conditions are recorded as unmeasured; if the mandatory cells
-  alone exceed the budget the plan reports `within_budget: false` instead of
-  silently dropping them. The budget applies to **one run** — the total of a
-  split execution is recorded separately and is not compared against it.
-- **Run success**: `run` exits non-zero (and `ok` is false) when the provider
-  check reports issues, no cell could be assigned, any iteration wrote nothing or
-  reported item errors (all iterations are checked, not only the last), the
-  self-agreement is unstable (< 0.95), or the `--legacy` comparison does not hold
-  (contract problems, unmeasured agreement, agreement below the gate, or
-  unverifiable versions). Artefacts are written **only** when the run succeeds:
-  a failed run reports the paths it refused to overwrite, so a failing run can
-  never become the legacy baseline for the next comparison.
-  `compare` follows the same rule. A successful `run` also records the effective
-  batch / workers so the requested and effective conditions can be compared
-  later, plus per-iteration stats.
-- **Install provenance**: the payload records the commit, whether the working
-  tree is dirty and whether the install is editable, so M1/M2 runs can be tied
-  to fixed tags. Peak memory is read from `VmHWM` where available and the
-  sampler never spawns `nvidia-smi` inside the measurement interval.
-
-Pixel budget (S2, provisional): the engine now has a two-stage entry
-(`OnnxTagger.probe_one` → `OnnxTagger.prepare_probed`). Header probing only reads
-dimensions/format/mode/EXIF and closes the handle (no FD is held); the decode
-step re-opens the file and verifies size + mtime before using it. The
-coordinator owns the budget and acquires it in submission order before a decode
-is submitted (both the first submission and re-submissions such as ASK-answered
-items pass the same gate), releasing it when the decode finishes (including
-error, stop and cancel paths). Order is strict FIFO: small followers may not
-overtake a large head, so a large head blocks the queue until it releases (the
-ASK look-ahead window is unchanged by the budget). A single item larger than the
-whole budget runs alone. The cap is
-configured on the tagger (`tagger.pixel_budget_bytes`) or via
-`TAGGER_ENGINE_PIXEL_BUDGET_MB`; the default is 1 GiB. Header failures become
-`load` errors and keep only stringified error text (no exception object or
-traceback is retained). Pillow's own limits still apply before the budget does:
-an image above `Image.MAX_IMAGE_PIXELS` raises `DecompressionBombError` at decode
-time (Pillow only warns between `MAX_IMAGE_PIXELS` and twice that limit, and
-raises `DecompressionBombError` above twice the limit) and is reported as a
-`load` error, not as an oversized budget item. Tests
-for the budget use small synthetic images plus explicit estimates; a header-only
-giant does not reproduce real decode cost, so full-scale budget tests use
-synthetic pixel data with the estimate injected. A tagger that has a callable
-`prepare_one` but lacks the rest of the pipeline interface is rejected instead of
-being silently serialized (`prepare_one = None` remains an explicit opt-out).
-
-Where the budget does **not** apply: the serial fallback (`infer_batch` for
-taggers without the pipeline interface) and single-image inference
-(`tag_image_file`) do not take the coordinator-owned budget, because neither
-goes through the batched submission path; they keep their previous memory
-behaviour. The gated path is the batched pipeline (`run_tagging` /
-`collect_tag_results`) with a two-stage tagger.
-
 ## Calibration material (test charts)
 
 The calibration material is a curated test-chart set, not a collection of
@@ -2197,8 +1772,8 @@ generated in that release environment is the source of truth).
 ### Decode cost measurement (format-wise equivalent within the measured scope)
 
 Decode cost was measured with `tools/measure_calibration_chart_decode.py` on
-the full 18-chart set and the same local real-image set of 88 images
-(82 PNG, 4 WebP, 2 JPEG; 22,987,437 bytes / 21.92 MiB). The operation per file
+the full 18-chart set and a fixed local real-image reference set (ratio
+direction charts / real). The operation per file
 is PIL open + load + RGB convert (matching the engine's decode/preprocess RGB
 path), after warming up 3 files, taking the median of 5 repeats per file in one
 process. The real set was passed with repeated `--real-dir` arguments; real
@@ -2211,10 +1786,8 @@ Measurement environment (also emitted by the tool's `environment` object as
 3.12.3, Pillow 13.0.0, NumPy 2.5.5, Linux-6.18.40.1-microsoft-standard-WSL2
 x86_64 (glibc 2.39), 13th Gen Intel Core i5-13600KF (20 logical CPUs).
 
-Real-image resolution distribution: 1100x606 x70, 1100x688 x7, 520x420 x2, and
-one each of 1002x1029, 1289x1077, 1342x1080, 1915x1080, 1930x1074, 915x1001,
-924x1029, 977x1007, 977x1109. Chart resolution distribution: 640x480 x4,
-1024x768 x5, 1280x720 x4, 1600x1200 x5.
+Chart resolution distribution: 640x480 x4, 1024x768 x5, 1280x720 x4,
+1600x1200 x5. The real reference set is not bundled with this repository.
 
 Representative measurement run (charts 18 vs real 88):
 
@@ -2242,16 +1815,15 @@ per-format mean-ms/Mpx ratios were JPEG 0.94x-1.01x, PNG 0.87x-0.93x and WebP
 were within the 0.8x-1.25x range in every run.
 
 The test charts are therefore treated as decode-cost equivalent at the
-per-format level, **within the scope of this measurement**: the same fixed
-88-image real set (JPEG 2 / WebP 4 / PNG 82), ratio direction charts / real,
-per-image decode time in **ms per megapixel** (PIL open + load + RGB convert),
-measured in the environment above. Because the chart set was tuned against
-this same real set, these ratios are not independent validation; re-measure
-against another real corpus for a different workload. The per-file mean/median
+per-format level, **within the scope of this measurement**: a fixed local real-image reference
+set, ratio direction charts / real, per-image decode time in **ms per
+megapixel** (PIL open + load + RGB convert), measured in the environment above.
+These ratios are environment- and corpus-specific, not independent validation;
+re-measure in the target environment for another workload. The per-file mean/median
 time ratios (~1.5x / ~1.2x) are higher than the per-megapixel ratios because
-the real set is dominated by 1100x606 images while the charts include larger
-resolutions (the 1600x1200 charts are 1.92 MP), i.e. a resolution-mix
-difference, not a per-pixel cost difference. The "overall" row is total time
+the real reference set has a different resolution mix from the charts (which
+include 1600x1200 / 1.92 MP files), i.e. a resolution-mix difference rather
+than a per-pixel cost difference. The "overall" row is total time
 divided by total pixels (not the median of per-file ratios); the five-run
 overall figure is the median of per-run median ms/Mpx ratios, and the
 five-run values are reported separately from the representative run.
@@ -2396,8 +1968,7 @@ large-memory environments.
 
 ## License
 
-MIT. See [LICENSE](LICENSE). This project was extracted from ImageTaggerGUI;
-see [MIGRATION.md](MIGRATION.md) for provenance. The MIT license applies to
+MIT. See [LICENSE](LICENSE). The MIT license applies to
 this engine's source code only. Model weights, tag CSVs, and other model assets
 are not bundled; verifying and complying with their licenses/terms is the
 consumer's responsibility.

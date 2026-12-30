@@ -8,7 +8,8 @@
 !/.github/workflows/ci.yml
 !/CHANGELOG.md
 !/LICENSE
-!/MIGRATION.md
+!/docs/
+!/docs/bench.md
 !/README.md
 !/README_ja.md
 !/pyproject.toml

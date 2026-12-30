@@ -522,7 +522,7 @@ def test_unknown_resampling_reaches_build_tagger_as_unsupported(tmp_path):
     assert built.tagger.inference_config.resampling == "lanczos"
 
 
-# --- 現行 noaione 版 config の挙動不変（補足ゲート） -------------------------------
+# --- 現行 config の挙動不変（補足ゲート） ---------------------------------------
 
 
 def test_existing_manifest_and_defaults_are_pinned_without_a_cap_key():

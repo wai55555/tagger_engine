@@ -916,7 +916,7 @@ def test_sweep_response_types_have_pinned_shapes():
     assert timeout.adopted is False
 
 
-# --- レビュー指摘（P1/P2/P3）の回帰テスト -----------------------------------
+# --- 回帰テスト（子プロセス監督） ------------------------------------------
 
 def _pid_alive(pid: int) -> bool:
     try:
@@ -1796,7 +1796,7 @@ def test_sweep_mapping_failed_false_and_absent_error_still_adopted():
     assert result.adopted is True
 
 
-# --- 追加レビュー指摘（P2/P3）の回帰テスト -----------------------------------
+# --- 追加回帰テスト（結果検証・剪定） --------------------------------------
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX process group test")
 def test_supervisor_rejects_reaped_child_that_left_grandchild(tmp_path):

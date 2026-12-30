@@ -1,9 +1,9 @@
 """Florence-2 captioner: config validation, manifest file resolution and CPU inference.
 
-ImageTaggerGUI の ``src/caption_core.py`` が持っていた captioner 実装
-（``CaptionerConfig`` / ``build_captioner_config`` / ``Florence2Captioner``）を
-ライブラリ側へ移したもの。画像列の反復・出力ファイル操作・進捗/停止 UI は
-利用側の責務のままで、ここは 1 枚単位の入口（``generate``）だけを提供する。
+ライブラリ側の captioner 実装（``CaptionerConfig`` /
+``build_captioner_config`` / ``Florence2Captioner``）。画像列の反復・出力ファイル
+操作・進捗/停止 UI は利用側の責務で、ここは 1 枚単位の入口（``generate``）
+だけを提供する。
 
 provider は **CPU のみ**（``CPUExecutionProvider`` 固定）。量子化 Florence-2 は
 CUDA でも動くが、実測では CPU より遅く VRAM も増え、caption 内容も CPU と
