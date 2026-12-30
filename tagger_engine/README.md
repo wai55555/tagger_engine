@@ -1,6 +1,6 @@
 # tagger-engine
 
-ONNX tagger engine extracted from ImageTaggerGUI: model registry, inference
+ONNX tagger engine: model registry, inference
 config validation, preprocessing, batched inference pipeline, provider
 resolution, and tag postprocessing. Qt-free; no import-time side effects
 (no file writes, no config reads, no probes at import).

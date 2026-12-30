@@ -1,4 +1,4 @@
-"""エンジン向けベンチ（S0 計測基盤）。実行は ``python -m tagger_engine.bench``。
+"""エンジン向けベンチ。実行は ``python -m tagger_engine.bench``。
 
 公開 API（``build_tagger`` / ``collect_tag_results``）だけでエンジンを測る。
 txt 書出しは行わないため、一致率は **TagResult の直列化**（ファイルごとの
@@ -832,7 +832,7 @@ def _condition_from(args: argparse.Namespace) -> Condition:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="tagger_engine bench (S0)")
+    parser = argparse.ArgumentParser(description="tagger_engine bench")
     sub = parser.add_subparsers(dest="command", required=True)
 
     run_parser = sub.add_parser("run", help="1 条件を計測する")

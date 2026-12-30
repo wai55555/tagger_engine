@@ -2,7 +2,6 @@
 
 [English](README.md) | 日本語
 
-[ImageTaggerGUI](https://github.com/wai55555/ImageTaggerGUI) から抽出した
 ONNX タガーおよび Florence-2 キャプショナーエンジンです。モデルレジストリ、
 推論設定の検証、前処理、バッチ推論パイプライン、ONNX Runtime の provider
 解決、タグ後処理、単一画像のキャプション生成を含みます。
@@ -1027,7 +1026,7 @@ float/float16/double/整数/bool を許容、活性化は `sigmoid` と `none` �
   `run_calibration_sweep` へ渡すことで保存結果へ残せます。実画像抽出の実装は
   含みません。構成表・決定論性・デコードコスト実測結果（形式別中央値比は
   JPEG 0.97x / PNG 0.91x / WebP 0.92x で全て 0.8x〜1.25x 内、計測範囲内で
-  形式別同等。ただし固定の実画像 88 枚・charts/real 比・ms/Mpx・実測環境の範囲内）は
+  形式別同等。ただし固定の実画像参照セット・charts/real 比・ms/Mpx・実測環境の範囲内）は
   [較正材料（テストチャート）](#較正材料テストチャート) を参照。
 ### 保証外
 
@@ -1210,7 +1209,7 @@ float/float16/double/整数/bool を許容、活性化は `sigmoid` と `none` �
 結果を主張しないことを表します。captioner 行は別計測で、同じ画像に文書化された
 task prompt で `Florence2Captioner.generate` を2回（初回と温まった2回目、raw/post
 分割なし）実行した結果です。モデル別の行は既存の検証画像 1 枚
-（`frame_f0025.png`、520×420）について、provider ごとに同じ画像で 2 回の呼び出しを
+（520×420 RGB の検証画像 1 枚）について、provider ごとに同じ画像で 2 回の呼び出しを
 この順で実行した結果です — 先に raw スコア呼び出し（`infer_prepared_scores`）、
 次に後処理込み呼び出し（`infer_prepared`）。2 回目は温まった状態（初期化・カーネル
 準備済み）で実行されるため、その時間を raw 呼び出しの時間と単純比較することは
@@ -1308,248 +1307,6 @@ golden スコア）、自動 batch/worker 既定値を固定します。captione
 どちらも fixture 設定のみを覆い、実モデル検証の代替ではなく、実モデル検証は資産を
 使って CI 外で行います。
 
-## Engine bench（S0 計測基盤）
-
-`python -m tagger_engine.bench`（モジュール `tagger_engine/bench.py`）は公開 API
-（`build_tagger` + `collect_tag_results`）経由だけを計測して JSON payload を書き
-ます。計測の定義は `tagger_engine/measure.py`（保証面外）にあり、後続スライスが
-同条件で比較できるようにしています。この節も英語版 `README.md` を正本とし、
-`README_ja.md` は要約を含む日本語訳です。bench モジュール・CLI オプション・出力 JSON
-スキーマは**保証される公開 API（Layer A/B）に含まれず**、予告なく変更され得ます。
-payload は schema version を持ち、旧 schema payload は拒否され再生成が必要です。
-
-```bash
-python -m tagger_engine.bench run \
-    --models-root models --model-id MODEL_ID --images inputs --limit 3 \
-    --provider cpu --batch 2 --workers 1 --warmup 1 --iterations 2 \
-    --thresholds general=0.35 --max-tags general=10 \
-    --output bench.json --write-legacy legacy.json
-python -m tagger_engine.bench run ... --stream --output stream.json
-python -m tagger_engine.bench compare --legacy legacy.json --current bench.json
-python -m tagger_engine.bench plan --conditions conditions.json --budget-min 30
-```
-
-`run --stream` はストリーミング入口で、同じ条件を `collect_tag_results` ではなく
-`iter_tag_results` で計測します。ファイルは同じ形でキー付け・比較し、各反復に
-`first_item_s`（最初の yield までの時間）、`stream_yielded`、`stream_dropped` を
-追加します。モードは `condition.mode`（`batch`/`stream`）に記録し、片方の payload を
-もう片方へ resume しません（条件指紋は変えないためモード検査を明示）。batch と
-stream は別の計測で相互比較しません。
-
-固定定義の要点:
-
-- **一致判定**: bench は txt を書かないため、ファイルのタグ**集合**（順序無視）、
-  `status`、丸め済みスコアがすべて一致するときだけ一致とします。スコア差、
-  どちらかの `scores` 欠落、status 差は不一致であり一致扱いしません。比較可能
-  ファイルが0件なら 1.0 ではなく *未計測*。legacy 結果生成は GUI 側が担当し、
-  engine bench は `--legacy` で読み、同じ実行内で比較して不一致なら失敗します。
-  `concurrent` / `score` モードは GUI 側に残り、DirectML 条件は `concurrent` 比較
-  から除外されます。
-- **Coordinator 時間**は排他: eligibility / inference / postprocess / write / wait /
-  ask / other / teardown の `coordinator_<state>_s` と全体呼び出しの
-  `coordinator_total_s`。`head_blocked_s` / `budget_wait_s` は wait の内数で wait
-  窓だけで計測し（前に含めず、推論・書き込みも含めない）合計に加えません。
-  **計測区間**は最初の項目投入から最後の結果確定まで（streaming は最後の配送を
-  消費者が処理した後に閉じ、close/break/islice 時は全項目配送済みなら cleanup で
-  閉じる。yield 間の消費者時間は最後の項目も含め対称に `other` として区間内）。
-  分母は `measurement.wall_s`。セッション生成、warm-up、startup は別記録
-  （`session_create_s`, `warmup_s`, `startup_s`）で区間外。配送・確定・ログ・進捗
-  コールバックは `inference` 状態外で、排他 `inference` は core の stack +
-  session.run に一致（activate/select は `postprocess` へ再分類、呼び出し
-  オーバーヘッドは `other`）。再分類が元状態時間を超える場合は黙って切り詰めず
-  そのスコープを未計測（`reclassify_overflow`）にし、全体と区間の overflow を別々に
-  追跡します。全体会計は常に別の `full_accounting`（別名 `coordinator_full`）に
-  `unmeasured` 付き・段閾値ブロック無しで出し、`measurement.unmeasured` は区間会計
-  だけに依存します。`coordinator_<state>_s` と `coordinator_unmeasured_reason` は
-  毎回現在 run から書き、再利用 stats に前回値が残らないようにします。投入ゼロの
-  run は区間を作らず `measurement` も coordinator flag も `no_submission`。
-  streaming の停止掃引は実際に cancelled 項目を生成したときだけ
-  `stream_stopped` を付け、全残りが成功準備済みなら通常完了、投入前停止/エラーは
-  `no_submission`。停止後に成功済みを受け取って cancelled 未生成のまま close した
-  場合は cancelled を生成可能だったなら `stream_stopped`（停止チェッカーが既に真
-  なら sweep setup 前でも含む）で、`teardown_before_last_result` ではありません。
-  errorize 掃引は `stream_errorized`、通常完了は判定対象のまま。other 5% 境界・
-  unmeasured 理由・`other_ratio_check_applies` は payload の同じ6桁丸め `wall_s` と
-  `other_ratio` で評価し、other が区間の5%超または区間状態が wall に閉じない
-  （許容 `max(wall の1%, 100µs)`）なら未計測にして段閾値を判定しません。50ms 下限は
-  **other 比率チェックだけ**に適用（ちょうど50ms は判定、それ未満は免除）、
-  residual closure は wall 長に関わらず常に適用。生スコア未計装 fallback
-  （`infer_prepared_scores` + `_postprocess_scores` だが
-  `infer_prepared_with_scores` 無し）は `raw_scores_fallback_uninstrumented` で
-  未計測記録。未計測でも `head_blocked_s`, `budget_wait_s`,
-  `coordinator_postprocess_s`, `queue_depth_max` 等の観測値は保持します。
-  stats 再利用時は全入口（pipeline、直列 fallback、`collect_tag_results` の入力
-  `list()` 検証前、非対応モデル経路、未開始 close・入力型エラーを含む streaming、
-  pipeline teardown）で共通 per-run キー群をリセットします（`preprocess_wall_s`,
-  `effective_batch`, `effective_workers`, `final_cap`, `failed_items`,
-  `fixed_batch_dim`, `measurement`, `halved`, `onnx_threads_*`, coordinator/
-  measurement 系、`stream*`, `pixel_budget*`, `decode_*`/`resize_*`/`normalize_*`/
-  `stack_*`/`session_run_*`/`activate_*`/`select_*`, `load_s`,
-  `preprocess_worker_s`, `preprocess_s`, `preprocess_total_s`, `inference_s`,
-  `postprocess_s`, `write_s`, `eligibility_s`, `infer_calls`,
-  `infer_failed_calls`, `inference_errors`, `batch_hist`, `shape_hist`,
-  `infer_failed_by_stage`）。直列 fallback は現在値（`effective_batch=1`,
-  `effective_workers=1`, `final_cap=1`、コールバック/例外中断時も `finally` で
-  `failed_items`）を書き、入口エラーはリセット既定値（0/欠落）。非文字列 stats
-  キーは安全に保持。`preprocess_wall_s` は最初の投入から最後の collection（投入後
-  collection されない場合は teardown）までで、未投入時のみ0。
-  `pixel_budget_oversize_active` は予算保有時に常に bool（非 oversize は false）、
-  予算なし run では削除。`coordinator_postprocess_s` は全体 postprocess 状態合計
-  （区間値は `measurement.state_s.postprocess`）。
-- **段判定（二重分子）**: 各区間計測は `exclusive_ratio`（各排他状態秒/区間 wall）と
-  `second_indicator = (preprocess_total_s / workers) / interval wall`
-  （`preprocess_total_s = decode_s + preprocess_worker_s`、decode は前処理に含む、
-  `preprocess_worker_s` は resize+normalize worker 合計）を記録します。
-  `stage_breakdown` は `decode_s`/`resize_s`/`normalize_s`,
-  `stack_s`/`session_run_s`, `activate_s`/`select_s` と `preprocess_worker_s`,
-  `preprocess_total_s`, `inference_s`, `postprocess_s` および `ratio_to_wall` を
-  持ち、`_n`/`_avg_s`/`_max_s` タイマーは `stats`/`stats_per_iteration` に残します
-  （段 `_n` は `stage_breakdown.counts`；schema v4 は厳密な count キー集合、
-  decode/resize/normalize 同数、fixture 件数上限（画像単位段のみ）、および
-  `stack_n == failed_attempts.infer_calls == batch_distribution(ok+failed) 合計`、
-  `session_run_n == stack_n - stack失敗`、`activate_n == activate前試行数`、
-  `select_n == activate_n - activate失敗` を検査。推論/後処理段は試行ベースなので
-  分割再試行は fixture 枚数を超え得ます。`failed_attempts.by_stage` キーは
-  `stack`/`session_run`/`validate`/`activate`/`select` 限定、非負整数、
-  `sum(by_stage) == infer_failed_calls == batch_distribution failed 合計`。
-  `batch_distribution` キーは正準正10進整数文字列（0・先頭0・符号・文字なし）で
-  実効 batch 以下、bucket は `ok`/`failed` ちょうど、`batch_hist` と一致、正キー
-  なので加重和は自動的に batch 呼び出し数以上、上限は失敗なしで `decode_n`、
-  失敗ありで `decode_n + infer_failed_calls * effective_batch`。fixture オブジェクト
-  と `count` は必須、各反復 `files` 件数は `fixture.count` と一致し両者が前処理
-  件数上限。旧 schema（counts 無し v3 含む）は拒否し**再生成**が必要で、オフライン
-  バックフィルは提供しません。閾値チェックは推論>=70%、前処理+後処理<=15%
-  （second indicator + postprocess 排他比）、前処理単独<=25% / <=20%（S1後）を
-  second indicator で判定します。計測には条件・fixture 指紋、環境要約、
-  `batch_distribution`、`queue_depth_max`, `head_blocked_s`, `failed_attempts`
-  も付きます。代表反復規則は `representative_definition` に記録: 1回はその run、
-  2回は wall が大きい方、3回以上は中央値に最も近い反復（偶数は中央2値の平均、
-  同率は最初の index）。比率は schema と同じ6桁丸め state/wall から計算し、
-  0.2ms 程度の区間が独立丸めで検証失敗しないようにします。結果 payload は
-  `run --resume` 対象・CLI `run` 出力・`compare --current` 入力で schema 検証され、
-  欠落/不正キー（requested/applied 条件、`condition_clamped`,
-  `applied_condition_model`, `run.contract.condition` と provider 一致,
-  `fixture.count`, `files` 件数, `interval_closed`,
-  `other_ratio_check_applies` の非 null bool、未計測理由の前提条件:
-  `interval_incomplete` は未閉区間、`no_submission` は wall 0 の未閉区間、
-  `other_ratio` は other ルール適用かつ >5%（格納値と丸め再計算値の両方、整合
-  許容 2e-6）、`residual` は許容超の区間合計不一致、`missing_stage_stats` は
-  段件数・全段時間・infer_calls/infer_failed_calls/inference_errors/failed_items
-  が0、`raw_scores_fallback_uninstrumented` は推論/後処理段件数と時間が0）、
-  非有限数、比率・段/残差会計の不整合、代表定義/index の正準性、top/representative
-  計測不一致、反復 wall と計測 wall の不一致、閾値不一致、契約指紋欠落、
-  `wall_s` との区間状態合計差が `max(1%, 100µs)` 超で非ゼロ終了します（直接
-  Python の `compare()` / `resume_check()` は従来の基本契約検査）。
-  `effective.batch` / `effective.workers` は代表反復から生成され、`measurement.workers`
-  は対応反復の実効 workers と一致し、実効 workers は
-  `1 <= effective <= min(applied_condition.workers, 16)`（非対応モデルは1）、
-  実効 batch は固定次元モデルならその次元（applied/64 上限を優先）または
-  動的モデルなら `1 <= effective.batch <= min(applied_condition.batch, 64)` と
-  代表反復の `effective_batch` 一致が必要です。`effective.provider` は必須の
-  `run.effective_provider` / `environment.effective_provider` と一致し、
-  `effective.cell` と `run.contract.cell` は必須一致。`provider_state`
-  （`known`/`mixed`/`unknown`）は top/run/contract に記録・検証され（欠落時は
-  provider/cell から導出、top ありなら run/contract 必須一致、mixed/unknown は
-  null cell と非空文字列 `provider_issues`、`node_assignment` は `providers` から
-  再計算照合、`unknown_classes` は未知 provider 文字列、known と mixed 証拠の
-  矛盾を拒否、誤った provider/cell 上書きや anchor 削除を拒否）。`condition_model`
-  と `applied_condition_model` は要求/適用 batch/workers と条件 provider に一致し、
-  条件 provider と実効 provider が既知クラスなら一致（完全一致の記録済み不一致
-  issue がある場合のみ例外受理）です。
-  `stats_per_iteration` は存在時長さが反復数と一致し、各 entry は有限非負の
-  `coordinator_total_s`（区間 wall 以上）を持ち、`coordinator_<state>_s` 合計＋
-  `full_accounting.residual_s` と一致、`full_accounting` の wall/state/residual
-  整合と `state_s` の状態別一致を検証。保存 residual_s は `max(0, wall_s - state
-  合計)` と6桁丸め上限 `5.5e-6` 以内。`fixed_batch_dim` は top/run/反復/
-  `stats_per_iteration` に記録し、固定次元モデルでは必須一致（動的では省略可・
-  存在時検査）。`raw_wall_s` は区間 wall 以上・全体 `coordinator_total_s` 以上・
-  その + `max(2s, 50%)` 以下（全体 stats 無し時は区間 wall + 同上限）。スイープ
-  条件は fixture へクランプ（`batch <= 枚数`、`workers <= floor(枚数/batch)`）、
-  requested/applied と `condition_clamped` を記録し、plan は縮退した重複を
-  重複として報告。不正な batch/workers/fixture-count はエラー。
-  stats の無い collection シムでは bench が明示的フォールバックを記録: 欠落
-  `coordinator_total_s` は丸め反復 wall を入れ、wall 全量を `coordinator_other_s`
-  へ（他状態0）、矛盾する `full_accounting`/`coordinator_full` を削除。既存
-  `measurement` の `unmeasured` フラグと段データは保持し、欠落 `measurement` は
-  `state_s.other=wall_s`・residual 0・段 stats/エラー0 で合成し
-  `unmeasured=true`（`missing_stage_stats`）。実際の pipeline stats は無変更。
-- **ヒストグラム**: `batch_hist` = `{"ok": {"4": n}, "failed": {...}}`、
-  `shape_hist` = `{"real": {"Bx3xHxW": n}, "padded": {...}}`（padded は real と別
-  集計）。`infer_calls` は失敗を含む試行数（`infer_failed_calls` は失敗分）。
-- **段タイミング**: `infer_prepared` 内で1回だけ記録（`stack_*`, `session_run_*`,
-  `activate_*`, `select_*` の `_s`/`_n`/`_avg_s`/`_max_s`）。`inference_s` =
-  stack + session.run、`postprocess_s` = activate + select（coordinator は再加算
-  しない）。各段は `try/finally` で失敗前の時間も残し、失敗推論は
-  `infer_failed_by_stage` へ帰属して `failed_attempts` に要約。前処理は
-  `decode_*`, `resize_*`, `normalize_*` を worker で記録（decode=open/EXIF/load、
-  resize=RGB/alpha 変換・resize・canvas paste、normalize=channel order・scaling・
-  mean/std・layout・batch stack）。
-- **環境メタデータ**: OS/Python/NumPy/Pillow/ORT/論理 CPU/affinity/RAM/GPU 識別、
-  および生成方法付き `physical_cpu`。物理コアは論理 CPU の半分から導出せず、OS API
-  不可なら `null` と `unavailable`。セッション生成・warm-up は区間外の別キーで
-  計測（`session_create_s`, `warmup_s`, `startup_s`）。`environment.providers` は
-  セッション provider 列、payload はモデル設定内容指紋とタグ CSV 内容指紋を記録
-  （`model_config.json` の `tags_csv.file_name` 優先、無ければ
-  `selected_tags*.csv` 検索）。fixture 指紋は fixture root 相対で、同名ファイルの
-  サブディレクトリ入替も検出。
-- **Fixture metadata**: 形式別件数、画素 median / p90 / max、alpha と EXIF 回転
-  件数を記録し、augmented fixture を分離して augmentation 比率が 25% を超える
-  run は未計測にします。
-- **Resume**: payload は resume key（エンジン版、commit、モデル指紋、fixture 指紋、
-  条件スキーマ、環境要約、順序、grouping）と条件指紋（batch/workers/provider/
-  threads/warmup/iterations/thresholds/caps/fingerprints/effective provider/budget/
-  provider options）を持ち、不一致は resume 拒否。環境比較は timing キーのみ相対
-  許容。split grouping と条件順も key に含まれ、grouping 混在 split は resume 不可。
-- **版所有**: NumPy/Pillow/ORT の版は legacy と完全一致が必要で不一致は比較を
-  *未計測*にします（ゲートを下げない）。3ピンは両側に必要で、片側または両側欠落は
-  検証不能として未計測。bench は legacy JSON に版を書き、legacy の provider が
-  null/未知なら未計測として拒否します。
-- **Provider 実行環境分離**: 呼び出し側が extra/venv/runtime を子プロセス起動前に
-  選び、1プロセスで実行時切替しません。provider 混在条件は grouping で分離し、
-  legacy 基準は provider 環境ごとに再取得します。
-- **Provider 3値**: `cuda` / `directml` / `cpu`、解釈不能は *unknown* でセルなし
-  （CPU扱いしない）。`session.get_providers()` は EP 列で node assignment ではなく、
-  CUDA/DirectML 候補列 `[GPU, CPU]` の CPU だけでは mixing としません。混成（セル
-  なし）は実効 CPU に GPU クラス同居、異なる GPU クラス同居、tagger の
-  `effective_provider` とセッション先頭の不一致、未知 EP 列挙。`--provider auto`
-  は provider 要求ではないため不一致報告しません。DirectML は専用セルで
-  CUDA/GPU セルへ書き戻しません。セル凍結は自己一致<0.95 または legacy ratio が
-  閾値未満で未計測（ゲートを下げない）。
-- **時間予算**: 固定費（子起動、セッション生成、legacy、スコア比較）は run ごと
-  1回、条件ごとの限界費用を加算。削減順は反復を1へ減らす、次にオプション条件を
-  落とす。落とした条件は未計測として記録、必須セルのみで予算超過なら
-  `within_budget: false` で黙って落とさない。予算は1 run あたりで、split 合計は
-  別記録・予算比較しません。
-- **Run 成功**: provider 問題、セル割当不能、反復の書き込みなし/項目エラー（全反復
-  検査）、自己一致<0.95、`--legacy` 比較不成立（契約問題、未計測一致、閾値未満、
-  版検証不能）は `run` 非ゼロ終了・`ok=false`。成果物は成功時だけ書き、失敗 run は
-  上書き拒否パスを報告し legacy 基準を壊しません。`compare` も同じ。成功 run は
-  実効 batch/workers と反復別 stats を記録。
-- **導入来歴**: payload は commit、作業ツリー dirty、editable 導入を記録し、
-  M1/M2 run を固定タグへ結び付けます。ピークメモリは可能なら `VmHWM` から読み、
-  サンプラは計測区間内で `nvidia-smi` を起動しません。
-
-ピクセル予算（S2 暫定）: エンジンは二段入口
-（`OnnxTagger.probe_one` → `OnnxTagger.prepare_probed`）を持ちます。ヘッダ
-プローブは次元/形式/mode/EXIF だけを読みハンドルを閉じます（FD 保持なし）。decode
-はファイルを再オープンし size+mtime を検証します。coordinator が予算を所有し、
-decode 投入前に投入順で取得（初回・ASK 回答での再投入も同じゲート）、decode 完了
-（エラー・停止・キャンセル含む）で解放します。順序は厳密 FIFO で、小さい後続が
-大きい先頭を追い越さないため、先頭が大きいと予算解放まで待ちます（ASK look-ahead
-窓は不変）。予算全体を超える単一項目は単独で走ります。上限は tagger の
-`pixel_budget_bytes` か `TAGGER_ENGINE_PIXEL_BUDGET_MB`（既定 1GiB）。ヘッダ失敗は
-`load` エラーとなり文字列化したエラー文だけを保持（例外オブジェクト/トレース
-バックなし）。Pillow の上限は予算より先に適用され、`Image.MAX_IMAGE_PIXELS` 超は
-decode 時に `DecompressionBombError`、1〜2倍は警告のみ、2倍超は例外で `load`
-エラー（予算超過項目ではない）。予算テストは小さな合成画像と明示推定値を使い、
-ヘッダだけの巨大画像では実 decode コストを再現しないため、フルスケール予算テストは
-推定値を注入した合成ピクセルデータを使います。`prepare_one` callable はあるが
-パイプライン interface が欠けた tagger は黙って直列化せず拒否します（
-`prepare_one = None` は明示的 opt-out）。予算が適用されない箇所: 直列フォールバック
-（パイプライン interface の無い tagger の `infer_batch`）と単一画像推論
-（`tag_image_file`）は coordinator 予算を通らず従来のメモリ挙動です。ゲートされる
-のは二段 tagger のバッチパイプライン（`run_tagging` / `collect_tag_results`）です。
-
 ## 較正材料（テストチャート）
 
 較正材料は無意味なノイズ画像群ではなく、較正専用に設計したテストチャート群です。
@@ -1615,21 +1372,18 @@ decode 時に `DecompressionBombError`、1〜2倍は警告のみ、2倍超は例
   Pillow/libwebp の版が変わると符号化バイト列は変わり得るため、その環境で生成した
   マニフェストのハッシュを正とします）。
 - **デコードコスト実測（形式別・計測範囲内で同等）**:
-  `tools/measure_calibration_chart_decode.py` で 18 チャートと前回と同じ実画像
-  88 枚（PNG 82・WebP 4・JPEG 2、22,987,437 バイト / 21.92 MiB。リポジトリ非同梱）
-  を PIL open+load+RGB convert、3枚ウォームアップ、各ファイル5回の中央値、単一
-  プロセスで計測しました。単位は **ms/Mpx（ミリ秒／メガピクセル）**、比は
+  `tools/measure_calibration_chart_decode.py` で 18 チャートと固定の実画像
+  参照セット（リポジトリ非同梱）を PIL open+load+RGB convert、3枚ウォームアップ、
+  各ファイル5回の中央値、単一プロセスで計測しました。単位は **ms/Mpx（ミリ秒／メガピクセル）**、比は
   charts / real で、0.8x〜1.25x を同等目安とします。実測環境（ツールの
   `environment` も `python`/`platform`/`machine`/`cpu`/`logical_cpus`/`pillow`/
   `numpy` を出力）は Python 3.12.3 / Pillow 13.0.0 / NumPy 2.5.5 /
   Linux-6.18.40.1-microsoft-standard-WSL2 x86_64 (glibc 2.39) /
   13th Gen Intel Core i5-13600KF（20 論理 CPU）です。
-  実画像の解像度分布は 1100x606×70、1100x688×7、520x420×2、他 9 種各1枚
-  （1002x1029、1289x1077、1342x1080、1915x1080、1930x1074、915x1001、924x1029、
-  977x1007、977x1109）、チャートは 640x480×4、1024x768×5、1280x720×4、
-  1600x1200×5 です。
+  チャートの解像度分布は 640x480×4、1024x768×5、1280x720×4、1600x1200×5 です。
+  実画像参照セットはリポジトリに同梱しません。
 
-  代表計測（チャート 18 枚 vs 実画像 88 枚）:
+  代表計測（チャート 18 枚 vs 実画像参照セット）:
 
   | 指標 | テストチャート (18) | 実画像 (88) | 比 (charts / real) |
   |---|---:|---:|---:|
@@ -1653,12 +1407,12 @@ decode 時に `DecompressionBombError`、1〜2倍は警告のみ、2倍超は例
   0.8x〜1.25x の範囲内です（形式別の平均 ms/Mpx 比は JPEG 0.94x〜1.01x、
   PNG 0.87x〜0.93x、WebP 1.08x〜1.11x）。したがってテストチャートは形式別とも
   デコードコスト同等と扱います。ただし**この計測の範囲内**（同じ固定の実画像
-  88 枚 = JPEG 2 / WebP 4 / PNG 82、比は charts / real、1 画像あたりのデコード
+  固定の実画像参照セット、比は charts / real、1 画像あたりのデコード
   時間を **ms/Mpx** で評価、PIL open+load+RGB convert、上記環境）での結論です。
-  チャートは同じ実画像セットに合わせて調整したため独立検証ではなく、別の実画像
-  コーパスでは再計測してください。1 ファイルあたりの平均・中央値時間比（約 1.5x・
-  1.2x）が 1 画素あたり比より大きいのは、実画像が 1100x606 中心なのに対し
-  チャートが 1600x1200（1.92MP）を含む解像度構成差によるもので、1 画素あたり
+  この比は環境・参照セット固有で独立検証ではないため、別の環境やワークロードでは
+  再計測してください。1 ファイルあたりの平均・中央値時間比（約 1.5x・
+  1.2x）が 1 画素あたり比より大きいのは、実画像参照セットとチャート
+  （1600x1200 / 1.92MP を含む）の解像度構成差によるもので、1 画素あたり
   コスト差ではありません。表の「総時間/総画素」行は総時間÷総画素（ファイル別比の
   中央値ではない）で、5 回計測の「全体 0.87x」は各回中央値比の中央値です
   （代表計測と 5 回計測は別に記載）。**想定ワークロード**: 較正掃引は混在形式の
@@ -1752,16 +1506,22 @@ decode 時に `DecompressionBombError`、1〜2倍は警告のみ、2倍超は例
   総量の 0.95 倍超または参照スループットの 0.5 倍未満になった失敗条件とその
   以上を剪定してください。CUDA カーネル占有中はプロセス内 nvidia-smi が
   応答停止し得るため、外部監視またはスループット判定を併用します。
-- **異常入力の追加確認**: 11 モデルで EXIF 回転 JPEG・16bit PNG・アニメーション
-  WebP／GIF（先頭フレーム扱い）はエラー・ハングなしで成功しました。JPEG XL と
-  `oppaioracle_x1_1` は未確認です。
+- **異常入力の追加確認**: 全 12 モデル（`oppaioracle_x1_1` を含む）で EXIF 回転
+  JPEG・16bit PNG・アニメーション WebP／GIF（先頭フレーム扱い）はエラー・
+  ハングなしで成功しました。JPEG XL は未確認です（Pillow 13.0.0 に JXL
+  コーデックなし）。
+- **モデル直接ファイルの検査時競合**: captioner の tokenizer は非ブロッキング
+  open＋`fstat` 通常ファイル確認＋`from_buffer` で守られているが、ONNX Runtime
+  のセッション生成はパス文字列を受け取るため、検査後・生成前の FIFO／symlink
+  差し替えを完全には排除できない。fd から直列化バイト列を読んで渡す方式は
+  数百 MB 級モデルでピークメモリが約 2 倍になり外部データ ONNX も扱えない
+  ため、パス指定を維持している。
 - **CPU 対応**: `oppaioracle_v1_1` は ONNX Runtime 1.23 CPU が `MemcpyToHost`
   を実装しておらず CPU セッションを構築できません（CUDA のみ。上記の
   モデル×provider 表を参照）。
 
 ## ライセンス
 
-MIT。[LICENSE](LICENSE) を参照。このプロジェクトは ImageTaggerGUI から抽出されました。
-来歴は [MIGRATION.md](MIGRATION.md) を参照してください。MIT ライセンスは本エンジンの
+MIT。[LICENSE](LICENSE) を参照。MIT ライセンスは本エンジンの
 ソースコードのみに適用されます。モデル重み・タグ CSV・その他のモデル資産は同梱
 されておらず、それらのライセンス・利用条件を確認して遵守するのは利用側の責務です。

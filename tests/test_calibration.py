@@ -1063,7 +1063,7 @@ def test_transition_drops_when_no_valid_previous_result_exists():
     assert dropped_invalid.payload is None
 
 
-# --- レビュー指摘の回帰テスト ----------------------------------------------
+# --- 回帰テスト ------------------------------------------------------------
 
 def test_injection_accepts_one_sided_calibration_values():
     base = {"provider_class": "cpu", "input_size": 448,
@@ -1270,7 +1270,7 @@ def test_make_and_deserialize_do_not_imply_saveability():
     assert apply_calibration(loaded_safe, context=_valid_context()).applied is False
 
 
-# --- 追加レビュー指摘の回帰テスト ------------------------------------------
+# --- 追加回帰テスト --------------------------------------------------------
 
 def test_serialize_calibration_does_not_double_encode():
     context = _valid_context()
@@ -1420,7 +1420,7 @@ def test_lone_surrogates_are_rejected(field):
     assert kept.payload == existing
 
 
-# --- 3回目レビュー指摘の回帰テスト ------------------------------------------
+# --- 追加回帰テスト（検証強化） --------------------------------------------
 
 def test_failed_sample_with_unknown_key_still_prunes_conditions():
     samples = [
@@ -1606,7 +1606,7 @@ def test_calibration_dataclasses_are_frozen_with_pinned_field_shapes():
                 assert field.default_factory is dataclasses.MISSING, (cls.__name__, name)
 
 
-# --- 4回目レビュー指摘の回帰テスト ------------------------------------------
+# --- 追加回帰テスト（fail-closed 強化） -------------------------------------
 
 def test_apply_and_transition_require_calibration_context_while_other_entries_omit_none():
     measured = _valid_payload()

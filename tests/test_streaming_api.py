@@ -546,7 +546,7 @@ def test_stats_counts_are_per_run_when_the_dict_is_reused(tmp_path):
     assert stats["stream_dropped"] == 3
 
 
-# --- レビュー指摘への回帰テスト ---------------------------------------------
+# --- 回帰テスト ------------------------------------------------------------
 
 def test_serial_tagger_with_raw_scores_fails_loudly(tmp_path):
     """直列経路は同一推論のスコア行を返せない（無言で None を返さない）。"""

@@ -191,7 +191,7 @@ def _cell(cells: list[str], index: int) -> str:
 
 
 def _is_blank_csv_row(cells: list[str]) -> bool:
-    """物理的な空行だけをデータ行でないとみなす（REQ-A1 / PR#38 レビュー指摘）。
+    """物理的な空行だけをデータ行でないとみなす（REQ-A1）。
 
     区切り文字だけの行（`,,` や `,,,,,`）は「列を持つ空レコード」であり、落とすと
     以降の行が 1 行ずつずれてスコア対応が壊れる。プレースホルダ（空文字）として
@@ -307,7 +307,7 @@ def _first_missing_indices(indices: list[int], limit: int = 5) -> list[int]:
     """昇順インデックスの欠番を先頭から最大 `limit` 個返す。
 
     `set(range(indices[-1] + 1))` を作ると、キーが `"0"` と `"1000000000"` の
-    2 件だけでも 10 億要素を確保してメモリ不足で落ちる（PR#38 レビュー指摘）。
+    2 件だけでも 10 億要素を確保してメモリ不足で落ちる。
     診断目的なので、最初の数個が分かれば十分。
     """
     missing: list[int] = []
@@ -1567,9 +1567,9 @@ class OnnxTagger:
         stage.finish(ok=True, shape_key=shape_key, real=n_items, padded=padded)
         return results[:n_items], (scores_out if with_scores else None)
 
-    # --- 二段入口（S0/S2 暫定） ------------------------------------------
+    # --- 二段入口 --------------------------------------------------------
     def probe_one(self, image_path):
-        """ヘッダだけを読む（デコードしない）。S2 の二段入口の 1 段目。"""
+        """ヘッダだけを読む（デコードしない）。二段入口の 1 段目。"""
         from .budget import probe_image
 
         return probe_image(image_path)

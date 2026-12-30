@@ -1092,7 +1092,7 @@ def test_prepare_runtime_after_ort_import_fails(tmp_path):
     # ロード済みなら成功扱いにしない契約（戻り値False）だけをここで固定する。
 
 
-# --- 第2回レビュー指摘（prepare の種別連動・版ロック・コア復元・保留） ------
+# --- 回帰テスト（prepare の種別連動・版ロック・コア復元・保留） ------------
 
 def _two_kind_manifest(base: Path) -> Path:
     root = base / "gpu_runtime"
@@ -1459,7 +1459,7 @@ def test_ort_version_public_api_reads_without_import(monkeypatch):
     assert tagger_engine.ort_version() == "7.7.7"
 
 
-# --- 第4回レビュー指摘分 ---------------------------------------------------
+# --- 追加回帰テスト --------------------------------------------------------
 
 def test_restore_core_when_dst_missing_and_bak_usable(tmp_path, monkeypatch):
     """dst欠落＋使える.bak では復元する（#1）。"""
